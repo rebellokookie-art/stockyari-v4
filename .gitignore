@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite3
+.env
+.pytest_cache/
+frontend/node_modules/
+frontend/android/app/build/
+frontend/android/.gradle/
+frontend/android/local.properties
+logs/*.log
+!logs/.gitkeep
