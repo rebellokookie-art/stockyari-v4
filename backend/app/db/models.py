@@ -1,0 +1,105 @@
+from datetime import datetime
+from sqlalchemy import (
+    Boolean,
+    Column,
+    Float,
+    Integer,
+    String,
+    Text,
+)
+from sqlalchemy.orm import declarative_base
+
+Base = declarative_base()
+
+
+class TradeModel(Base):
+    __tablename__ = "ledger_trades"
+
+    order_id = Column(String(64), primary_key=True)
+    proposal_id = Column(String(128), unique=True, nullable=False, index=True)
+    symbol = Column(String(64), nullable=False, index=True)
+    asset_type = Column(String(32), nullable=False)
+    side = Column(String(8), nullable=False)
+    strategy_name = Column(String(128), nullable=False)
+    quantity = Column(Integer, nullable=False)
+    entry_price = Column(Float, nullable=False)
+    stop_loss = Column(Float, nullable=False)
+    original_stop_loss = Column(Float, nullable=False)
+    target_price = Column(Float, nullable=False)
+    exit_price = Column(Float, nullable=True)
+    allocated_risk = Column(Float, nullable=False)
+    gross_pnl = Column(Float, default=0.0)
+    charges = Column(Float, default=0.0)
+    net_pnl = Column(Float, default=0.0)
+    status = Column(String(32), nullable=False, index=True)
+    opened_at = Column(String(64), nullable=False)
+    closed_at = Column(String(64), nullable=True)
+    reasoning = Column(Text, default="")
+    trailing_sl_enabled = Column(Boolean, default=True)
+    highest_price = Column(Float, nullable=True)
+    lowest_price = Column(Float, nullable=True)
+    data_status = Column(String(32), default="LIVE")
+    data_provider = Column(String(64), default="")
+    mistake_tag = Column(String(64), default="")
+    journal_notes = Column(Text, default="")
+
+
+class AgentStateModel(Base):
+    __tablename__ = "agent_state"
+
+    key = Column(String(128), primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_at = Column(String(64), nullable=False)
+
+
+class RiskStateModel(Base):
+    __tablename__ = "risk_states"
+
+    trade_date = Column(String(16), primary_key=True)
+    realized_loss = Column(Float, default=0.0)
+    reserved_risk = Column(Float, default=0.0)
+    swing_open_exposure = Column(Float, default=0.0)
+    open_reservations_json = Column(Text, default="{}")
+    seen_order_ids_json = Column(Text, default="[]")
+    locked = Column(Boolean, default=False)
+    audit_json = Column(Text, default="[]")
+    updated_at = Column(String(64), nullable=False)
+
+
+class AuditLogModel(Base):
+    __tablename__ = "audit_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    ts = Column(String(64), nullable=False, index=True)
+    action = Column(String(64), nullable=False, index=True)
+    details_json = Column(Text, default="{}")
+
+
+class JournalEntryModel(Base):
+    __tablename__ = "journal_entries"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    order_id = Column(String(64), nullable=True, index=True)
+    symbol = Column(String(64), nullable=False)
+    strategy_name = Column(String(128), default="")
+    mistake_tag = Column(String(64), default="NONE")
+    notes = Column(Text, default="")
+    net_pnl = Column(Float, default=0.0)
+    created_at = Column(String(64), nullable=False)
+
+
+class WorkerHeartbeatModel(Base):
+    __tablename__ = "worker_heartbeats"
+
+    worker_name = Column(String(64), primary_key=True)
+    status = Column(String(32), nullable=False)
+    last_heartbeat = Column(String(64), nullable=False)
+    last_cycle_summary = Column(Text, default="{}")
+
+
+class AppSettingModel(Base):
+    __tablename__ = "app_settings"
+
+    key = Column(String(128), primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_at = Column(String(64), nullable=False)

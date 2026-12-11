@@ -1,0 +1,17 @@
+{
+  "version": "4.0.0",
+  "lessons": [
+    {
+      "id": "L-001",
+      "category": "RISK",
+      "rule": "Never enter intraday or options trades after 14:50 IST; theta and slippage spike before 15:00 IST square-off.",
+      "source": "playbook"
+    },
+    {
+      "id": "L-002",
+      "category": "OPTIONS",
+      "rule": "Use defined-risk vertical spreads when India VIX > 15 to cap max theoretical loss within the Rs 3,000 daily budget.",
+      "source": "playbook"
+    }
+  ]
+}

@@ -1,0 +1,474 @@
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+import asyncio
+from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from app.security import is_authorized_api_key
+
+from app.alerts.telegram import TelegramNotifier
+from app.autonomy.orchestrator import AutonomousOrchestrator
+from app.config import APP_VERSION, RISK_POLICY
+from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
+from app.portfolio.ledger_store import PersistentLedgerStore
+from app.strategies.indicators import atr, ema, rsi
+from app.strategies.options import analyze_option_chain, black_scholes_greeks
+from app.strategies.options_payoff import calculate_defined_risk_payoff
+
+IST = ZoneInfo("Asia/Kolkata")
+API_SECRET = os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")
+
+app = FastAPI(title="MY STOCK YAARI AI (STOCKYARI) V4", version=APP_VERSION)
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "STOCKYARI_CORS_ORIGINS",
+        "http://localhost:5173,http://localhost:4173,http://localhost,https://localhost,capacitor://localhost",
+    ).split(",")
+    if o.strip()
+]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Stockyari-API-Key"],
+)
+
+_ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
+_notifier = TelegramNotifier()
+_orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
+_orchestrator.recover_and_reconcile_on_restart()
+_failover = MarketDataFailoverManager()
+_audit_logs: List[Dict[str, Any]] = []
+
+
+def verify_api_key(x_stockyari_api_key: str = Header(default="")):
+    if not is_authorized_api_key(x_stockyari_api_key):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid or missing X-Stockyari-API-Key")
+    return True
+
+
+class ControlUpdate(BaseModel):
+    master_autonomous_mode: bool | None = None
+    intraday_enabled: bool | None = None
+    options_enabled: bool | None = None
+    swing_enabled: bool | None = None
+    learning_enabled: bool | None = None
+    emergency_pause: bool | None = None
+
+
+class KotakLoginRequest(BaseModel):
+    totp: str
+    mobile_number: str = ""
+    ucc: str = ""
+    mpin: str = ""
+    consumer_key: str = ""
+
+
+class UpstoxTokenRequest(BaseModel):
+    access_token: str
+
+
+class PaperTradeRequest(BaseModel):
+    proposal_id: Optional[str] = None
+    symbol: str = Field(min_length=1, max_length=24)
+    asset_type: str = "EQUITY_INTRADAY"
+    side: str = "BUY"
+    strategy_name: str = "MANUAL_PAPER"
+    entry_price: Optional[float] = Field(default=None, gt=0)
+    stop_loss: float = Field(gt=0)
+    target_price: float = Field(gt=0)
+    proposed_risk: float = Field(default=1000.0, gt=0, le=3000.0)
+    reasoning: str = "Mobile PWA paper trade"
+
+
+class CloseTradeRequest(BaseModel):
+    exit_price: Optional[float] = None
+    reason: str = "MANUAL_EXIT"
+
+
+class JournalRequest(BaseModel):
+    order_id: Optional[str] = None
+    symbol: str
+    strategy_name: str = ""
+    mistake_tag: str = "NONE"
+    notes: str = ""
+    net_pnl: float = 0.0
+
+
+class SettingsRequest(BaseModel):
+    settings: Dict[str, Any]
+
+
+@app.get("/api/health")
+def health():
+    broker_status = _failover.get_status()
+    heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "execution_mode": RISK_POLICY.EXECUTION_MODE,
+        "paper_only": True,
+        "db_healthy": _ledger.check_health(),
+        "data_provider": broker_status["active_provider"],
+        "data_mode": broker_status["data_status"],
+        "combined_daily_risk_limit": RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK,
+        "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
+        "swing_per_trade_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
+        "worker_heartbeat": heartbeat,
+    }
+
+
+@app.get("/api/autonomy/status", dependencies=[Depends(verify_api_key)])
+def autonomy_status():
+    return _orchestrator.get_control_center_status()
+
+
+@app.post("/api/autonomy/control", dependencies=[Depends(verify_api_key)])
+def update_autonomy_control(payload: ControlUpdate):
+    updates = payload.model_dump(exclude_none=True)
+    for field, val in updates.items():
+        setattr(_orchestrator.control, field, val)
+    _ledger.append_audit_log("CONTROL_UPDATE", updates)
+    _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "CONTROL_UPDATE", "details": updates})
+    return _orchestrator.get_control_center_status()
+
+
+@app.post("/api/autonomy/pause", dependencies=[Depends(verify_api_key)])
+def emergency_pause():
+    _orchestrator.control.emergency_pause = True
+    _ledger.append_audit_log("EMERGENCY_PAUSE", {})
+    _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "EMERGENCY_PAUSE"})
+    return _orchestrator.get_control_center_status()
+
+
+# --- Broker & Failover Routes ---
+@app.post("/api/broker/kotak/login", dependencies=[Depends(verify_api_key)])
+def kotak_login(req: KotakLoginRequest):
+    res = _failover.kotak.login_totp(
+        totp=req.totp,
+        mobile_number=req.mobile_number,
+        ucc=req.ucc,
+        mpin=req.mpin,
+        consumer_key=req.consumer_key,
+    )
+    _ledger.append_audit_log("KOTAK_TOTP_LOGIN", {"ok": res.get("ok"), "error": res.get("error")})
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
+    _failover.active_provider = _failover.kotak.provider_name()
+    _failover.active_data_status = "LIVE"
+    return res
+
+
+@app.post("/api/broker/upstox/token", dependencies=[Depends(verify_api_key)])
+def set_upstox_token(req: UpstoxTokenRequest):
+    if not req.access_token.strip():
+        raise HTTPException(status_code=400, detail="Upstox access_token cannot be empty")
+    _failover.upstox.set_access_token(req.access_token)
+    _ledger.append_audit_log("UPSTOX_TOKEN_UPDATED", {"configured": True})
+    return {"ok": True, "provider": _failover.upstox.provider_name(), "healthy": _failover.upstox.is_healthy()}
+
+
+@app.get("/api/broker/status", dependencies=[Depends(verify_api_key)])
+def broker_status():
+    return _failover.get_status()
+
+
+# --- Market Data, Charts, Options & Scanner ---
+@app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
+def market_quotes(symbols: Optional[str] = None):
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
+    quotes = _failover.get_quotes(sym_list, allow_demo_preview=True)
+    return {
+        "data_status": _failover.active_data_status,
+        "provider": _failover.active_provider,
+        "quotes": {
+            sym: {
+                "symbol": q.symbol,
+                "ltp": q.ltp,
+                "source": q.source,
+                "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+                "bid": q.bid,
+                "ask": q.ask,
+                "volume": q.volume,
+                "exchange_timestamp": q.exchange_timestamp.isoformat(),
+                "delay_seconds": round(q.delay_seconds, 2),
+            }
+            for sym, q in quotes.items()
+        },
+    }
+
+
+@app.get("/api/market/history/{symbol}", dependencies=[Depends(verify_api_key)])
+def market_history(symbol: str, interval: str = "15m", days: int = 10):
+    data = _failover.get_historical_candles(symbol.upper(), interval=interval, days=days)
+    candles = data.get("candles", [])
+    closes = [c["close"] for c in candles]
+    highs = [c["high"] for c in candles]
+    lows = [c["low"] for c in candles]
+    return {
+        **data,
+        "indicators": {
+            "ema_9": round(ema(closes, 9), 2) if closes else 0.0,
+            "ema_21": round(ema(closes, 21), 2) if closes else 0.0,
+            "rsi_14": round(rsi(closes, 14), 2) if len(closes) >= 15 else 50.0,
+            "atr_14": round(atr(highs, lows, closes, 14), 2) if len(closes) >= 15 else 0.0,
+        },
+    }
+
+
+@app.get("/api/market/option-chain/{symbol}", dependencies=[Depends(verify_api_key)])
+def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
+    raw = _failover.get_option_chain(symbol.upper(), expiry=expiry)
+    chain = raw.get("chain", [])
+    analytics = analyze_option_chain(chain) if chain else {}
+    spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 24500.0)
+    atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if chain else None
+    greeks = black_scholes_greeks(spot, atm["strike"], 7 / 365.0, 0.07, 0.14, "CE") if atm else {}
+    step = 50 if symbol.upper() == "NIFTY" else 100
+    lot_sz = 75 if symbol.upper() == "NIFTY" else 30
+    atm_strike = atm["strike"] if atm else round(spot / step) * step
+    payoff = calculate_defined_risk_payoff([
+        OptionLeg(symbol=symbol.upper(), strike=atm_strike, option_type="CE", side=Side.BUY, premium=140.0, lots=1, lot_size=lot_sz),
+        OptionLeg(symbol=symbol.upper(), strike=atm_strike + step, option_type="CE", side=Side.SELL, premium=85.0, lots=1, lot_size=lot_sz),
+    ])
+    return {
+        **raw,
+        "analytics": analytics,
+        "atm_ce_greeks": greeks,
+        "sample_spread_payoff": payoff,
+    }
+
+
+@app.get("/api/scanner/run", dependencies=[Depends(verify_api_key)])
+def run_scanner():
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    setups = []
+    for sym, q in quotes.items():
+        if sym in ("NIFTY", "BANKNIFTY"):
+            continue
+        hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+        closes = [c["close"] for c in hist.get("candles", [])]
+        if len(closes) < 22:
+            continue
+        e9 = ema(closes, 9)
+        e21 = ema(closes, 21)
+        r14 = rsi(closes, 14)
+        bias = "BULLISH" if e9 > e21 else "BEARISH"
+        sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
+        tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
+        setups.append({
+            "symbol": sym,
+            "ltp": q.ltp,
+            "data_status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+            "bias": bias,
+            "ema_9": round(e9, 2),
+            "ema_21": round(e21, 2),
+            "rsi_14": round(r14, 2),
+            "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
+            "stop_loss": sl,
+            "target_price": tgt,
+        })
+    return {
+        "data_status": _failover.active_data_status,
+        "provider": _failover.active_provider,
+        "setups": setups,
+    }
+
+
+# --- Paper Trading Execution & Portfolio ---
+@app.post("/api/paper/execute", dependencies=[Depends(verify_api_key)])
+def execute_paper_trade(req: PaperTradeRequest):
+    now = datetime.now(IST)
+    sym = req.symbol.upper()
+    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
+
+    prop = TradeProposal(
+        proposal_id=req.proposal_id or f"PWA-{sym}-{now.strftime('%Y%m%d%H%M%S%f')}",
+        symbol=sym,
+        asset_type=AssetType(req.asset_type),
+        side=Side(req.side),
+        strategy_name=req.strategy_name,
+        entry_price=entry_px,
+        stop_loss=req.stop_loss,
+        target_price=req.target_price,
+        proposed_risk=req.proposed_risk,
+        market_regime=MarketRegime.STRONG_BULLISH if req.side == "BUY" else MarketRegime.STRONG_BEARISH,
+        reasoning=req.reasoning,
+    )
+    res = _orchestrator.execute_validated_proposal(prop, quote, now)
+    if not res.get("approved"):
+        raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
+    return res
+
+
+@app.post("/api/paper/close/{order_id}", dependencies=[Depends(verify_api_key)])
+def close_paper_trade(order_id: str, req: CloseTradeRequest):
+    trade = _ledger.get_trade(order_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
+    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED, DataStatus.CACHED) and q.ltp > 0
+    exit_px = req.exit_price if (req.exit_price and req.exit_price > 0) else (q.ltp if valid_q else trade["entry_price"])
+    closed = _orchestrator.close_trade_by_id(order_id, exit_px, reason=req.reason)
+    if not closed:
+        raise HTTPException(status_code=400, detail="Trade is already closed")
+    return {"trade": closed}
+
+
+@app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
+def emergency_square_off():
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    closed_ids = _orchestrator.force_square_off_intraday(quotes)
+    return {"squared_off_order_ids": closed_ids, "count": len(closed_ids)}
+
+
+@app.get("/api/trades", dependencies=[Depends(verify_api_key)])
+def list_trades():
+    return {"trades": _ledger.get_all_trades()}
+
+
+@app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
+def portfolio_summary():
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    return _orchestrator.get_portfolio_summary(quotes)
+
+
+@app.get("/api/journal", dependencies=[Depends(verify_api_key)])
+def list_journal():
+    return {"entries": _ledger.get_journal_entries()}
+
+
+@app.post("/api/journal", dependencies=[Depends(verify_api_key)])
+def create_journal_entry(req: JournalRequest):
+    entry = _ledger.add_journal_entry(req.model_dump())
+    return {"entry": entry}
+
+
+@app.get("/api/ai/brain", dependencies=[Depends(verify_api_key)])
+def ai_brain():
+    base_dir = Path(__file__).resolve().parents[1]
+    lessons_path = base_dir / "memory" / "lessons_learned.json"
+    weights_path = base_dir / "memory" / "strategy_weights.json"
+    lessons = json.loads(lessons_path.read_text(encoding="utf-8")) if lessons_path.exists() else {"lessons": []}
+    weights = json.loads(weights_path.read_text(encoding="utf-8")) if weights_path.exists() else {}
+    summary = _orchestrator.get_portfolio_summary()
+    return {
+        "win_rate": summary["win_rate"],
+        "profit_factor": summary["profit_factor"],
+        "closed_count": summary["closed_count"],
+        "lessons": lessons.get("lessons", []),
+        "strategy_weights": weights,
+    }
+
+
+@app.get("/api/logs", dependencies=[Depends(verify_api_key)])
+def list_logs():
+    db_logs = _ledger.get_audit_logs(100)
+    combined = db_logs if db_logs else _audit_logs[-50:]
+    return {"logs": combined}
+
+
+@app.get("/api/settings", dependencies=[Depends(verify_api_key)])
+def get_settings():
+    return {"settings": _ledger.get_settings()}
+
+
+@app.post("/api/settings", dependencies=[Depends(verify_api_key)])
+def update_settings(req: SettingsRequest):
+    for k, v in req.settings.items():
+        _ledger.save_setting(k, v)
+    return {"settings": _ledger.get_settings()}
+
+
+
+class SpreadPaperRequest(BaseModel):
+    symbol: str = "NIFTY"
+    strategy_name: str = "OPTIONS_BULL_CALL_SPREAD"
+    long_strike: float
+    short_strike: float
+    long_premium: float
+    short_premium: float
+    lots: int = 1
+    option_type: str = "CE"
+
+
+@app.post("/api/paper/execute-spread", dependencies=[Depends(verify_api_key)])
+def execute_spread_trade(req: SpreadPaperRequest):
+    now = datetime.now(IST)
+    sym = req.symbol.upper()
+    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    lot_sz = 75 if sym == "NIFTY" else 30
+    legs = [
+        OptionLeg(symbol=sym, strike=req.long_strike, option_type=req.option_type, side=Side.BUY, premium=req.long_premium, lots=req.lots, lot_size=lot_sz),
+        OptionLeg(symbol=sym, strike=req.short_strike, option_type=req.option_type, side=Side.SELL, premium=req.short_premium, lots=req.lots, lot_size=lot_sz),
+    ]
+    payoff = calculate_defined_risk_payoff(legs)
+    max_loss = max(1.0, float(payoff["max_loss"]))
+    prop = TradeProposal(
+        proposal_id=f"SPREAD-{sym}-{now.strftime('%Y%m%d%H%M%S%f')}",
+        symbol=sym,
+        asset_type=AssetType.OPTIONS,
+        side=Side.BUY,
+        strategy_name=req.strategy_name,
+        entry_price=max(1.0, abs(req.long_premium - req.short_premium)),
+        stop_loss=0.5,
+        target_price=max(2.0, abs(req.short_strike - req.long_strike)),
+        proposed_risk=max_loss,
+        market_regime=MarketRegime.STRONG_BULLISH,
+        reasoning=f"Defined-risk {req.option_type} spread {req.long_strike}/{req.short_strike}",
+        option_legs=legs,
+        max_theoretical_loss=max_loss,
+        lot_size=lot_sz,
+    )
+    res = _orchestrator.execute_validated_proposal(prop, quote, now)
+    if not res.get("approved"):
+        raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
+    return {**res, "payoff": payoff}
+
+
+@app.websocket("/ws/quotes")
+async def ws_quotes(websocket: WebSocket):
+    provided_key = websocket.query_params.get("api_key") or websocket.headers.get("x-stockyari-api-key", "")
+    if not is_authorized_api_key(provided_key):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    try:
+        while True:
+            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+            await websocket.send_json({
+                "data_status": _failover.active_data_status,
+                "provider": _failover.active_provider,
+                "quotes": {s: {"symbol": q.symbol, "ltp": q.ltp, "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value} for s, q in quotes.items()},
+            })
+            await asyncio.sleep(5)
+    except WebSocketDisconnect:
+        pass
+
+
+# --- Serve built React + Vite PWA in production ---
+_FRONTEND_DIST = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+if _FRONTEND_DIST.exists():
+    assets_dir = _FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_pwa(full_path: str):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API route not found")
+        target = _FRONTEND_DIST / full_path
+        if full_path and target.is_file():
+            return FileResponse(str(target))
+        return FileResponse(str(_FRONTEND_DIST / "index.html"))
