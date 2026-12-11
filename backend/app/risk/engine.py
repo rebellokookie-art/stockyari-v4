@@ -161,7 +161,10 @@ class DeterministicRiskEngine:
         reward_per_share = abs(proposal.target_price - proposal.entry_price)
         if risk_per_share <= 0:
             return RiskValidationResult(False, "Invalid swing stop-loss.")
-        if (proposal.side == Side.BUY and (proposal.stop_loss >= proposal.entry_price or proposal.target_price <= proposal.entry_price)):
+        if (
+            (proposal.side == Side.BUY and (proposal.stop_loss >= proposal.entry_price or proposal.target_price <= proposal.entry_price))
+            or (proposal.side == Side.SELL and (proposal.stop_loss <= proposal.entry_price or proposal.target_price >= proposal.entry_price))
+        ):
             return RiskValidationResult(False, "Invalid swing SL/Target direction.")
 
         rr = reward_per_share / risk_per_share
