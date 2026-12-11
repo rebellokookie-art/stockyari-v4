@@ -12,6 +12,7 @@ import { apiFetch, getApiConfig, saveApiConfig } from "./api";
 import {
   AutonomyStatus,
   Candle,
+  DataLabel,
   HealthStatus,
   OptionChainRow,
   PortfolioSummary,
@@ -65,11 +66,13 @@ export default function App() {
   const [quotes, setQuotes] = useState<Record<string, QuoteItem>>({});
   const [chartSym, setChartSym] = useState<string>("NIFTY");
   const [candles, setCandles] = useState<Candle[]>([]);
+  const [chartDataStatus, setChartDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
   const [indicators, setIndicators] = useState<Record<string, number>>({});
   const [setups, setSetups] = useState<ScannerSetup[]>([]);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
   const [optChain, setOptChain] = useState<OptionChainRow[]>([]);
+  const [optDataStatus, setOptDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
   const [optAnalytics, setOptAnalytics] = useState<Record<string, number>>({});
   const [optGreeks, setOptGreeks] = useState<Record<string, number>>({});
   const [optPayoff, setOptPayoff] = useState<Record<string, number>>({});
@@ -81,6 +84,7 @@ export default function App() {
   const [journal, setJournal] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [brokerStatus, setBrokerStatus] = useState<any>(null);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
 
   // Forms
   const [jSymbol, setJSymbol] = useState("RELIANCE");
@@ -123,10 +127,11 @@ export default function App() {
 
   async function loadChart(sym: string) {
     try {
-      const res = await apiFetch<{ candles: Candle[]; indicators: Record<string, number> }>(
+      const res = await apiFetch<{ candles: Candle[]; data_status?: DataLabel; indicators: Record<string, number> }>(
         `/api/market/history/${sym}`
       );
       setCandles(res.candles);
+      if (res.data_status) setChartDataStatus(res.data_status);
       setIndicators(res.indicators);
     } catch {
       // ignore
@@ -137,6 +142,7 @@ export default function App() {
     try {
       const res = await apiFetch<any>(`/api/market/option-chain/${sym}`);
       setOptChain(res.chain || []);
+      if (res.data_status) setOptDataStatus(res.data_status);
       setOptAnalytics(res.analytics || {});
       setOptGreeks(res.atm_ce_greeks || {});
       setOptPayoff(res.sample_spread_payoff || {});
@@ -170,7 +176,60 @@ export default function App() {
     const timer = setInterval(() => {
       refreshAll();
     }, 15000);
-    return () => clearInterval(timer);
+
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
+
+    const connectWs = () => {
+      if (disposed) return;
+      const { apiUrl, apiKey } = getApiConfig();
+      const base = apiUrl || window.location.origin;
+      if (!base || base === "null") return;
+      const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+      try {
+        ws = new WebSocket(`${wsBase}/ws/quotes?api_key=${encodeURIComponent(apiKey)}`);
+        ws.onopen = () => setWsConnected(true);
+        ws.onmessage = (ev) => {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (payload?.quotes) {
+              setQuotes((prev) => ({ ...prev, ...payload.quotes }));
+            }
+            if (payload?.data_status || payload?.provider) {
+              setHealth((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      data_mode: payload.data_status || prev.data_mode,
+                      data_provider: payload.provider || prev.data_provider,
+                    }
+                  : prev
+              );
+            }
+          } catch {
+            // ignore malformed ws frame
+          }
+        };
+        ws.onerror = () => setWsConnected(false);
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!disposed) {
+            reconnectTimer = setTimeout(connectWs, 5000);
+          }
+        };
+      } catch {
+        setWsConnected(false);
+      }
+    };
+
+    connectWs();
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
   }, []);
 
   useEffect(() => {
@@ -333,7 +392,7 @@ export default function App() {
         <div>
           <div className="brand">STOCKYARI V4</div>
           <div style={{ fontSize: 11, color: "var(--muted)" }}>
-            {health?.data_provider || "Connecting..."}
+            {health?.data_provider || "Connecting..."} · {wsConnected ? "WS Live" : "Polling"}
           </div>
         </div>
         <div className="badges">
@@ -367,7 +426,7 @@ export default function App() {
 
             <div className="card">
               <div className="card-title">
-                <span>Technical Chart & Indicators</span>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span></span>
                 <select
                   value={chartSym}
                   onChange={(e) => setChartSym(e.target.value)}
@@ -400,7 +459,7 @@ export default function App() {
                 {setups.map((s) => (
                   <div key={s.symbol} className="kpi-box">
                     <div className="row">
-                      <strong>{s.symbol} · ₹{s.ltp}</strong>
+                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{s.symbol} · ₹{s.ltp}</strong><span className={`badge badge-${s.data_status}`}>{s.data_status}</span></span>
                       <span className={s.bias === "BULLISH" ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
                         {s.bias} (RSI {s.rsi_14})
                       </span>
@@ -427,7 +486,7 @@ export default function App() {
           <>
             <div className="card">
               <div className="card-title">
-                <span>Options Intelligence</span>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span></span>
                 <div style={{ display: "flex", gap: 6 }}>
                   {(["NIFTY", "BANKNIFTY"] as const).map((sym) => (
                     <button
@@ -509,6 +568,18 @@ export default function App() {
           </>
         )}
 
+        {tab === "trades" && !summary && (
+          <div className="card">
+            <div className="card-title">Paper Portfolio & Risk Ledger</div>
+            <div className="kpi-label" style={{ marginBottom: 10 }}>
+              Backend not connected yet. Configure your API Base URL and X-Stockyari-API-Key in Control.
+            </div>
+            <button className="btn btn-primary btn-sm" onClick={() => setTab("control")}>
+              Open Control Settings
+            </button>
+          </div>
+        )}
+
         {tab === "trades" && summary && (
           <>
             <div className="card">
@@ -558,7 +629,7 @@ export default function App() {
                   {openTrades.map((t) => (
                     <div key={t.order_id} className="kpi-box">
                       <div className="row">
-                        <strong>{t.symbol} ({t.side} · {t.asset_type})</strong>
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{t.symbol} ({t.side} · {t.asset_type})</strong>{t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}</span>
                         <span>Qty {t.quantity}</span>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
@@ -742,7 +813,10 @@ export default function App() {
                   Save API Config
                 </button>
                 <div className="kpi-box" style={{ fontSize: 12 }}>
-                  DB Healthy: {String(health?.db_healthy)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"}
+                  DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                  On Android APK, enter your deployed HTTPS or LAN backend URL (e.g. https://your-app.replit.app) above.
                 </div>
               </div>
             </div>
