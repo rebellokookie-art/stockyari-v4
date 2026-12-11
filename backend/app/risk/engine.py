@@ -94,6 +94,17 @@ class DeterministicRiskEngine:
             return RiskValidationResult(False, f"Blocked due to {market_data.status.value} market data.")
         if market_data.delay_seconds > self.policy.MAX_DATA_STALENESS_SECONDS:
             return RiskValidationResult(False, f"Stale market data ({market_data.delay_seconds:.1f}s > {self.policy.MAX_DATA_STALENESS_SECONDS}s).")
+        if market_data.ltp <= 0:
+            return RiskValidationResult(False, "Invalid market quote: LTP must be positive.")
+        if proposal.entry_price <= 0:
+            return RiskValidationResult(False, "Invalid proposal: entry_price must be positive.")
+        if proposal.asset_type in (AssetType.EQUITY_INTRADAY, AssetType.EQUITY_SWING) and market_data.symbol.upper() == proposal.symbol.upper():
+            deviation = abs(proposal.entry_price - market_data.ltp) / market_data.ltp
+            if deviation > self.policy.MAX_ENTRY_PRICE_DEVIATION_PCT:
+                return RiskValidationResult(
+                    False,
+                    f"Entry price ₹{proposal.entry_price:.2f} deviates {deviation*100:.2f}% from live quote ₹{market_data.ltp:.2f} (max {self.policy.MAX_ENTRY_PRICE_DEVIATION_PCT*100:.0f}%).",
+                )
 
         # 4. Branch by bucket
         if proposal.asset_type in (AssetType.EQUITY_INTRADAY, AssetType.OPTIONS):

@@ -48,7 +48,7 @@ class TestStockYariV4Integration(unittest.TestCase):
         client = TestClient(app)
         h = client.get("/api/health")
         self.assertEqual(h.status_code, 200)
-        self.assertEqual(h.json()["version"], "4.0.0")
+        self.assertEqual(h.json()["version"], "4.1.0")
         self.assertEqual(h.json()["execution_mode"], "PAPER_ONLY")
 
         # Auth check

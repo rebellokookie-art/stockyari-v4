@@ -1,33 +1,61 @@
-# MY STOCK YAARI AI — StockYari V4 (PAPER_ONLY)
+# MY STOCK YAARI AI (StockYari V4.1)
 
-Personal, Android-first Indian market (NSE/F&O) quantitative analysis and autonomous paper-trading platform.
+Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PAPER_ONLY` permanently enforced).
 
-## Architecture
-- **Frontend:** React + TypeScript + Vite Android-installable PWA (`frontend/`) with 5 tabs: **Radar**, **Options**, **Trades**, **AI Brain**, **Control**.
-- **Backend:** Python + FastAPI (`backend/app/main.py`) with `X-Stockyari-API-Key` security, serving both REST APIs and the built PWA.
-- **Deterministic Risk Authority (`backend/app/risk/engine.py` & `backend/app/risk/risk_engine.py`):**
-  - `PAPER_ONLY = True` (no real broker order placement route exists).
-  - Intraday + Options shared ₹3,000 daily risk budget, warning at ₹2,400, hard realized-loss lock at ₹3,000, profits never replenish the daily budget.
-  - 14:50 IST entry cutoff; 15:00 IST automatic square-off (Swing preserved).
-  - Swing separate bucket: max ₹3,000 risk/trade, 1:2–1:3 R:R (₹6,000–₹9,000 target).
-- **Market Data & Failover (`backend/app/data/`):** Kotak Neo (`kotakneoapi`) primary -> Upstox v2 secondary -> explicit `DEMO_SAMPLE` / `UNAVAILABLE` (paper execution blocked on non-live/stale data).
-- **Persistence:** SQLAlchemy + Alembic (`backend/alembic/`) supporting PostgreSQL (`DATABASE_URL`) and SQLite.
-- **Background Worker:** APScheduler (`backend/app/worker.py`) in `Asia/Kolkata` timezone.
+## Non-Negotiable Safety Rules
+- **100% PAPER_ONLY**: Never places real broker orders or calls `place_order()`.
+- **Market Data Only**: Kotak Neo (primary) and Upstox (backup) are used strictly for quotes, historical candles, and option chains.
+- **Data Labelling & Blocking**: `LIVE`, `DELAYED`, `CACHED`, `DEMO_SAMPLE`, and `UNAVAILABLE` are visibly labeled; `CACHED`, `DEMO_SAMPLE`, `INVALID`, and stale (`>15s`) quotes are blocked from opening paper trades.
+- **Deterministic Python Risk Engine**:
+  - Combined Intraday + Options daily risk budget: **₹3,000** (warning at **₹2,400**, hard daily loss lock at **₹3,000**).
+  - Swing risk cap: **₹3,000** per trade (target range **1:2 to 1:3**, ₹6,000–₹9,000).
+  - Intraday/Options entry cutoff: **14:50 IST**; forced square-off: **15:00 IST** (Swing positions preserved).
+  - Entry price validated within **2%** of live market quote.
 
-## Replit Deployment Steps
-1. Create a new Replit project and upload/import this codebase (or push to GitHub and import).
-2. In Replit **Secrets**, add `STOCKYARI_API_KEY`, `DATABASE_URL` (Replit PostgreSQL), `KOTAK_CONSUMER_KEY`, `KOTAK_MOBILE_NUMBER`, `KOTAK_UCC`, `KOTAK_MPIN`, and optionally `UPSTOX_ACCESS_TOKEN`, `GEMINI_API_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`.
-3. Click **Run** — `.replit` executes `start_replit.sh`, which runs Alembic migrations, starts the APScheduler worker, and serves FastAPI + the built React PWA on port `8000`.
-4. Use Replit **Deploy -> Autoscale / Reserved VM** to get your permanent HTTPS URL.
+## Database Setup
+- **Local SQLite (default)**: Leave `DATABASE_URL` unset; `SQLITE_PATH=stockyari_v4_ledger.db` is created automatically on startup.
+- **Production PostgreSQL**:
+  1. Provision a PostgreSQL database and set `DATABASE_URL=postgresql://user:password@host:5432/stockyari_v4`.
+  2. Run Alembic migrations from `backend/`:
+     ```bash
+     cd backend
+     PYTHONPATH=. alembic upgrade head
+     ```
 
-## Android PWA Installation
-1. Open your deployed Replit HTTPS URL in **Chrome on Android**.
-2. Tap the **⋮** menu -> **Install app** (or **Add to Home screen**).
-3. Open **Control** tab -> enter your `X-Stockyari-API-Key` -> **Save API Config**.
-4. Each morning at ~8:45 AM IST, enter your 6-digit **Kotak Neo TOTP** in the **Control** tab to activate `LIVE` market data.
+## Telegram Bot Setup (Paper Trade Notifications)
+1. Open **@BotFather** on Telegram and send `/newbot`. Follow the prompts to name your bot and copy the **Bot Token**.
+2. Start a chat with your new bot (send `/start`), then find your **Chat ID** via **@userinfobot** or by visiting `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`.
+3. Set environment variables on your backend & worker:
+   ```env
+   TELEGRAM_BOT_TOKEN=your-bot-token
+   TELEGRAM_CHAT_ID=your-chat-id
+   TELEGRAM_NOTIFICATIONS_ENABLED=true
+   ```
+4. Verify in the app under **Settings -> Telegram Trade Notifications -> Send Test Telegram Alert** (or `POST /api/alerts/telegram/test`).
 
-## Running Tests Locally
+## Local Development & Verification
 ```bash
+# Backend tests
 cd backend
-python3 -m pytest -v
+pip install -r requirements.txt
+PYTHONPATH=. python3 -m unittest discover -s tests -v
+PYTHONPATH=. pytest -v
+
+# Start Backend API & Worker
+uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
+PYTHONPATH=backend python3 -m app.worker
+
+# Frontend TypeScript check & production build
+cd frontend
+npm ci
+npx tsc --noEmit
+npm run build
+npx cap sync android
+```
+
+## Android APK Build
+Build via GitHub Actions (`.github/workflows/ci-and-apk.yml`) or locally with Android SDK (`ANDROID_HOME`) configured:
+```bash
+cd frontend/android
+./gradlew assembleDebug --no-daemon
 ```

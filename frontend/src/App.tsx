@@ -188,8 +188,11 @@ export default function App() {
       if (!base || base === "null") return;
       const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
       try {
-        ws = new WebSocket(`${wsBase}/ws/quotes?api_key=${encodeURIComponent(apiKey)}`);
-        ws.onopen = () => setWsConnected(true);
+        ws = new WebSocket(`${wsBase}/ws/quotes`);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify({ type: "auth", api_key: apiKey }));
+          setWsConnected(true);
+        };
         ws.onmessage = (ev) => {
           try {
             const payload = JSON.parse(ev.data);
@@ -795,6 +798,28 @@ export default function App() {
                   Active: {brokerStatus.active_provider} ({brokerStatus.data_status})
                 </div>
               )}
+            </div>
+
+            <div className="card">
+              <div className="card-title">Telegram Trade Notifications</div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <button
+                  className="btn btn-primary"
+                  onClick={async () => {
+                    try {
+                      const res = await apiFetch<{ ok: boolean; detail: string }>("/api/alerts/telegram/test", { method: "POST" });
+                      notify(res.detail || (res.ok ? "Test Telegram alert sent" : "Telegram test failed"));
+                    } catch (e: any) {
+                      notify(e.message);
+                    }
+                  }}
+                >
+                  Send Test Telegram Alert
+                </button>
+                <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                  Configure TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and TELEGRAM_NOTIFICATIONS_ENABLED on the backend.
+                </div>
+              </div>
             </div>
 
             <div className="card">

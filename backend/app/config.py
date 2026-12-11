@@ -19,10 +19,11 @@ class ImmutableRiskPolicy:
     INTRADAY_FORCE_SQUAREOFF: time = time(15, 0)
     MAX_DATA_STALENESS_SECONDS: int = 15
     DEFAULT_VIRTUAL_CAPITAL: float = 100000.0
+    MAX_ENTRY_PRICE_DEVIATION_PCT: float = 0.02
 
 
 RISK_POLICY = ImmutableRiskPolicy()
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 
 
 def get_database_url() -> str:
@@ -37,9 +38,11 @@ def get_database_url() -> str:
     return url
 
 
+STOCKYARI_ENV = os.getenv("STOCKYARI_ENV", "development").strip().lower()
 DATABASE_URL = get_database_url()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+TELEGRAM_NOTIFICATIONS_ENABLED = os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 KOTAK_CONSUMER_KEY = os.getenv("KOTAK_CONSUMER_KEY", "")

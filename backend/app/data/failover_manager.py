@@ -164,19 +164,43 @@ class MarketDataFailoverManager:
             price = c
         return {"symbol": sym, "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "candles": candles}
 
+    def _normalize_live_chain(self, sym: str, provider_name: str, raw: Any, expiry: Optional[str]) -> Dict[str, Any]:
+        chain = raw.get("chain", raw.get("data", [])) if isinstance(raw, dict) else raw
+        spot = float(raw.get("spot") or 0.0) if isinstance(raw, dict) else 0.0
+        if spot <= 0:
+            q = self.get_quote(sym, allow_demo_preview=False)
+            if q.ltp > 0:
+                spot = q.ltp
+        first = chain[0] if isinstance(chain, list) and chain else {}
+        resolved_expiry = (raw.get("expiry") if isinstance(raw, dict) else None) or first.get("expiry") or expiry
+        lot_size = (raw.get("lot_size") if isinstance(raw, dict) else None) or first.get("lot_size")
+        res: Dict[str, Any] = {
+            "symbol": sym,
+            "data_status": "LIVE",
+            "provider": provider_name,
+            "chain": chain,
+        }
+        if spot > 0:
+            res["spot"] = spot
+        if resolved_expiry:
+            res["expiry"] = resolved_expiry
+        if lot_size:
+            res["lot_size"] = lot_size
+        return res
+
     def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None) -> Dict[str, Any]:
         sym = symbol.upper()
         if self.kotak.is_healthy():
             chain = self.kotak.get_option_chain(sym, expiry=expiry)
             if chain:
-                res = {"symbol": sym, "data_status": "LIVE", "provider": self.kotak.provider_name(), "chain": chain}
+                res = self._normalize_live_chain(sym, self.kotak.provider_name(), chain, expiry)
                 self._oc_cache[sym] = res
                 return res
 
         if self.upstox.is_healthy():
             chain = self.upstox.get_option_chain(sym, expiry_date=expiry)
             if chain:
-                res = {"symbol": sym, "data_status": "LIVE", "provider": self.upstox.provider_name(), "chain": chain}
+                res = self._normalize_live_chain(sym, self.upstox.provider_name(), chain, expiry)
                 self._oc_cache[sym] = res
                 return res
 

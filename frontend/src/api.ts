@@ -1,7 +1,8 @@
 export function getApiConfig() {
+  const envKey = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_STOCKYARI_API_KEY || "";
   return {
     apiUrl: (localStorage.getItem("stockyari_api_url") || "").replace(/\/$/, ""),
-    apiKey: localStorage.getItem("stockyari_api_key") || "stockyari-v3-dev-key",
+    apiKey: localStorage.getItem("stockyari_api_key") || envKey,
   };
 }
 
@@ -14,7 +15,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   const { apiUrl, apiKey } = getApiConfig();
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "X-Stockyari-API-Key": apiKey,
+    ...(apiKey ? { "X-Stockyari-API-Key": apiKey } : {}),
     ...(init.headers as Record<string, string> | undefined),
   };
   const resp = await fetch(`${apiUrl}${path}`, { ...init, headers });

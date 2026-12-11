@@ -103,3 +103,16 @@ class AppSettingModel(Base):
     key = Column(String(128), primary_key=True)
     value = Column(Text, nullable=False)
     updated_at = Column(String(64), nullable=False)
+
+
+class TelegramDeliveryLogModel(Base):
+    __tablename__ = "telegram_delivery_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    dedup_key = Column(String(128), nullable=False, index=True)
+    event_type = Column(String(64), nullable=False)
+    symbol = Column(String(64), default="")
+    status = Column(String(32), nullable=False)
+    attempts = Column(Integer, default=1)
+    error = Column(Text, default="")
+    created_at = Column(String(64), nullable=False)

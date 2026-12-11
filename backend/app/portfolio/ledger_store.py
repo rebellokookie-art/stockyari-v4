@@ -14,6 +14,7 @@ from app.db.models import (
     Base,
     JournalEntryModel,
     RiskStateModel,
+    TelegramDeliveryLogModel,
     TradeModel,
     WorkerHeartbeatModel,
 )
@@ -336,3 +337,64 @@ class PersistentLedgerStore:
         with self.SessionLocal() as session:
             rows = session.query(AppSettingModel).all()
             return {r.key: json.loads(r.value) for r in rows}
+
+    # --- V4.1 Persistent Telegram Notification Deduplication & Delivery Logs ---
+    def has_sent_telegram_notification(self, dedup_key: str) -> bool:
+        if not self.db_available or not dedup_key:
+            return False
+        with self.SessionLocal() as session:
+            row = (
+                session.query(TelegramDeliveryLogModel)
+                .filter(TelegramDeliveryLogModel.dedup_key == dedup_key, TelegramDeliveryLogModel.status == "SENT")
+                .first()
+            )
+            return row is not None
+
+    def record_telegram_delivery(
+        self,
+        dedup_key: str,
+        event_type: str,
+        symbol: str,
+        status: str,
+        attempts: int = 1,
+        error: str = "",
+    ):
+        if not self.db_available:
+            return
+        with self.SessionLocal() as session:
+            session.add(
+                TelegramDeliveryLogModel(
+                    dedup_key=dedup_key or f"{event_type}:{datetime.utcnow().isoformat()}",
+                    event_type=event_type,
+                    symbol=symbol,
+                    status=status,
+                    attempts=int(attempts),
+                    error=error[:500] if error else "",
+                    created_at=datetime.utcnow().isoformat(),
+                )
+            )
+            session.commit()
+
+    def get_telegram_delivery_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        if not self.db_available:
+            return []
+        with self.SessionLocal() as session:
+            rows = (
+                session.query(TelegramDeliveryLogModel)
+                .order_by(TelegramDeliveryLogModel.id.desc())
+                .limit(limit)
+                .all()
+            )
+            return [
+                {
+                    "id": r.id,
+                    "dedup_key": r.dedup_key,
+                    "event_type": r.event_type,
+                    "symbol": r.symbol,
+                    "status": r.status,
+                    "attempts": r.attempts,
+                    "error": r.error,
+                    "created_at": r.created_at,
+                }
+                for r in rows
+            ]

@@ -1,7 +1,12 @@
+import logging
+import os
 from dataclasses import dataclass, asdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
+
+from app.ai.research_agent import evaluate_setup_with_llm
+from app.learning.self_improve import SelfLearningEngine
 
 from app.config import RISK_POLICY
 from app.models.schemas import (
@@ -52,14 +57,18 @@ class AutonomousOrchestrator:
 
     def __init__(self, ledger: PersistentLedgerStore, notifier: Optional[TelegramNotifier] = None):
         self.ledger = ledger
-        self.notifier = notifier or TelegramNotifier()
+        self.notifier = notifier or TelegramNotifier(ledger=ledger)
+        if self.notifier.ledger is None:
+            self.notifier.ledger = ledger
         self.risk = DeterministicRiskEngine()
         self.gateway = PaperExecutionGateway()
         self.research_agent = MarketResearchAgent()
         self.strategy_agent = StrategySelectionAgent()
         self.allocation_agent = CapitalAllocationAgent()
         self.portfolio_agent = PortfolioManagementAndLearningAgent()
+        self.learning_engine = SelfLearningEngine()
         self.control = AutonomyControlState()
+        self._logger = logging.getLogger("stockyari.orchestrator")
 
     def recover_and_reconcile_on_restart(self) -> bool:
         """Recovers persisted open positions, realized losses, and control state after restart."""
@@ -166,6 +175,11 @@ class AutonomousOrchestrator:
             return {"approved": False, "reason": val.reason}
 
         order = self.gateway.execute_paper_order(proposal, val.approved_quantity, now_ist)
+        if order.status != "FILLED" or order.quantity <= 0:
+            self.ledger.append_audit_log("PAPER_RECOVERED_FLAT", {"order_id": order.order_id, "symbol": order.symbol, "status": order.status})
+            return {"approved": False, "reason": f"Order recovered flat ({order.status}); no position opened."}
+
+        agent_name = "Manual Paper Trade" if proposal.strategy_name == "MANUAL_PAPER" else "Strategy Agent"
         trade_dict = {
             "order_id": order.order_id,
             "proposal_id": order.proposal_id,
@@ -173,6 +187,7 @@ class AutonomousOrchestrator:
             "asset_type": order.asset_type.value,
             "side": order.side.value,
             "strategy_name": proposal.strategy_name,
+            "agent_name": agent_name,
             "quantity": order.quantity,
             "entry_price": order.fill_price,
             "stop_loss": order.stop_loss,
@@ -191,8 +206,8 @@ class AutonomousOrchestrator:
         self.ledger.save_trade(trade_dict)
         self.ledger.append_audit_log("PAPER_FILL", {"order_id": order.order_id, "symbol": order.symbol, "qty": order.quantity, "risk": val.allocated_risk})
         self.control.last_execution_at = now_ist.isoformat()
-        self.notifier.send_trade_open(trade_dict)
-        return {"approved": True, "order": trade_dict, "validation": asdict(val)}
+        telegram_sent = self.notifier.send_trade_open(trade_dict)
+        return {"approved": True, "order": trade_dict, "validation": asdict(val), "telegram_notified": telegram_sent}
 
     def close_trade_by_id(self, order_id: str, exit_price: float, reason: str = "MANUAL_EXIT", now_ist: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
@@ -240,10 +255,19 @@ class AutonomousOrchestrator:
         for t in self.ledger.get_open_trades():
             if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 q = quotes.get(t["symbol"])
-                exit_px = q.ltp if (q and q.ltp > 0) else t["entry_price"]
-                res = self.close_trade_by_id(t["order_id"], exit_px, reason="EOD_1500_SQUAREOFF", now_ist=now)
-                if res:
-                    closed.append(t["order_id"])
+                if q and q.ltp > 0 and q.status in (DataStatus.LIVE, DataStatus.DELAYED, DataStatus.CACHED):
+                    res = self.close_trade_by_id(t["order_id"], q.ltp, reason="EOD_1500_SQUAREOFF", now_ist=now)
+                    if res:
+                        closed.append(t["order_id"])
+                else:
+                    self._logger.error("15:00 IST square-off blocked for %s (%s): no valid LIVE/DELAYED/CACHED quote available.", t["symbol"], t["order_id"])
+                    self.ledger.append_audit_log("SQUAREOFF_BLOCKED_NO_QUOTE", {"order_id": t["order_id"], "symbol": t["symbol"]})
+                    self.notifier.send_safe(
+                        f"STOCKYARI AI — SQUAREOFF DELAYED\n\nSymbol: {t['symbol']} ({t['order_id']})\nReason: No valid live or cached quote available.",
+                        dedup_key=f"SQ_NO_Q:{t['order_id']}:{now.strftime('%Y-%m-%d-%H')}",
+                        event_type="SQUAREOFF_NO_QUOTE",
+                        symbol=t["symbol"],
+                    )
         return closed
 
     def run_cycle(
@@ -281,6 +305,33 @@ class AutonomousOrchestrator:
             self.control.options_enabled,
             self.control.swing_enabled,
         )
+
+        # 4b. AI Analysis / Learning Agent (when LLM API key is configured; fail-safe to deterministic rules)
+        if ranked and self.control.learning_enabled and (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):
+            reviewed = []
+            for cand in ranked:
+                ai_eval = evaluate_setup_with_llm({
+                    "symbol": cand.get("symbol"),
+                    "strategy_name": cand.get("strategy_name"),
+                    "asset_type": cand.get("asset_type").value if hasattr(cand.get("asset_type"), "value") else str(cand.get("asset_type")),
+                    "entry_price": cand.get("entry_price"),
+                    "stop_loss": cand.get("stop_loss"),
+                    "target_price": cand.get("target_price"),
+                    "market_regime": regime.value,
+                })
+                flags = ai_eval.get("risk_flags") or []
+                if "LLM_ERROR_FAIL_SAFE" in flags:
+                    reason = "Configured AI provider failed; blocking all new entries for this cycle."
+                    self.ledger.append_audit_log("AI_PROVIDER_FAILURE_BLOCK", {"symbol": cand.get("symbol"), "reasoning": ai_eval.get("reasoning", "")})
+                    self.control.current_agent_state = f"BLOCKED: {reason}"
+                    return {"status": "BLOCKED", "reason": reason, "exits": exits_executed, "new_orders": []}
+                if ai_eval.get("decision") == "NO_TRADE":
+                    self.ledger.append_audit_log("AI_VETO", {"symbol": cand.get("symbol"), "reasoning": ai_eval.get("reasoning", "")})
+                    continue
+                if ai_eval.get("reasoning"):
+                    cand["reasoning"] = f"{cand.get('reasoning', '')} | AI: {ai_eval['reasoning'][:140]}"
+                reviewed.append(cand)
+            ranked = reviewed
 
         # 5. Capital Allocation Agent
         remaining_swing = max(0.0, self.risk.max_aggregate_swing_risk - self.risk.open_swing_risk)
@@ -327,9 +378,11 @@ class AutonomousOrchestrator:
             if not q or q.ltp <= 0:
                 continue
 
+            old_sl = float(t["stop_loss"])
             if self._apply_trailing_sl(t, q.ltp):
                 self.ledger.save_trade(t)
-                self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "new_sl": t["stop_loss"]})
+                self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "old_sl": old_sl, "new_sl": t["stop_loss"]})
+                self.notifier.send_trailing_sl_update(t, old_sl, float(t["stop_loss"]))
 
             # Force 15:00 IST square-off for Intraday & Options; preserve Swing
             if now_ist.time() >= RISK_POLICY.INTRADAY_FORCE_SQUAREOFF and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
@@ -354,7 +407,12 @@ class AutonomousOrchestrator:
 
         alerts = self.risk.update_intraday_options_mtm(realized_intraday, unrealized_intraday)
         for a in alerts:
-            self.notifier.send_safe(a)
+            if "RISK_WARNING_2400" in a:
+                self.notifier.send_daily_risk_warning(self.risk.intraday_options_daily_loss, today_ist)
+            elif "DAILY_LOSS_LOCK_3000" in a:
+                self.notifier.send_daily_loss_lock(self.risk.intraday_options_daily_loss, today_ist)
+            else:
+                self.notifier.send_safe(a)
         return exits
 
     def get_portfolio_summary(self, quotes: Optional[Dict[str, MarketDataRecord]] = None) -> Dict[str, Any]:

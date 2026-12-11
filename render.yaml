@@ -1,12 +1,31 @@
+databases:
+  - name: stockyari-db
+    databaseName: stockyari_v4
+    user: stockyari
+
 services:
   - type: web
     name: stockyari-backend
     env: python
-    buildCommand: pip install -r backend/requirements.txt
-    startCommand: uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    buildCommand: pip install -r backend/requirements.txt && (cd frontend && npm ci && npm run build)
+    startCommand: sh -c "cd backend && PYTHONPATH=. alembic upgrade head && cd .. && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT"
     envVars:
+      - key: STOCKYARI_ENV
+        value: production
       - key: EXECUTION_MODE
         value: PAPER_ONLY
+      - key: STOCKYARI_API_KEY
+        generateValue: true
+      - key: TELEGRAM_NOTIFICATIONS_ENABLED
+        value: "true"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: stockyari-db
+          property: connectionString
 
   - type: worker
     name: stockyari-autonomous-worker
@@ -14,5 +33,17 @@ services:
     buildCommand: pip install -r backend/requirements.txt
     startCommand: PYTHONPATH=backend python -m app.worker
     envVars:
+      - key: STOCKYARI_ENV
+        value: production
       - key: EXECUTION_MODE
         value: PAPER_ONLY
+      - key: TELEGRAM_NOTIFICATIONS_ENABLED
+        value: "true"
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: DATABASE_URL
+        fromDatabase:
+          name: stockyari-db
+          property: connectionString

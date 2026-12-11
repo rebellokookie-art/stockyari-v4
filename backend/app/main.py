@@ -11,7 +11,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from app.security import is_authorized_api_key
+from app.data.nse_calendar import is_nse_trading_day
+from app.security import is_authorized_api_key, is_production_env
 
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
@@ -22,6 +23,7 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.indicators import atr, ema, rsi
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
+from app.worker import run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -43,7 +45,7 @@ app.add_middleware(
 )
 
 _ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
-_notifier = TelegramNotifier()
+_notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
@@ -150,6 +152,28 @@ def emergency_pause():
     return _orchestrator.get_control_center_status()
 
 
+@app.post("/api/autonomy/run-cycle", dependencies=[Depends(verify_api_key)])
+def trigger_autonomy_cycle():
+    return run_single_worker_tick(_orchestrator, _failover)
+
+
+@app.get("/api/alerts/telegram/status", dependencies=[Depends(verify_api_key)])
+def telegram_status():
+    return _notifier.get_status()
+
+
+@app.post("/api/alerts/telegram/test", dependencies=[Depends(verify_api_key)])
+def telegram_test():
+    res = _notifier.send_test_notification()
+    _ledger.append_audit_log("TELEGRAM_TEST", {"ok": res.get("ok"), "configured": res.get("configured")})
+    return res
+
+
+@app.get("/api/alerts/telegram/logs", dependencies=[Depends(verify_api_key)])
+def telegram_logs():
+    return {"logs": _ledger.get_telegram_delivery_logs(100)}
+
+
 # --- Broker & Failover Routes ---
 @app.post("/api/broker/kotak/login", dependencies=[Depends(verify_api_key)])
 def kotak_login(req: KotakLoginRequest):
@@ -227,21 +251,31 @@ def market_history(symbol: str, interval: str = "15m", days: int = 10):
 
 @app.get("/api/market/option-chain/{symbol}", dependencies=[Depends(verify_api_key)])
 def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
-    raw = _failover.get_option_chain(symbol.upper(), expiry=expiry)
+    sym = symbol.upper()
+    raw = _failover.get_option_chain(sym, expiry=expiry)
     chain = raw.get("chain", [])
     analytics = analyze_option_chain(chain) if chain else {}
-    spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 24500.0)
-    atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if chain else None
-    greeks = black_scholes_greeks(spot, atm["strike"], 7 / 365.0, 0.07, 0.14, "CE") if atm else {}
-    step = 50 if symbol.upper() == "NIFTY" else 100
-    lot_sz = 75 if symbol.upper() == "NIFTY" else 30
-    atm_strike = atm["strike"] if atm else round(spot / step) * step
-    payoff = calculate_defined_risk_payoff([
-        OptionLeg(symbol=symbol.upper(), strike=atm_strike, option_type="CE", side=Side.BUY, premium=140.0, lots=1, lot_size=lot_sz),
-        OptionLeg(symbol=symbol.upper(), strike=atm_strike + step, option_type="CE", side=Side.SELL, premium=85.0, lots=1, lot_size=lot_sz),
-    ])
+    spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 0.0)
+    atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if (chain and spot > 0) else None
+    atm_iv = (float(atm.get("ce_iv") or 14.0) / 100.0) if atm else 0.14
+    greeks = black_scholes_greeks(spot, atm["strike"], 7 / 365.0, 0.07, max(0.05, atm_iv), "CE") if atm else {}
+    raw_lot = (atm.get("lot_size") if atm else None) or raw.get("lot_size")
+    lot_sz = int(raw_lot) if raw_lot and int(raw_lot) > 0 else None
+    payoff = None
+    if atm and lot_sz and len(chain) >= 2:
+        atm_idx = chain.index(atm)
+        otm = chain[atm_idx + 1] if atm_idx + 1 < len(chain) else None
+        atm_prem = float(atm.get("ce_ltp") or 0.0)
+        otm_prem = float(otm.get("ce_ltp") or 0.0) if otm else 0.0
+        if atm_prem > 0 and otm is not None and otm_prem >= 0:
+            payoff = calculate_defined_risk_payoff([
+                OptionLeg(symbol=sym, strike=atm["strike"], option_type="CE", side=Side.BUY, premium=atm_prem, lots=1, lot_size=lot_sz),
+                OptionLeg(symbol=sym, strike=otm["strike"], option_type="CE", side=Side.SELL, premium=otm_prem, lots=1, lot_size=lot_sz),
+            ])
     return {
         **raw,
+        "lot_size": lot_sz,
+        "is_demo_sample": raw.get("data_status") == "DEMO_SAMPLE",
         "analytics": analytics,
         "atm_ce_greeks": greeks,
         "sample_spread_payoff": payoff,
@@ -305,7 +339,8 @@ def execute_paper_trade(req: PaperTradeRequest):
         market_regime=MarketRegime.STRONG_BULLISH if req.side == "BUY" else MarketRegime.STRONG_BEARISH,
         reasoning=req.reasoning,
     )
-    res = _orchestrator.execute_validated_proposal(prop, quote, now)
+    is_trading_day, _ = is_nse_trading_day(now)
+    res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
     return res
@@ -318,7 +353,15 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
         raise HTTPException(status_code=404, detail="Trade not found")
     q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
     valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED, DataStatus.CACHED) and q.ltp > 0
-    exit_px = req.exit_price if (req.exit_price and req.exit_price > 0) else (q.ltp if valid_q else trade["entry_price"])
+    if req.exit_price and req.exit_price > 0:
+        exit_px = req.exit_price
+    elif valid_q:
+        exit_px = q.ltp
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="No live or cached market quote available for exit; provide an explicit exit_price.",
+        )
     closed = _orchestrator.close_trade_by_id(order_id, exit_px, reason=req.reason)
     if not closed:
         raise HTTPException(status_code=400, detail="Trade is already closed")
@@ -329,7 +372,7 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
 def emergency_square_off():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()]
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     closed_ids = _orchestrator.force_square_off_intraday(quotes)
     return {"squared_off_order_ids": closed_ids, "count": len(closed_ids)}
 
@@ -403,6 +446,7 @@ class SpreadPaperRequest(BaseModel):
     long_premium: float = Field(gt=0)
     short_premium: float = Field(ge=0)
     lots: int = Field(default=1, gt=0)
+    lot_size: Optional[int] = Field(default=None, gt=0)
     option_type: str = "CE"
 
 
@@ -411,7 +455,12 @@ def execute_spread_trade(req: SpreadPaperRequest):
     now = datetime.now(IST)
     sym = req.symbol.upper()
     quote = _failover.get_quote(sym, allow_demo_preview=True)
-    lot_sz = 75 if sym == "NIFTY" else 30
+    oc = _failover.get_option_chain(sym)
+    chain = oc.get("chain") or []
+    chain_lot = oc.get("lot_size") or (chain[0].get("lot_size") if chain else None)
+    lot_sz = req.lot_size or (int(chain_lot) if chain_lot and int(chain_lot) > 0 else None)
+    if not lot_sz:
+        raise HTTPException(status_code=400, detail=f"Verified lot_size unavailable for {sym}; cannot execute spread.")
     legs = [
         OptionLeg(symbol=sym, strike=req.long_strike, option_type=req.option_type, side=Side.BUY, premium=req.long_premium, lots=req.lots, lot_size=lot_sz),
         OptionLeg(symbol=sym, strike=req.short_strike, option_type=req.option_type, side=Side.SELL, premium=req.short_premium, lots=req.lots, lot_size=lot_sz),
@@ -434,7 +483,8 @@ def execute_spread_trade(req: SpreadPaperRequest):
         max_theoretical_loss=max_loss,
         lot_size=lot_sz,
     )
-    res = _orchestrator.execute_validated_proposal(prop, quote, now)
+    is_trading_day, _ = is_nse_trading_day(now)
+    res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
     return {**res, "payoff": payoff}
@@ -442,11 +492,24 @@ def execute_spread_trade(req: SpreadPaperRequest):
 
 @app.websocket("/ws/quotes")
 async def ws_quotes(websocket: WebSocket):
-    provided_key = websocket.query_params.get("api_key") or websocket.headers.get("x-stockyari-api-key", "")
-    if not is_authorized_api_key(provided_key):
-        await websocket.close(code=1008)
-        return
-    await websocket.accept()
+    query_key = "" if is_production_env() else (websocket.query_params.get("api_key") or "")
+    provided_key = websocket.headers.get("x-stockyari-api-key") or query_key
+    if provided_key:
+        if not is_authorized_api_key(provided_key):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+    else:
+        await websocket.accept()
+        try:
+            auth_msg = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+            msg_key = auth_msg.get("api_key", "") if isinstance(auth_msg, dict) else ""
+            if not is_authorized_api_key(msg_key):
+                await websocket.close(code=1008)
+                return
+        except Exception:
+            await websocket.close(code=1008)
+            return
     try:
         while True:
             quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
