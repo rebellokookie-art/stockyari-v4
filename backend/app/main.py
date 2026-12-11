@@ -24,7 +24,6 @@ from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 
 IST = ZoneInfo("Asia/Kolkata")
-API_SECRET = os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")
 
 app = FastAPI(title="MY STOCK YAARI AI (STOCKYARI) V4", version=APP_VERSION)
 _CORS_ORIGINS = [
@@ -328,7 +327,9 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
 
 @app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
 def emergency_square_off():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()]
+    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
+    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
     closed_ids = _orchestrator.force_square_off_intraday(quotes)
     return {"squared_off_order_ids": closed_ids, "count": len(closed_ids)}
 
@@ -340,7 +341,9 @@ def list_trades():
 
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
+    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
     return _orchestrator.get_portfolio_summary(quotes)
 
 
@@ -393,13 +396,13 @@ def update_settings(req: SettingsRequest):
 
 
 class SpreadPaperRequest(BaseModel):
-    symbol: str = "NIFTY"
+    symbol: str = Field(default="NIFTY", min_length=1, max_length=24)
     strategy_name: str = "OPTIONS_BULL_CALL_SPREAD"
-    long_strike: float
-    short_strike: float
-    long_premium: float
-    short_premium: float
-    lots: int = 1
+    long_strike: float = Field(gt=0)
+    short_strike: float = Field(gt=0)
+    long_premium: float = Field(gt=0)
+    short_premium: float = Field(ge=0)
+    lots: int = Field(default=1, gt=0)
     option_type: str = "CE"
 
 
