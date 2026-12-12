@@ -263,7 +263,12 @@ class AutonomousOrchestrator:
         for t in self.ledger.get_open_trades():
             if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 q = quotes.get(t["symbol"])
-                if q and q.ltp > 0 and q.status in (DataStatus.LIVE, DataStatus.DELAYED, DataStatus.CACHED):
+                if (
+                    q
+                    and q.ltp > 0
+                    and q.status in (DataStatus.LIVE, DataStatus.DELAYED)
+                    and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
+                ):
                     res = self.close_trade_by_id(t["order_id"], q.ltp, reason="EOD_1500_SQUAREOFF", now_ist=now)
                     if res:
                         closed.append(t["order_id"])
@@ -383,7 +388,12 @@ class AutonomousOrchestrator:
 
         for t in open_trades:
             q = quotes.get(t["symbol"])
-            if not q or q.ltp <= 0:
+            if (
+                not q
+                or q.ltp <= 0
+                or q.status not in (DataStatus.LIVE, DataStatus.DELAYED)
+                or q.delay_seconds > RISK_POLICY.MAX_DATA_STALENESS_SECONDS
+            ):
                 continue
 
             old_sl = float(t["stop_loss"])
