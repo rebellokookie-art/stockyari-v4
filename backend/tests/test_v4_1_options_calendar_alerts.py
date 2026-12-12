@@ -216,8 +216,7 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
         self.assertEqual(worker_candidates, [])
 
         client = TestClient(app)
-        with patch("app.main._failover.get_quotes", return_value={"RELIANCE": live_quote}), \\
-             patch("app.main._failover.get_historical_candles", return_value={"data_status": "DEMO_SAMPLE", "candles": demo_candles}):
+        with patch("app.main._failover.get_quotes", return_value={"RELIANCE": live_quote}), patch("app.main._failover.get_historical_candles", return_value={"data_status": "DEMO_SAMPLE", "candles": demo_candles}):
             response = client.get("/api/scanner/run", headers=API_HEADERS)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["setups"], [])
@@ -238,8 +237,7 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
             "symbol": "NIFTY", "long_strike": 24500, "short_strike": 24550,
             "long_premium": 135.0, "short_premium": 110.0, "lots": 1, "option_type": "CE",
         }
-        with patch("app.main._failover.get_quote", return_value=live_quote), \\
-             patch("app.main._failover.get_option_chain", return_value=demo_chain):
+        with patch("app.main._failover.get_quote", return_value=live_quote), patch("app.main._failover.get_option_chain", return_value=demo_chain):
             response = client.post("/api/paper/execute-spread", headers=API_HEADERS, json=payload)
         self.assertEqual(response.status_code, 400)
         self.assertIn("LIVE/DELAYED option chain", response.json()["detail"])
