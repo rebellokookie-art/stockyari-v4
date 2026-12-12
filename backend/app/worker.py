@@ -32,6 +32,8 @@ def is_nse_market_hours(now_ist: datetime) -> bool:
 
 def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailoverManager) -> float:
     hist = failover.get_historical_candles("NIFTY", interval="15m", days=2)
+    if hist.get("data_status") not in ("LIVE", "DELAYED"):
+        return 0.0
     candles = hist.get("candles", [])
     if len(candles) >= 2 and candles[0]["close"] > 0:
         prev_close = candles[0]["close"]
@@ -69,68 +71,69 @@ def build_scanner_candidates(
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY") or q.ltp <= 0:
             continue
-        hist = failover.get_historical_candles(sym, interval="15m", days=10)
-        candles = hist.get("candles", [])
-        if len(candles) < 5:
+        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
+        hist = failover.get_historical_candles(sym, interval="15m", days=10)
+        candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
 
-        closes = [c["close"] for c in candles]
-        highs = [c["high"] for c in candles]
-        lows = [c["low"] for c in candles]
-        volumes = [int(c.get("volume", 0)) for c in candles]
-        avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
-        or_high = max(highs[:3]) if len(highs) >= 3 else highs[0]
-        or_low = min(lows[:3]) if len(lows) >= 3 else lows[0]
-
-        intraday_setup = evaluate_intraday_setup(
-            symbol=sym,
-            closes=closes,
-            highs=highs,
-            lows=lows,
-            volumes=volumes,
-            or_high=or_high,
-            or_low=or_low,
-            avg_volume=avg_vol,
-        )
-        if intraday_setup:
-            q_score = float(intraday_setup.get("quality_score", 75))
-            candidates.append({
-                "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
-                "symbol": sym,
-                "asset_type": AssetType.EQUITY_INTRADAY,
-                "side": Side(intraday_setup["side"]),
-                "strategy_name": intraday_setup["strategy_name"],
-                "entry_price": q.ltp,
-                "stop_loss": intraday_setup["stop_loss"],
-                "target_price": intraday_setup["target_price"],
-                "quality_score": q_score,
-                "score": q_score,
-                "reasoning": f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} RSI={intraday_setup['rsi']}",
-            })
-        else:
-            ema_fast = sum(closes[-5:]) / 5.0
-            ema_slow = sum(closes[-15:]) / min(len(closes), 15)
-            momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
-            if ema_fast > ema_slow and momentum > 0.001:
-                sl = round(q.ltp * 0.992, 2)
-                tgt = round(q.ltp * 1.018, 2)
-                q_score = round(min(92.0, 70.0 + momentum * 1000), 2)
+        if len(candles) >= 5:
+            closes = [c["close"] for c in candles]
+            highs = [c["high"] for c in candles]
+            lows = [c["low"] for c in candles]
+            volumes = [int(c.get("volume", 0)) for c in candles]
+            avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
+            or_high = max(highs[:3]) if len(highs) >= 3 else highs[0]
+            or_low = min(lows[:3]) if len(lows) >= 3 else lows[0]
+    
+            intraday_setup = evaluate_intraday_setup(
+                symbol=sym,
+                closes=closes,
+                highs=highs,
+                lows=lows,
+                volumes=volumes,
+                or_high=or_high,
+                or_low=or_low,
+                avg_volume=avg_vol,
+            )
+            if intraday_setup:
+                q_score = float(intraday_setup.get("quality_score", 75))
                 candidates.append({
                     "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
                     "symbol": sym,
                     "asset_type": AssetType.EQUITY_INTRADAY,
-                    "side": Side.BUY,
-                    "strategy_name": "INTRADAY_VWAP_MOMENTUM",
+                    "side": Side(intraday_setup["side"]),
+                    "strategy_name": intraday_setup["strategy_name"],
                     "entry_price": q.ltp,
-                    "stop_loss": sl,
-                    "target_price": tgt,
+                    "stop_loss": intraday_setup["stop_loss"],
+                    "target_price": intraday_setup["target_price"],
                     "quality_score": q_score,
                     "score": q_score,
-                    "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%",
+                    "reasoning": f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} RSI={intraday_setup['rsi']}",
                 })
-
+            else:
+                ema_fast = sum(closes[-5:]) / 5.0
+                ema_slow = sum(closes[-15:]) / min(len(closes), 15)
+                momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
+                if ema_fast > ema_slow and momentum > 0.001:
+                    sl = round(q.ltp * 0.992, 2)
+                    tgt = round(q.ltp * 1.018, 2)
+                    q_score = round(min(92.0, 70.0 + momentum * 1000), 2)
+                    candidates.append({
+                        "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
+                        "symbol": sym,
+                        "asset_type": AssetType.EQUITY_INTRADAY,
+                        "side": Side.BUY,
+                        "strategy_name": "INTRADAY_VWAP_MOMENTUM",
+                        "entry_price": q.ltp,
+                        "stop_loss": sl,
+                        "target_price": tgt,
+                        "quality_score": q_score,
+                        "score": q_score,
+                        "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%",
+                    })
+    
         swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
-        sw_candles = swing_hist.get("candles", [])
+        sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
         if len(sw_candles) >= 20:
             sw_setup = evaluate_swing_setup(
                 symbol=sym,
