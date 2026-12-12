@@ -525,9 +525,13 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-primary btn-sm" onClick={executeBullCallSpread}>
-                  Paper Bull Call Spread
+                <button className="btn btn-primary btn-sm" disabled>
+                  Options Paper Trading Disabled
                 </button>
+              </div>
+              <div className="kpi-label" style={{ marginBottom: 10 }}>
+                Options analytics are available, but paper execution is disabled until per-leg pricing,
+                mark-to-market, and safe exit handling are implemented. No live orders are sent.
               </div>
               <div className="grid-2">
                 <div className="kpi-box">
