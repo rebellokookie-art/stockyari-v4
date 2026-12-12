@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import inspect
 import time
 import unittest
@@ -29,7 +30,7 @@ from app.strategies.options_engine import evaluate_option_legs_mtm, run_options_
 from app.strategies.stock_scanner import StockScannerAgent
 
 IST = ZoneInfo("Asia/Kolkata")
-API_HEADERS = {"X-Stockyari-API-Key": "dev-local-stockyari-key"}
+API_HEADERS = {"X-Stockyari-API-Key": os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")}
 
 
 class FakeKotakV2Client:
