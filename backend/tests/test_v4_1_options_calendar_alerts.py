@@ -181,7 +181,7 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
                 "risk_flags": ["LLM_ERROR_FAIL_SAFE"],
                 "reasoning": "Timeout",
             }):
-                res = orch.run_cycle(now, quotes, candidates)
+                res = orch.run_cycle(now, quotes, candidates, vix=14.0)
                 self.assertEqual(res["status"], "BLOCKED")
                 self.assertEqual(res["new_orders"], [])
 
@@ -192,7 +192,7 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
                 "risk_flags": [],
                 "reasoning": "Bearish divergence",
             }):
-                res2 = orch.run_cycle(now, quotes, candidates)
+                res2 = orch.run_cycle(now, quotes, candidates, vix=14.0)
                 self.assertEqual(res2["status"], "OK")
                 self.assertEqual(res2["new_orders"], [])
 
@@ -290,6 +290,27 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
         )
         self.assertEqual(closed, [])
         self.assertEqual(len(ledger.get_open_trades()), 1)
+
+    def test_10_autonomous_cycle_blocks_when_live_vix_is_missing(self):
+        ledger = PersistentLedgerStore(":memory:")
+        orch = AutonomousOrchestrator(ledger)
+        now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
+        quote = MarketDataRecord("RELIANCE", 1450.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
+        candidate = {
+            "proposal_id": "NO-VIX-ENTRY",
+            "symbol": "RELIANCE",
+            "asset_type": AssetType.EQUITY_INTRADAY,
+            "side": Side.BUY,
+            "strategy_name": "ORB",
+            "entry_price": 1450.0,
+            "stop_loss": 1440.0,
+            "target_price": 1475.0,
+            "quality_score": 90.0,
+            "reasoning": "Must require live VIX",
+        }
+        result = orch.run_cycle(now, {"RELIANCE": quote}, [candidate])
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["new_orders"], [])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
