@@ -312,5 +312,25 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
         self.assertEqual(result["status"], "BLOCKED")
         self.assertEqual(result["new_orders"], [])
 
+    def test_11_autonomous_swing_scanner_never_fabricates_delivery_metrics(self):
+        now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
+        quote = MarketDataRecord("RELIANCE", 100.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
+        flat_candles = [
+            {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 10000}
+            for _ in range(60)
+        ]
+
+        class LiveOhlcWithoutDelivery:
+            def get_historical_candles(self, *args, **kwargs):
+                return {"data_status": "LIVE", "candles": flat_candles}
+            def get_option_chain(self, *args, **kwargs):
+                return {"data_status": "DEMO_SAMPLE", "chain": []}
+
+        with patch("app.worker.evaluate_intraday_setup", return_value=None), patch("app.worker.evaluate_swing_setup") as swing_eval:
+            candidates = build_scanner_candidates({"RELIANCE": quote}, LiveOhlcWithoutDelivery(), now_ist=now)
+        self.assertEqual(candidates, [])
+        swing_eval.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
