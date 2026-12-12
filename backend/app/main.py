@@ -287,7 +287,7 @@ def run_scanner():
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
     setups = []
     for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY"):
+        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
             continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
