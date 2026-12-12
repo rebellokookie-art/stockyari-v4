@@ -289,7 +289,7 @@ class AutonomousOrchestrator:
         quotes: Dict[str, MarketDataRecord],
         candidates: List[Dict],
         nifty_change_pct: float = 0.5,
-        vix: float = 14.0,
+        vix: Optional[float] = None,
         is_holiday: bool = False,
     ) -> Dict:
         self.control.last_scan_at = now_ist.isoformat()
