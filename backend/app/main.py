@@ -289,7 +289,11 @@ def run_scanner():
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY"):
             continue
+        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
+            continue
         hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+        if hist.get("data_status") not in ("LIVE", "DELAYED"):
+            continue
         closes = [c["close"] for c in hist.get("candles", [])]
         if len(closes) < 22:
             continue
@@ -454,16 +458,38 @@ class SpreadPaperRequest(BaseModel):
 def execute_spread_trade(req: SpreadPaperRequest):
     now = datetime.now(IST)
     sym = req.symbol.upper()
-    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    quote = _failover.get_quote(sym, allow_demo_preview=False)
+    if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED) or quote.ltp <= 0:
+        raise HTTPException(status_code=400, detail="A fresh LIVE/DELAYED underlying quote is required; paper spread blocked.")
+
     oc = _failover.get_option_chain(sym)
+    if oc.get("data_status") not in ("LIVE", "DELAYED"):
+        raise HTTPException(status_code=400, detail="A LIVE/DELAYED option chain is required; CACHED/DEMO_SAMPLE data cannot open a paper spread.")
     chain = oc.get("chain") or []
-    chain_lot = oc.get("lot_size") or (chain[0].get("lot_size") if chain else None)
-    lot_sz = req.lot_size or (int(chain_lot) if chain_lot and int(chain_lot) > 0 else None)
+    opt_type = req.option_type.upper()
+    if opt_type not in ("CE", "PE") or req.long_strike == req.short_strike:
+        raise HTTPException(status_code=400, detail="Invalid option type or spread strikes.")
+
+    long_row = next((r for r in chain if abs(float(r.get("strike") or 0.0) - req.long_strike) < 0.001), None)
+    short_row = next((r for r in chain if abs(float(r.get("strike") or 0.0) - req.short_strike) < 0.001), None)
+    premium_key = "ce_ltp" if opt_type == "CE" else "pe_ltp"
+    if long_row is None or short_row is None:
+        raise HTTPException(status_code=400, detail="Requested strikes are not present in the verified live option chain.")
+    long_premium = float(long_row.get(premium_key) or 0.0)
+    short_premium = float(short_row.get(premium_key) or 0.0)
+    if long_premium <= 0 or short_premium <= 0:
+        raise HTTPException(status_code=400, detail="Live option premiums are missing or invalid; paper spread blocked.")
+
+    chain_lot = oc.get("lot_size") or long_row.get("lot_size") or short_row.get("lot_size")
+    lot_sz = int(chain_lot) if chain_lot and int(chain_lot) > 0 else None
     if not lot_sz:
-        raise HTTPException(status_code=400, detail=f"Verified lot_size unavailable for {sym}; cannot execute spread.")
+        raise HTTPException(status_code=400, detail=f"Verified live lot_size unavailable for {sym}; cannot execute spread.")
+    if req.lot_size is not None and req.lot_size != lot_sz:
+        raise HTTPException(status_code=400, detail="Client lot_size does not match the verified live option chain.")
+
     legs = [
-        OptionLeg(symbol=sym, strike=req.long_strike, option_type=req.option_type, side=Side.BUY, premium=req.long_premium, lots=req.lots, lot_size=lot_sz),
-        OptionLeg(symbol=sym, strike=req.short_strike, option_type=req.option_type, side=Side.SELL, premium=req.short_premium, lots=req.lots, lot_size=lot_sz),
+        OptionLeg(symbol=sym, strike=req.long_strike, option_type=opt_type, side=Side.BUY, premium=long_premium, lots=req.lots, lot_size=lot_sz),
+        OptionLeg(symbol=sym, strike=req.short_strike, option_type=opt_type, side=Side.SELL, premium=short_premium, lots=req.lots, lot_size=lot_sz),
     ]
     payoff = calculate_defined_risk_payoff(legs)
     max_loss = max(1.0, float(payoff["max_loss"]))
@@ -473,12 +499,12 @@ def execute_spread_trade(req: SpreadPaperRequest):
         asset_type=AssetType.OPTIONS,
         side=Side.BUY,
         strategy_name=req.strategy_name,
-        entry_price=max(1.0, abs(req.long_premium - req.short_premium)),
+        entry_price=max(1.0, abs(long_premium - short_premium)),
         stop_loss=0.5,
         target_price=max(2.0, abs(req.short_strike - req.long_strike)),
         proposed_risk=max_loss,
         market_regime=MarketRegime.STRONG_BULLISH,
-        reasoning=f"Defined-risk {req.option_type} spread {req.long_strike}/{req.short_strike}",
+        reasoning=f"Defined-risk {opt_type} spread {req.long_strike}/{req.short_strike}",
         option_legs=legs,
         max_theoretical_loss=max_loss,
         lot_size=lot_sz,
