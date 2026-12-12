@@ -9,7 +9,7 @@ from app.portfolio.india_charges import calculate_indian_charges
 class MarketResearchAgent:
     """1. Evaluates data freshness/completeness and classifies market regime."""
 
-    def evaluate_market(self, quotes: Dict[str, MarketDataRecord], nifty_change_pct: float, vix: float) -> Tuple[MarketRegime, bool, str]:
+    def evaluate_market(self, quotes: Dict[str, MarketDataRecord], nifty_change_pct: float, vix: Optional[float]) -> Tuple[MarketRegime, bool, str]:
         if not quotes:
             return MarketRegime.UNCERTAIN, False, "No market quotes available."
         for sym, rec in quotes.items():
@@ -18,6 +18,8 @@ class MarketResearchAgent:
             if rec.delay_seconds > 15.0:
                 return MarketRegime.UNCERTAIN, False, f"Stale data for {sym} ({rec.delay_seconds:.1f}s)."
 
+        if vix is None or vix <= 0:
+            return MarketRegime.UNCERTAIN, False, "Live India VIX unavailable; blocking new entries."
         if vix > 22.0:
             return MarketRegime.HIGH_VOLATILITY, True, "Elevated India VIX."
         if nifty_change_pct >= 0.8:
