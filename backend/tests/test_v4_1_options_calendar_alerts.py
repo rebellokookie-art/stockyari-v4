@@ -16,7 +16,7 @@ from app.worker import build_scanner_candidates
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.options_engine import generate_options_candidates, validate_option_chain_payload
-from app.worker import run_eod_squareoff, run_single_worker_tick
+from app.worker import run_eod_squareoff, run_single_worker_tick, _generate_totp_code, _login_kotak_from_environment
 
 IST = ZoneInfo("Asia/Kolkata")
 API_HEADERS = {"X-Stockyari-API-Key": os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")}
@@ -242,6 +242,17 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("LIVE/DELAYED option chain", response.json()["detail"])
 
+
+    def test_08_worker_totp_generation_and_kotak_env_login(self):
+        # RFC 6238 SHA1 test vector: 6-digit truncation at t=59 seconds.
+        self.assertEqual(_generate_totp_code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", timestamp=59), "287082")
+        provider = MagicMock()
+        provider.is_healthy.return_value = False
+        provider.is_configured.return_value = True
+        provider.login_totp.return_value = {"ok": True}
+        with patch.dict(os.environ, {"KOTAK_TOTP_SECRET": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}, clear=False):
+            self.assertTrue(_login_kotak_from_environment(provider, force=True, timestamp=59))
+        provider.login_totp.assert_called_once_with(totp="287082")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
