@@ -19,7 +19,7 @@ class TestAutonomousTradingDayE2E(unittest.TestCase):
         # 1. System starts automatically & reconciles
         self.assertTrue(orch.recover_and_reconcile_on_restart())
 
-        # 2. 09:35 IST: Market scan identifies Intraday + Hedged Options + Swing opportunities
+        # 2. 09:35 IST: Intraday + Swing candidates open; Options is fail-closed pending leg-level exit valuation
         t_open = datetime(2026, 12, 3, 9, 35, 0)
         quotes_open = {
             "TATAMOTORS": self._quote("TATAMOTORS", 100.0, t_open),
@@ -57,21 +57,21 @@ class TestAutonomousTradingDayE2E(unittest.TestCase):
 
         res_open = orch.run_cycle(t_open, quotes_open, candidates, nifty_change_pct=0.9, vix=13.5)
         self.assertEqual(res_open["status"], "OK")
-        self.assertEqual(len(res_open["new_orders"]), 3)  # Intraday + Options + Swing executed automatically
+        self.assertEqual(len(res_open["new_orders"]), 2)  # Intraday + Swing; Options remains disabled
         self.assertLessEqual(orch.risk.intraday_options_allocated_risk, 3000.0)
         self.assertEqual(orch.risk.open_swing_risk, 3000.0)
 
-        # 3. 11:30 IST: TATAMOTORS hits Target (110.0); NIFTY_SPREAD & TRENT still open
+        # 3. 11:30 IST: TATAMOTORS and TRENT remain open; no option spread was opened
         t_mid = datetime(2026, 12, 3, 11, 30, 0)
         quotes_mid = {
-            "TATAMOTORS": self._quote("TATAMOTORS", 110.5, t_mid),
+            "TATAMOTORS": self._quote("TATAMOTORS", 105.0, t_mid),
             "NIFTY_SPREAD": self._quote("NIFTY_SPREAD", 95.0, t_mid),
             "TRENT": self._quote("TRENT", 206.0, t_mid),
         }
         res_mid = orch.run_cycle(t_mid, quotes_mid, [], nifty_change_pct=1.0, vix=13.0)
-        self.assertTrue(any("TARGET_HIT" in e for e in res_mid["exits"]))
+        self.assertEqual(res_mid["exits"], [])
 
-        # 4. 15:00 IST: Intraday/Options auto square-off; Swing (TRENT) preserved overnight
+        # 4. 15:00 IST: Intraday auto square-off; Swing (TRENT) preserved overnight
         t_eod = datetime(2026, 12, 3, 15, 0, 0)
         quotes_eod = {
             "TATAMOTORS": self._quote("TATAMOTORS", 111.0, t_eod),
@@ -86,7 +86,7 @@ class TestAutonomousTradingDayE2E(unittest.TestCase):
 
         # 5. 15:45 IST: Learning engine generates final report
         report = orch.portfolio_agent.generate_eod_learning_report(ledger.get_all_trades())
-        self.assertEqual(report["closed_trades"], 2)
+        self.assertEqual(report["closed_trades"], 1)
         self.assertEqual(report["open_swing_positions"], 1)
         self.assertGreater(report["total_net_pnl"], 0)
 
