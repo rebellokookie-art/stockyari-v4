@@ -254,5 +254,42 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
             self.assertTrue(_login_kotak_from_environment(provider, force=True, timestamp=59))
         provider.login_totp.assert_called_once_with(totp="287082")
 
+    def test_09_sample_or_stale_quotes_never_trigger_position_exit(self):
+        ledger = PersistentLedgerStore(":memory:")
+        orch = AutonomousOrchestrator(ledger)
+        now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
+        live_quote = MarketDataRecord("RELIANCE", 1450.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
+        proposal = TradeProposal(
+            proposal_id="NO-SAMPLE-EXIT",
+            symbol="RELIANCE",
+            asset_type=AssetType.EQUITY_INTRADAY,
+            side=Side.BUY,
+            strategy_name="ORB",
+            entry_price=1450.0,
+            stop_loss=1440.0,
+            target_price=1475.0,
+            proposed_risk=1000.0,
+            market_regime=MarketRegime.STRONG_BULLISH,
+            reasoning="Exit data-quality regression",
+        )
+        opened = orch.execute_validated_proposal(proposal, live_quote, now)
+        self.assertTrue(opened["approved"])
+
+        sample_quote = MarketDataRecord("RELIANCE", 2000.0, "DEMO", now, now, DataStatus.SAMPLE)
+        cycle = orch.run_cycle(now + timedelta(minutes=1), {"RELIANCE": sample_quote}, [])
+        self.assertEqual(cycle["exits"], [])
+        self.assertEqual(len(ledger.get_open_trades()), 1)
+
+        stale_cached = MarketDataRecord(
+            "RELIANCE", 2000.0, "KOTAK_NEO_API",
+            now - timedelta(minutes=5), now, DataStatus.CACHED
+        )
+        closed = orch.force_square_off_intraday(
+            {"RELIANCE": stale_cached},
+            now_ist=datetime(2026, 12, 11, 15, 1, tzinfo=IST),
+        )
+        self.assertEqual(closed, [])
+        self.assertEqual(len(ledger.get_open_trades()), 1)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
