@@ -372,3 +372,60 @@ class TelegramNotifier:
             "configured": self.is_configured(),
             "detail": "Test notification sent successfully." if ok else "Telegram API delivery failed; check bot token and chat ID.",
         }
+
+    def send_opportunity_alert(self, alert: Dict[str, Any]) -> bool:
+        """Send Telegram alert when Stock Scanner Agent detects a high-quality NSE opportunity."""
+        sym = str(alert.get("symbol", "")).upper()
+        alert_id = str(alert.get("alert_id") or f"{sym}:{alert.get('timestamp', '')}")
+        msg = (
+            "STOCKYARI AI — HIGH-QUALITY STOCK OPPORTUNITY\n\n"
+            f"Agent: {alert.get('agent_name', 'Stock Scanner Agent')}\n"
+            f"Symbol: {sym} ({alert.get('direction', 'BUY')})\n"
+            f"Pattern: {alert.get('breakout_type', 'MOMENTUM')}\n"
+            f"Entry: {format_inr(float(alert.get('entry_price') or 0))}\n"
+            f"Stop Loss: {format_inr(float(alert.get('stop_loss') or 0))}\n"
+            f"Targets: {format_inr(float(alert.get('target_1') or 0))} / {format_inr(float(alert.get('target_2') or 0))}\n"
+            f"Score: {alert.get('quality_score', 0)}/100 | RVOL: {alert.get('rvol', 1.0)}x\n"
+            f"Reason: {alert.get('reasoning', '')}\n"
+            f"Timestamp: {alert.get('timestamp', '')}\n"
+            "Status: ALERT ONLY (PAPER_ONLY)"
+        )
+        return self.send_safe(msg, dedup_key=f"OPP:{alert_id}", event_type="OPPORTUNITY_ALERT", symbol=sym)
+
+    def send_connection_failure(self, component: str, reason: str, trade_date: str) -> bool:
+        """Send Telegram alert when an agent or broker market-data feed fails."""
+        comp = str(component).upper()
+        msg = (
+            "STOCKYARI AI — CONNECTION / AGENT FAILURE\n\n"
+            f"Component: {comp}\n"
+            f"Reason: {self._mask_secret(str(reason))}\n"
+            f"Date: {trade_date}\n"
+            "Status: FAILOVER / SAFE-HALT ACTIVE"
+        )
+        return self.send_safe(msg, dedup_key=f"FAIL:{comp}:{trade_date}:{str(reason)[:40]}", event_type="CONNECTION_FAILURE", symbol=comp)
+
+    def send_daily_performance_report(
+        self,
+        portfolio_summary: Dict[str, Any],
+        agent_reports: list,
+        trade_date: str,
+    ) -> bool:
+        """Send daily portfolio & per-agent performance summary."""
+        lines = [
+            f"STOCKYARI AI — DAILY PERFORMANCE REPORT ({trade_date})",
+            "",
+            "Portfolio Type: SIMULATED PAPER PORTFOLIO (PAPER_ONLY)",
+            f"Equity: {format_inr(float(portfolio_summary.get('current_equity') or 0))}",
+            f"Realized Net P&L: {format_inr(float(portfolio_summary.get('realized_net_pnl') or 0))}",
+            f"Unrealized P&L: {format_inr(float(portfolio_summary.get('unrealized_pnl') or 0))}",
+            "",
+            "Agent Breakdown:",
+        ]
+        for ag in agent_reports:
+            lines.append(
+                f"- {ag.get('agent_name')}: {ag.get('status')} | Cycles: {ag.get('cycles_run', 0)} "
+                f"| Open: {ag.get('open_trades', 0)} | Closed: {ag.get('closed_trades', 0)} "
+                f"| Net P&L: {format_inr(float(ag.get('realized_pnl') or 0))}"
+            )
+        msg = "\n".join(lines)
+        return self.send_safe(msg, dedup_key=f"DAILY_RPT:{trade_date}", event_type="DAILY_PERFORMANCE_REPORT")

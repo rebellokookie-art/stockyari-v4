@@ -16,6 +16,7 @@ from app.security import is_authorized_api_key, is_production_env
 
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
+from app.autonomy.supervisor import CentralSupervisor
 from app.config import APP_VERSION, RISK_POLICY
 from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
@@ -23,6 +24,8 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.indicators import atr, ema, rsi
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
+from app.strategies.options_engine import run_options_safety_suite
+from app.strategies.stock_scanner import StockScannerAgent
 from app.worker import run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -49,6 +52,9 @@ _notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
+_supervisor = CentralSupervisor()
+_stock_scanner = StockScannerAgent()
+_last_options_safety: Optional[Dict[str, Any]] = None
 _audit_logs: List[Dict[str, Any]] = []
 
 
@@ -315,10 +321,22 @@ def run_scanner():
             "stop_loss": sl,
             "target_price": tgt,
         })
+    candles_map: Dict[str, Dict[str, Any]] = {}
+    for sym, q in quotes.items():
+        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
+            continue
+        if q.status in (DataStatus.LIVE, DataStatus.DELAYED):
+            candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
+    ranked_alerts = _stock_scanner.scan_universe(quotes, candles_map, now_ist=datetime.now(IST))
+    _supervisor.record_cycle_success("stock_scanner", signals_count=len(ranked_alerts))
+    for alert in ranked_alerts:
+        if alert.get("quality_score", 0) >= 80:
+            _notifier.send_opportunity_alert(alert)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
         "setups": setups,
+        "alerts": ranked_alerts,
     }
 
 
@@ -514,6 +532,47 @@ def execute_spread_trade(req: SpreadPaperRequest):
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
     return {**res, "payoff": payoff}
+
+
+@app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
+def supervisor_overview():
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    summary = _ledger.get_portfolio_summary()
+    return _supervisor.build_overview(
+        all_trades=_ledger.get_all_trades(),
+        quotes=quotes,
+        portfolio_summary=summary,
+        options_safety_report=_last_options_safety,
+    )
+
+
+@app.post("/api/options/safety-check", dependencies=[Depends(verify_api_key)])
+def options_safety_check():
+    global _last_options_safety
+    report = run_options_safety_suite(datetime.now(IST))
+    _last_options_safety = report
+    # Options paper execution stays locked until leg-level persisted monitoring is enabled,
+    # while recording deterministic verification status in the Central Supervisor.
+    _supervisor.set_options_execution_lock(
+        locked=not report["all_passed"],
+        detail=f"{report['passed_count']}/{report['total_checks']} safety checks passed",
+    )
+    _ledger.append_audit_log("OPTIONS_SAFETY_SUITE", {
+        "all_passed": report["all_passed"],
+        "passed_count": report["passed_count"],
+        "total_checks": report["total_checks"],
+    })
+    return report
+
+
+@app.post("/api/alerts/telegram/daily-report", dependencies=[Depends(verify_api_key)])
+def telegram_daily_report():
+    now = datetime.now(IST)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    summary = _ledger.get_portfolio_summary()
+    overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
+    ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
+    return {"ok": ok, "trade_date": now.strftime("%Y-%m-%d"), "agents_reported": len(overview["agents"])}
 
 
 @app.websocket("/ws/quotes")

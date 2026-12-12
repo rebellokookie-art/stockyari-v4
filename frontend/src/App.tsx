@@ -84,6 +84,8 @@ export default function App() {
   const [journal, setJournal] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [brokerStatus, setBrokerStatus] = useState<any>(null);
+  const [supervisorOverview, setSupervisorOverview] = useState<any>(null);
+  const [optionsSafety, setOptionsSafety] = useState<any>(null);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
   // Forms
@@ -153,16 +155,18 @@ export default function App() {
 
   async function loadBrainAndControl() {
     try {
-      const [b, j, l, bs] = await Promise.all([
+      const [b, j, l, bs, sup] = await Promise.all([
         apiFetch<any>("/api/ai/brain"),
         apiFetch<{ entries: any[] }>("/api/journal"),
         apiFetch<{ logs: any[] }>("/api/logs"),
         apiFetch<any>("/api/broker/status"),
+        apiFetch<any>("/api/supervisor/overview").catch(() => null),
       ]);
       setBrain(b);
       setJournal(j.entries || []);
       setLogs(l.logs || []);
       setBrokerStatus(bs);
+      if (sup) setSupervisorOverview(sup);
     } catch {
       // ignore
     }
@@ -316,6 +320,26 @@ export default function App() {
       refreshAll();
     } catch (e: any) {
       notify(e.message);
+    }
+  }
+
+  async function handleRunOptionsSafety() {
+    try {
+      const res = await apiFetch<any>("/api/options/safety-check", { method: "POST" });
+      setOptionsSafety(res);
+      setToast(`Options Safety Suite: ${res.passed_count}/${res.total_checks} checks passed`);
+      loadBrainAndControl();
+    } catch (err: any) {
+      setToast(`Options safety check failed: ${err.message}`);
+    }
+  }
+
+  async function handleSendDailyReport() {
+    try {
+      const res = await apiFetch<any>("/api/alerts/telegram/daily-report", { method: "POST" });
+      setToast(res.ok ? `Daily Telegram report sent (${res.agents_reported} agents)` : "Telegram daily report skipped (configure bot token & chat ID)");
+    } catch (err: any) {
+      setToast(`Daily report error: ${err.message}`);
     }
   }
 
@@ -684,6 +708,34 @@ export default function App() {
               <div className="card">
                 <div className="kpi-label">Profit Factor</div>
                 <div className="kpi-value">{brain?.profit_factor ?? 0}</div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="row" style={{ marginBottom: 8 }}>
+                <div className="card-title" style={{ margin: 0 }}>Central Supervisor (4 Agents)</div>
+                <span className="badge badge-live">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
+                {(supervisorOverview?.agents || []).map((ag: any) => (
+                  <div key={ag.agent_id} className="row kpi-box" style={{ fontSize: 12 }}>
+                    <div>
+                      <strong>{ag.agent_name}</strong>
+                      <div style={{ color: "var(--muted)", fontSize: 11 }}>
+                        Cycles: {ag.cycles_run} · Signals: {ag.signals_generated} · Open: {ag.open_trades} · Err: {ag.error_count}
+                      </div>
+                    </div>
+                    <span className="badge">{ag.status}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="grid-2">
+                <button className="btn btn-secondary" onClick={handleRunOptionsSafety}>
+                  Verify Options Safety ({optionsSafety ? `${optionsSafety.passed_count}/${optionsSafety.total_checks}` : "6 Checks"})
+                </button>
+                <button className="btn btn-primary" onClick={handleSendDailyReport}>
+                  Send Daily Telegram Report
+                </button>
               </div>
             </div>
 

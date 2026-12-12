@@ -211,31 +211,124 @@ class KotakNeoMarketDataProvider:
             self._record_failure(str(exc))
             return self._cached_or_unavailable(sym, now)
 
+    @staticmethod
+    def _map_kotak_interval(interval: str) -> str:
+        mapping = {
+            "1m": "1min",
+            "3m": "3min",
+            "5m": "5min",
+            "10m": "10min",
+            "15m": "15min",
+            "30m": "30min",
+            "1h": "60min",
+            "60m": "60min",
+            "1d": "D",
+            "day": "D",
+            "D": "D",
+        }
+        return mapping.get(interval, interval)
+
     def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy() or self.client is None:
             return None
         try:
             sym = symbol.upper()
             meta = KOTAK_SYMBOL_MAP.get(sym, {"exchange_segment": "nse_cm", "instrument_token": sym})
-            resp = self.client.historical_data(
-                exchange_segment=meta["exchange_segment"],
-                instrument_token=meta["instrument_token"],
-                interval=interval,
-                from_date=(datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d"),
-                to_date=datetime.now(IST).strftime("%Y-%m-%d"),
-            )
-            candles = resp.get("data") if isinstance(resp, dict) else None
+            from_dt = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
+            to_dt = datetime.now(IST).strftime("%Y-%m-%d")
+            kotak_interval = self._map_kotak_interval(interval)
+            neosymbol = f"{meta['exchange_segment']}|{meta['instrument_token']}"
+            try:
+                # Official Kotak-Neo/kotak-neo-python v2 signature
+                resp = self.client.historical_data(
+                    neosymbol=neosymbol,
+                    interval=kotak_interval,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                )
+            except TypeError:
+                # Backward-compatible fallback for older SDK/mock signatures
+                resp = self.client.historical_data(
+                    exchange_segment=meta["exchange_segment"],
+                    instrument_token=meta["instrument_token"],
+                    interval=interval,
+                    from_date=from_dt,
+                    to_date=to_dt,
+                )
+            candles = resp.get("data") if isinstance(resp, dict) else (resp if isinstance(resp, list) else None)
             return candles if isinstance(candles, list) and candles else None
         except Exception as exc:
             self._record_failure(f"Kotak historical error: {exc}")
             return None
 
-    def get_option_chain(self, symbol: str, expiry: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
+    def get_expiries(self, symbol: str) -> Optional[List[str]]:
+        """Fetch available F&O expiry dates via official Kotak Neo v2 expiries() endpoint."""
+        if not self.is_healthy() or self.client is None or not hasattr(self.client, "expiries"):
+            return None
+        try:
+            sym = symbol.upper()
+            resp = self.client.expiries(exchange="nse_fo", underlying=sym, instrument_type="option")
+            data = resp.get("data") if isinstance(resp, dict) else resp
+            if isinstance(data, list) and data:
+                return [str(x) for x in data]
+            return None
+        except Exception as exc:
+            self._record_failure(f"Kotak expiries error: {exc}")
+            return None
+
+    def get_scrip_master(self, exchange_segment: str = "nse_cm") -> Optional[Any]:
+        """Download scrip master CSV URL / file via official Kotak Neo v2 scrip_master()."""
+        if not self.is_healthy() or self.client is None or not hasattr(self.client, "scrip_master"):
+            return None
+        try:
+            return self.client.scrip_master(exchange_segment=exchange_segment)
+        except Exception as exc:
+            self._record_failure(f"Kotak scrip_master error: {exc}")
+            return None
+
+    def create_websocket_feed(
+        self,
+        on_message: Optional[Any] = None,
+        on_error: Optional[Any] = None,
+        on_open: Optional[Any] = None,
+        on_close: Optional[Any] = None,
+    ) -> Optional[Any]:
+        """Create read-only market data WebSocket stream via official Kotak Neo v2 SDK."""
+        if not self.is_healthy() or self.client is None or not hasattr(self.client, "create_websocket"):
+            return None
+        try:
+            ws = self.client.create_websocket(
+                on_message=on_message,
+                on_error=on_error,
+                on_open=on_open,
+                on_close=on_close,
+            )
+            return ws
+        except Exception as exc:
+            self._record_failure(f"Kotak websocket init error: {exc}")
+            return None
+
+    def get_option_chain(self, symbol: str, expiry: Optional[str] = None, count: int = 40) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy() or self.client is None:
             return None
         try:
-            resp = self.client.option_chain(symbol=symbol.upper(), expiry=expiry)
-            data = resp.get("data") if isinstance(resp, dict) else None
+            sym = symbol.upper()
+            target_expiry = expiry
+            if not target_expiry:
+                exps = self.get_expiries(sym)
+                target_expiry = exps[0] if exps else None
+            try:
+                # Official Kotak-Neo/kotak-neo-python v2 signature
+                resp = self.client.option_chain(
+                    exchange="nse_fo",
+                    underlying=sym,
+                    expiry=target_expiry,
+                    instrument_type="option",
+                    count=count,
+                )
+            except TypeError:
+                resp = self.client.option_chain(symbol=sym, expiry=target_expiry)
+            data = resp.get("data") if isinstance(resp, dict) else (resp if isinstance(resp, list) else None)
             return data if isinstance(data, list) and data else None
         except Exception as exc:
             self._record_failure(f"Kotak option_chain error: {exc}")
