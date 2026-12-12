@@ -26,6 +26,7 @@ log = logging.getLogger("stockyari.data.failover")
 DEFAULT_UNIVERSE = [
     "NIFTY",
     "BANKNIFTY",
+    "INDIAVIX",
     "RELIANCE",
     "TCS",
     "HDFCBANK",
