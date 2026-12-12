@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
+from app.config import RISK_POLICY
 from app.data.kotak_neo_provider import KotakNeoMarketDataProvider
 from app.data.providers import DemoMarketDataProvider
 from app.data.upstox_provider import UpstoxMarketDataProvider
@@ -164,6 +165,32 @@ class MarketDataFailoverManager:
             candles.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": vol})
             price = c
         return {"symbol": sym, "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "candles": candles}
+
+    def get_expiries(self, symbol: str = "NIFTY") -> Dict[str, Any]:
+        sym = symbol.upper()
+        if self.kotak.is_healthy():
+            exps = self.kotak.get_expiries(sym)
+            if exps:
+                return {"symbol": sym, "data_status": "LIVE", "provider": self.kotak.provider_name(), "expiries": exps}
+        if self.upstox.is_healthy():
+            oc = self.upstox.get_option_chain(sym)
+            if oc:
+                exps = sorted({str(r.get("expiry")) for r in oc if r.get("expiry")})
+                if exps:
+                    return {"symbol": sym, "data_status": "LIVE", "provider": self.upstox.provider_name(), "expiries": exps}
+        return {"symbol": sym, "data_status": "UNAVAILABLE", "provider": "NONE", "expiries": []}
+
+    def get_account_balance(self) -> Dict[str, Any]:
+        """Reads authorized account balance if supported, otherwise clearly labels as SIMULATED."""
+        if self.kotak.is_healthy():
+            limits = self.kotak.get_account_limits()
+            if limits and limits.get("available_capital") is not None:
+                return limits
+        return {
+            "source": "SIMULATED_PAPER_LEDGER",
+            "is_simulated": True,
+            "available_capital": RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL,
+        }
 
     def _normalize_live_chain(self, sym: str, provider_name: str, raw: Any, expiry: Optional[str]) -> Dict[str, Any]:
         chain = raw.get("chain", raw.get("data", [])) if isinstance(raw, dict) else raw
