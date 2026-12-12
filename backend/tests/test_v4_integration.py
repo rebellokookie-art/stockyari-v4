@@ -70,7 +70,8 @@ class TestStockYariV4Integration(unittest.TestCase):
 
         scan = client.get("/api/scanner/run", headers=API_HEADERS)
         self.assertEqual(scan.status_code, 200)
-        self.assertGreater(len(scan.json()["setups"]), 0)
+        # With demo quotes/history, scanner must not generate tradable setups.
+        self.assertEqual(scan.json()["setups"], [])
 
     def test_02_paper_trade_blocked_on_demo_sample_data(self):
         client = TestClient(app)
@@ -78,18 +79,19 @@ class TestStockYariV4Integration(unittest.TestCase):
         _failover.kotak.session_active = False
         _failover.upstox.access_token = ""
 
-        resp = client.post(
-            "/api/paper/execute",
-            headers=API_HEADERS,
-            json={
-                "symbol": "RELIANCE",
-                "asset_type": "EQUITY_INTRADAY",
-                "side": "BUY",
-                "stop_loss": 1290.0,
-                "target_price": 1330.0,
-                "proposed_risk": 1000.0,
-            },
-        )
+        with patch("app.main.is_nse_trading_day", return_value=(True, "TEST_TRADING_DAY")):
+            resp = client.post(
+                "/api/paper/execute",
+                headers=API_HEADERS,
+                json={
+                    "symbol": "RELIANCE",
+                    "asset_type": "EQUITY_INTRADAY",
+                    "side": "BUY",
+                    "stop_loss": 1290.0,
+                    "target_price": 1330.0,
+                    "proposed_risk": 1000.0,
+                },
+            )
         self.assertEqual(resp.status_code, 400)
         self.assertIn("SAMPLE", resp.json()["detail"])
 
