@@ -537,7 +537,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
 @app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
 def supervisor_overview():
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
-    summary = _ledger.get_portfolio_summary()
+    summary = _orchestrator.get_portfolio_summary(quotes)
     return _supervisor.build_overview(
         all_trades=_ledger.get_all_trades(),
         quotes=quotes,
@@ -569,7 +569,7 @@ def options_safety_check():
 def telegram_daily_report():
     now = datetime.now(IST)
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
-    summary = _ledger.get_portfolio_summary()
+    summary = _orchestrator.get_portfolio_summary(quotes)
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
     return {"ok": ok, "trade_date": now.strftime("%Y-%m-%d"), "agents_reported": len(overview["agents"])}
