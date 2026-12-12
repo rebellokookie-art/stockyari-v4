@@ -18,11 +18,12 @@ from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import RISK_POLICY
 from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
 from app.data.nse_calendar import is_nse_trading_day
-from app.models.schemas import AssetType, DataStatus, MarketRegime, Side
+from app.models.schemas import DataStatus, MarketRegime
 from app.portfolio.ledger_store import PersistentLedgerStore
-from app.strategies.intraday import evaluate_intraday_setup
-from app.strategies.options_engine import generate_options_candidates
-from app.strategies.swing import evaluate_swing_setup
+from app.strategies.intraday import IntradayAgent, evaluate_intraday_setup
+from app.strategies.options_engine import OptionsAgent, generate_options_candidates
+from app.strategies.scanner_agent import StockScannerAgent
+from app.strategies.swing import SwingTradingAgent, evaluate_swing_setup
 
 IST = ZoneInfo("Asia/Kolkata")
 logging.basicConfig(level=logging.INFO)
@@ -65,7 +66,7 @@ def _login_kotak_from_environment(provider: Any, force: bool = False, timestamp:
 
 
 def is_nse_market_hours(now_ist: datetime) -> bool:
-    if now_ist.weekday() >= 5:  # Sat/Sun
+    if now_ist.weekday() >= 5:
         return False
     t = now_ist.time()
     return time(9, 15) <= t <= time(15, 30)
@@ -92,7 +93,10 @@ def build_scanner_candidates(
 ) -> List[Dict[str, Any]]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     candidates: List[Dict[str, Any]] = []
-    now_tag = now.strftime("%Y%m%d%H%M")
+    options_agent = OptionsAgent()
+    intraday_agent = IntradayAgent()
+    swing_agent = SwingTradingAgent()
+
     nifty_daily = failover.get_historical_candles("NIFTY", interval="1d", days=60)
     nifty_closes = (
         [float(c["close"]) for c in nifty_daily.get("candles", [])]
@@ -100,12 +104,12 @@ def build_scanner_candidates(
         else []
     )
 
-    # 1. Autonomous Defined-Risk Options Candidates (strictly from LIVE/DELAYED option chains)
+    # 1. Options Agent (strictly from LIVE/DELAYED option chains)
     for idx_sym in ("NIFTY", "BANKNIFTY"):
         if idx_sym in quotes and quotes[idx_sym].status in (DataStatus.LIVE, DataStatus.DELAYED):
             raw_oc = failover.get_option_chain(idx_sym)
             candidates.extend(
-                generate_options_candidates(
+                options_agent.analyze_chain(
                     symbol=idx_sym,
                     raw_chain=raw_oc,
                     regime=regime,
@@ -114,114 +118,27 @@ def build_scanner_candidates(
                 )
             )
 
-    # 2. Equity Intraday & Swing Candidates
+    # 2. Intraday Agent & Swing Trading Agent
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
             continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
+
         hist = failover.get_historical_candles(sym, interval="15m", days=10)
         candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
-
         if len(candles) >= 5:
-            closes = [c["close"] for c in candles]
-            highs = [c["high"] for c in candles]
-            lows = [c["low"] for c in candles]
-            volumes = [int(c.get("volume", 0)) for c in candles]
-            avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
-            or_high = max(highs[:3]) if len(highs) >= 3 else highs[0]
-            or_low = min(lows[:3]) if len(lows) >= 3 else lows[0]
-    
-            intraday_setup = evaluate_intraday_setup(
-                symbol=sym,
-                closes=closes,
-                highs=highs,
-                lows=lows,
-                volumes=volumes,
-                or_high=or_high,
-                or_low=or_low,
-                avg_volume=avg_vol,
-            )
-            if intraday_setup:
-                q_score = float(intraday_setup.get("quality_score", 75))
-                candidates.append({
-                    "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
-                    "symbol": sym,
-                    "asset_type": AssetType.EQUITY_INTRADAY,
-                    "side": Side(intraday_setup["side"]),
-                    "strategy_name": intraday_setup["strategy_name"],
-                    "entry_price": q.ltp,
-                    "stop_loss": intraday_setup["stop_loss"],
-                    "target_price": intraday_setup["target_price"],
-                    "quality_score": q_score,
-                    "score": q_score,
-                    "reasoning": f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} RSI={intraday_setup['rsi']}",
-                })
-            else:
-                ema_fast = sum(closes[-5:]) / 5.0
-                ema_slow = sum(closes[-15:]) / min(len(closes), 15)
-                momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
-                if ema_fast > ema_slow and momentum > 0.001:
-                    sl = round(q.ltp * 0.992, 2)
-                    tgt = round(q.ltp * 1.018, 2)
-                    q_score = round(min(92.0, 70.0 + momentum * 1000), 2)
-                    candidates.append({
-                        "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
-                        "symbol": sym,
-                        "asset_type": AssetType.EQUITY_INTRADAY,
-                        "side": Side.BUY,
-                        "strategy_name": "INTRADAY_VWAP_MOMENTUM",
-                        "entry_price": q.ltp,
-                        "stop_loss": sl,
-                        "target_price": tgt,
-                        "quality_score": q_score,
-                        "score": q_score,
-                        "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%",
-                    })
-    
+            int_cand = intraday_agent.analyze_symbol(sym, q, candles, now_ist=now)
+            if int_cand:
+                candidates.append(int_cand)
+
         swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
         sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
         if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
-            last_candle = sw_candles[-1]
-            delivery_pct_raw = last_candle.get("delivery_pct", last_candle.get("delivery_percentage"))
-            if delivery_pct_raw is None:
-                delivery_qty = last_candle.get("delivery_qty", last_candle.get("delivery_quantity"))
-                traded_qty = last_candle.get("volume", last_candle.get("traded_quantity"))
-                if delivery_qty is not None and traded_qty:
-                    delivery_pct_raw = (float(delivery_qty) / float(traded_qty)) * 100.0
+            sw_cand = swing_agent.analyze_symbol(sym, q, sw_candles, nifty_closes, now_ist=now)
+            if sw_cand:
+                candidates.append(sw_cand)
 
-            stock_base = float(sw_candles[-20]["close"])
-            nifty_base = float(nifty_closes[-20])
-            stock_last = float(sw_candles[-1]["close"])
-            nifty_last = float(nifty_closes[-1])
-            if delivery_pct_raw is None or min(stock_base, nifty_base, stock_last, nifty_last) <= 0:
-                continue
-            delivery_pct = float(delivery_pct_raw)
-            rs_vs_nifty = (stock_last / stock_base) / (nifty_last / nifty_base)
-            sw_setup = evaluate_swing_setup(
-                symbol=sym,
-                closes=[float(c["close"]) for c in sw_candles],
-                highs=[float(c["high"]) for c in sw_candles],
-                lows=[float(c["low"]) for c in sw_candles],
-                volumes=[int(c.get("volume", 0)) for c in sw_candles],
-                delivery_pct=delivery_pct,
-                rs_vs_nifty=rs_vs_nifty,
-            )
-            if sw_setup:
-                sw_score = float(sw_setup.get("quality_score", 80))
-                candidates.append({
-                    "proposal_id": f"AUTO-SWG-{sym}-{now_tag}",
-                    "symbol": sym,
-                    "asset_type": AssetType.EQUITY_SWING,
-                    "side": Side(sw_setup["side"]),
-                    "strategy_name": sw_setup["strategy_name"],
-                    "entry_price": q.ltp,
-                    "stop_loss": sw_setup["stop_loss"],
-                    "target_price": sw_setup["target_price"],
-                    "quality_score": sw_score,
-                    "score": sw_score,
-                    "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
-                })
     return candidates
 
 
@@ -249,6 +166,26 @@ def run_single_worker_tick(
     }
 
     if is_nse_market_hours(now) and not effective_holiday:
+        if not any_live:
+            orchestrator.supervisor.record_missed_cycle("Stock Scanner Agent", "No LIVE/DELAYED quotes available", now)
+            orchestrator.notifier.send_system_failure_alert(
+                "MARKET_DATA_FEED",
+                f"Active provider={failover.active_provider}, status={failover.active_data_status}",
+                dedup_bucket=now.strftime("%Y-%m-%d-%H"),
+            )
+
+        # Dedicated Stock Scanner Agent pass
+        scanner_agent = StockScannerAgent()
+        hist_map: Dict[str, Dict[str, Any]] = {}
+        for sym, q in quotes.items():
+            if sym not in ("NIFTY", "BANKNIFTY", "INDIAVIX") and q.status in (DataStatus.LIVE, DataStatus.DELAYED):
+                hist_map[sym] = failover.get_historical_candles(sym, interval="15m", days=10)
+        scanner_alerts = scanner_agent.scan(quotes, hist_map)
+        orchestrator.supervisor.record_agent_run("Stock Scanner Agent", now, signals_count=len(scanner_alerts))
+        for alert in scanner_alerts[:3]:
+            if alert.get("quality_score", 0.0) >= scanner_agent.config.high_quality_alert_threshold:
+                orchestrator.notifier.send_opportunity_alert({**alert, "ts": now.isoformat()})
+
         nifty_chg = _compute_nifty_change_pct(quotes, failover)
         vix_quote = quotes.get("INDIAVIX")
         vix = (
@@ -267,8 +204,22 @@ def run_single_worker_tick(
             regime=regime,
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
         )
-        cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
+        option_chains: Dict[str, Dict[str, Any]] = {}
+        open_opt_syms = {t["symbol"] for t in orchestrator.ledger.get_open_trades() if t["asset_type"] == "OPTIONS"}
+        for osym in open_opt_syms:
+            option_chains[osym] = failover.get_option_chain(osym)
+
+        cycle_res = orchestrator.run_cycle(
+            now,
+            quotes,
+            candidates,
+            nifty_change_pct=nifty_chg,
+            vix=vix,
+            is_holiday=effective_holiday,
+            option_chains=option_chains,
+        )
         summary["cycle"] = cycle_res
+        summary["scanner_alerts_count"] = len(scanner_alerts)
     else:
         reason = cal_reason if effective_holiday else "OUTSIDE_MARKET_HOURS"
         summary["cycle"] = {"status": "OUTSIDE_TRADING_SESSION", "reason": reason, "exits": [], "new_orders": []}
@@ -280,9 +231,14 @@ def run_single_worker_tick(
 def run_eod_squareoff(orchestrator: AutonomousOrchestrator, failover: MarketDataFailoverManager, now_ist: Optional[datetime] = None) -> List[str]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     quotes = failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
-    closed = orchestrator.force_square_off_intraday(quotes, now_ist=now)
+    option_chains = {
+        t["symbol"]: failover.get_option_chain(t["symbol"])
+        for t in orchestrator.ledger.get_open_trades()
+        if t["asset_type"] == "OPTIONS"
+    }
+    closed = orchestrator.force_square_off_intraday(quotes, now_ist=now, option_chains=option_chains)
     open_swing = sum(1 for t in orchestrator.ledger.get_open_trades() if t["asset_type"] == "EQUITY_SWING")
-    summary = orchestrator.get_portfolio_summary(quotes)
+    summary = orchestrator.get_portfolio_summary(quotes, option_chains=option_chains, balance_info=failover.get_account_balance())
     orchestrator.notifier.send_eod_squareoff_summary(
         closed_count=len(closed),
         preserved_swing_count=open_swing,
@@ -294,14 +250,13 @@ def run_eod_squareoff(orchestrator: AutonomousOrchestrator, failover: MarketData
 
 def run_eod_pnl_report(orchestrator: AutonomousOrchestrator) -> bool:
     summary = orchestrator.get_portfolio_summary()
-    msg = (
-        f"[STOCKYARI 15:30 IST DAILY SUMMARY]\n"
-        f"Equity: ₹{summary['current_equity']:,.2f}\n"
-        f"Realized Net P&L: ₹{summary['realized_net_pnl']:,.2f}\n"
-        f"Charges: ₹{summary['total_charges']:,.2f}\n"
-        f"Win Rate: {summary['win_rate']}% | Closed: {summary['closed_count']}"
+    snap = orchestrator.supervisor.get_snapshot()
+    trade_date = datetime.now(IST).strftime("%Y-%m-%d")
+    return orchestrator.notifier.send_daily_performance_report(
+        summary=summary,
+        agent_snapshot=snap.get("agents", {}),
+        trade_date=trade_date,
     )
-    return orchestrator.notifier.send_safe(msg, event_type="EOD_PNL_REPORT")
 
 
 def run_post_market_learning(orchestrator: AutonomousOrchestrator) -> Dict[str, Any]:

@@ -1,12 +1,14 @@
-"""Autonomous Defined-Risk Options Candidate Generator & Validator for StockYari V4.1.
+"""Autonomous Defined-Risk Options Agent & Leg-Level Valuation Engine for StockYari V4.1.
 
 Strictly requires LIVE or DELAYED option-chain data from Kotak Neo / Upstox.
 Validates expiry, strike, lot size, premiums, liquidity, bid-ask spreads, IV, and Greeks.
+Implements accurate leg-level pricing, MTM P&L, and safe exit valuation.
 Never fabricates premiums, lot sizes, or expiries.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -86,7 +88,6 @@ def validate_option_chain_payload(
         if not (3.0 <= ce_iv <= 150.0 and 3.0 <= pe_iv <= 150.0):
             continue
 
-        # Validate bid-ask spread when depth quotes are present
         ce_bid = float(row.get("ce_bid") or ce_ltp)
         ce_ask = float(row.get("ce_ask") or ce_ltp)
         pe_bid = float(row.get("pe_bid") or pe_ltp)
@@ -122,6 +123,61 @@ def validate_option_chain_payload(
     return True, "VALID", validated_rows, spot, lot_size, expiry_dt
 
 
+def price_option_legs_from_chain(
+    option_legs: List[Dict[str, Any]],
+    raw_chain: Dict[str, Any],
+) -> Tuple[bool, str, List[Dict[str, Any]], float, float]:
+    """Computes accurate leg-level marks, net spread value, and MTM P&L from a LIVE/DELAYED chain."""
+    if not option_legs:
+        return False, "No persisted option legs available for leg-level valuation.", [], 0.0, 0.0
+    data_status = str((raw_chain or {}).get("data_status", "UNAVAILABLE")).upper()
+    if data_status not in ("LIVE", "DELAYED"):
+        return False, f"Option chain status {data_status} cannot value option legs.", [], 0.0, 0.0
+
+    chain = (raw_chain or {}).get("chain") or []
+    if not isinstance(chain, list) or not chain:
+        return False, "Option chain rows missing.", [], 0.0, 0.0
+
+    leg_marks: List[Dict[str, Any]] = []
+    total_mtm = 0.0
+    net_spread_value = 0.0
+
+    for leg in option_legs:
+        strike = float(leg.get("strike") or 0.0)
+        opt_type = str(leg.get("option_type") or "").upper()
+        side = str(leg.get("side") or "BUY").upper()
+        entry_prem = float(leg.get("premium") or 0.0)
+        lots = int(leg.get("lots") or 1)
+        lot_size = int(leg.get("lot_size") or 1)
+
+        row = next((r for r in chain if abs(float(r.get("strike") or 0.0) - strike) < 0.001), None)
+        if row is None or opt_type not in ("CE", "PE"):
+            return False, f"Strike {strike} {opt_type} missing in live option chain.", [], 0.0, 0.0
+
+        prem_key = "ce_ltp" if opt_type == "CE" else "pe_ltp"
+        cur_ltp = float(row.get(prem_key) or 0.0)
+        if cur_ltp <= 0:
+            return False, f"Invalid live premium ({cur_ltp}) for {strike} {opt_type}.", [], 0.0, 0.0
+
+        qty = lots * lot_size
+        leg_pnl = (cur_ltp - entry_prem) * qty if side == "BUY" else (entry_prem - cur_ltp) * qty
+        net_spread_value += cur_ltp if side == "BUY" else -cur_ltp
+        total_mtm += leg_pnl
+        leg_marks.append({
+            "symbol": leg.get("symbol", ""),
+            "strike": strike,
+            "option_type": opt_type,
+            "side": side,
+            "lots": lots,
+            "lot_size": lot_size,
+            "entry_premium": entry_prem,
+            "current_ltp": cur_ltp,
+            "leg_mtm_pnl": round(leg_pnl, 2),
+        })
+
+    return True, "VALID", leg_marks, round(total_mtm, 2), round(abs(net_spread_value), 2)
+
+
 def generate_options_candidates(
     symbol: str,
     raw_chain: Dict[str, Any],
@@ -144,7 +200,6 @@ def generate_options_candidates(
     now_tag = now_ist.strftime("%Y%m%d%H%M")
     sym = symbol.upper()
 
-    # Choose defined-risk vertical spread direction from regime + PCR
     is_bullish = regime in (MarketRegime.STRONG_BULLISH, MarketRegime.WEAK_BULLISH) or (
         regime == MarketRegime.SIDEWAYS and analytics["pcr_oi"] >= 1.1
     )
@@ -193,6 +248,8 @@ def generate_options_candidates(
 
     candidates.append({
         "proposal_id": f"AUTO-OPT-{sym}-{now_tag}",
+        "agent_name": "Options Agent",
+        "timeframe": "OPTIONS_CHAIN",
         "symbol": sym,
         "asset_type": AssetType.OPTIONS,
         "side": side,
@@ -213,3 +270,39 @@ def generate_options_candidates(
         ),
     })
     return candidates
+
+
+@dataclass
+class OptionsConfig:
+    timeframe: str = "OPTIONS_CHAIN"
+    min_oi: int = 1000
+    max_spread_pct: float = 0.08
+
+
+class OptionsAgent:
+    """Independent Defined-Risk Options Strategy & Valuation Engine."""
+
+    agent_name: str = "Options Agent"
+
+    def __init__(self, config: Optional[OptionsConfig] = None):
+        self.config = config or OptionsConfig()
+
+    def analyze_chain(
+        self,
+        symbol: str,
+        raw_chain: Dict[str, Any],
+        regime: MarketRegime,
+        now_ist: datetime,
+        remaining_daily_budget: float = 3000.0,
+    ) -> List[Dict[str, Any]]:
+        return generate_options_candidates(
+            symbol=symbol,
+            raw_chain=raw_chain,
+            regime=regime,
+            now_ist=now_ist,
+            remaining_daily_budget=remaining_daily_budget,
+        )
+
+    def value_open_trade(self, trade: Dict[str, Any], raw_chain: Dict[str, Any]) -> Tuple[bool, str, List[Dict[str, Any]], float, float]:
+        legs = trade.get("option_legs") or []
+        return price_option_legs_from_chain(legs, raw_chain)

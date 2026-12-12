@@ -76,6 +76,8 @@ class TradeProposal:
     max_theoretical_loss: Optional[float] = None
     lot_size: int = 1
     tick_size: float = 0.05
+    agent_name: str = ""
+    timeframe: str = ""
 
 @dataclass
 class RiskValidationResult:

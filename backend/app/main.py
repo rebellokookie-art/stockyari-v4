@@ -23,6 +23,7 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.indicators import atr, ema, rsi
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
+from app.strategies.scanner_agent import StockScannerAgent
 from app.worker import run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -62,6 +63,7 @@ class ControlUpdate(BaseModel):
     master_autonomous_mode: bool | None = None
     intraday_enabled: bool | None = None
     options_enabled: bool | None = None
+    options_execution_verified: bool | None = None
     swing_enabled: bool | None = None
     learning_enabled: bool | None = None
     emergency_pause: bool | None = None
@@ -285,36 +287,14 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
 @app.get("/api/scanner/run", dependencies=[Depends(verify_api_key)])
 def run_scanner():
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
-    setups = []
+    hist_map = {}
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
             continue
-        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
-            continue
-        hist = _failover.get_historical_candles(sym, interval="15m", days=10)
-        if hist.get("data_status") not in ("LIVE", "DELAYED"):
-            continue
-        closes = [c["close"] for c in hist.get("candles", [])]
-        if len(closes) < 22:
-            continue
-        e9 = ema(closes, 9)
-        e21 = ema(closes, 21)
-        r14 = rsi(closes, 14)
-        bias = "BULLISH" if e9 > e21 else "BEARISH"
-        sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
-        tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
-        setups.append({
-            "symbol": sym,
-            "ltp": q.ltp,
-            "data_status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
-            "bias": bias,
-            "ema_9": round(e9, 2),
-            "ema_21": round(e21, 2),
-            "rsi_14": round(r14, 2),
-            "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
-            "stop_loss": sl,
-            "target_price": tgt,
-        })
+        if q.status in (DataStatus.LIVE, DataStatus.DELAYED):
+            hist_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
+    scanner = StockScannerAgent()
+    setups = scanner.scan(quotes, hist_map)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
@@ -381,6 +361,52 @@ def emergency_square_off():
     return {"squared_off_order_ids": closed_ids, "count": len(closed_ids)}
 
 
+class TradeLevelsRequest(BaseModel):
+    stop_loss: Optional[float] = Field(default=None, gt=0)
+    target_price: Optional[float] = Field(default=None, gt=0)
+    reason: str = "Manual SL/Target adjustment"
+
+
+@app.post("/api/paper/update-levels/{order_id}", dependencies=[Depends(verify_api_key)])
+def update_trade_levels(order_id: str, req: TradeLevelsRequest):
+    res = _orchestrator.update_trade_levels(
+        order_id=order_id,
+        stop_loss=req.stop_loss,
+        target_price=req.target_price,
+        reason=req.reason,
+    )
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("error", "Unable to update trade levels"))
+    return res
+
+
+@app.get("/api/market/expiries/{symbol}", dependencies=[Depends(verify_api_key)])
+def market_expiries(symbol: str = "NIFTY"):
+    return _failover.get_expiries(symbol.upper())
+
+
+@app.get("/api/supervisor/status", dependencies=[Depends(verify_api_key)])
+def supervisor_status():
+    open_trades = _ledger.get_open_trades() if _ledger.check_health() else []
+    open_syms = [t["symbol"] for t in open_trades]
+    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
+    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    option_chains = {
+        t["symbol"]: _failover.get_option_chain(t["symbol"])
+        for t in open_trades
+        if t["asset_type"] == "OPTIONS"
+    }
+    return _orchestrator.supervisor.get_snapshot(quotes=quotes, option_chains=option_chains)
+
+
+@app.get("/api/supervisor/decisions", dependencies=[Depends(verify_api_key)])
+def supervisor_decisions(limit: int = 100):
+    return {
+        "trades": _orchestrator.supervisor.get_supervised_trades(),
+        "audit_logs": _ledger.get_audit_logs(limit),
+    }
+
+
 @app.get("/api/trades", dependencies=[Depends(verify_api_key)])
 def list_trades():
     return {"trades": _ledger.get_all_trades()}
@@ -388,10 +414,20 @@ def list_trades():
 
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
-    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    open_trades = _ledger.get_open_trades() if _ledger.check_health() else []
+    open_syms = [t["symbol"] for t in open_trades]
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
     quotes = _failover.get_quotes(syms, allow_demo_preview=True)
-    return _orchestrator.get_portfolio_summary(quotes)
+    option_chains = {
+        t["symbol"]: _failover.get_option_chain(t["symbol"])
+        for t in open_trades
+        if t["asset_type"] == "OPTIONS"
+    }
+    return _orchestrator.get_portfolio_summary(
+        quotes,
+        option_chains=option_chains,
+        balance_info=_failover.get_account_balance(),
+    )
 
 
 @app.get("/api/journal", dependencies=[Depends(verify_api_key)])

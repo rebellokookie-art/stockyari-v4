@@ -109,6 +109,8 @@ class CapitalAllocationAgent:
                     option_legs=s.get("option_legs", []),
                     max_theoretical_loss=s.get("max_theoretical_loss"),
                     lot_size=s.get("lot_size", 1),
+                    agent_name=s.get("agent_name", "Options Agent" if s["asset_type"] == AssetType.OPTIONS else "Intraday Agent"),
+                    timeframe=s.get("timeframe", "OPTIONS_CHAIN" if s["asset_type"] == AssetType.OPTIONS else "15m"),
                 ))
                 daily_left -= alloc
 
@@ -128,6 +130,8 @@ class CapitalAllocationAgent:
                 proposed_risk=3000.0,
                 market_regime=regime,
                 reasoning=s.get("reasoning", "Autonomous Swing allocation"),
+                agent_name=s.get("agent_name", "Swing Trading Agent"),
+                timeframe=s.get("timeframe", "1D"),
             ))
             swing_left -= 3000.0
 

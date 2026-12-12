@@ -58,6 +58,19 @@ class PersistentLedgerStore:
 
     def _init_schema(self):
         Base.metadata.create_all(bind=self.engine)
+        if self.db_url.startswith("sqlite"):
+            with self.engine.begin() as conn:
+                cols = {row[1] for row in conn.execute(text("PRAGMA table_info(ledger_trades)")).fetchall()}
+                migrations = {
+                    "agent_name": "ALTER TABLE ledger_trades ADD COLUMN agent_name VARCHAR(64) DEFAULT 'Strategy Agent'",
+                    "timeframe": "ALTER TABLE ledger_trades ADD COLUMN timeframe VARCHAR(32) DEFAULT '15m'",
+                    "capital_used": "ALTER TABLE ledger_trades ADD COLUMN capital_used FLOAT DEFAULT 0.0",
+                    "option_legs_json": "ALTER TABLE ledger_trades ADD COLUMN option_legs_json TEXT DEFAULT '[]'",
+                    "exit_reasoning": "ALTER TABLE ledger_trades ADD COLUMN exit_reasoning TEXT DEFAULT ''",
+                }
+                for col_name, ddl in migrations.items():
+                    if col_name not in cols:
+                        conn.execute(text(ddl))
 
     def check_health(self) -> bool:
         if not self.db_available:
@@ -78,6 +91,11 @@ class PersistentLedgerStore:
             "asset_type": row.asset_type,
             "side": row.side,
             "strategy_name": row.strategy_name,
+            "agent_name": getattr(row, "agent_name", None) or "Strategy Agent",
+            "timeframe": getattr(row, "timeframe", None) or "15m",
+            "capital_used": float(getattr(row, "capital_used", 0.0) or 0.0),
+            "option_legs": json.loads(getattr(row, "option_legs_json", None) or "[]"),
+            "exit_reasoning": getattr(row, "exit_reasoning", None) or "",
             "quantity": row.quantity,
             "entry_price": row.entry_price,
             "stop_loss": row.stop_loss,
@@ -118,6 +136,11 @@ class PersistentLedgerStore:
             existing.asset_type = trade["asset_type"]
             existing.side = trade["side"]
             existing.strategy_name = trade["strategy_name"]
+            existing.agent_name = trade.get("agent_name", "Strategy Agent")
+            existing.timeframe = trade.get("timeframe", "15m")
+            existing.capital_used = float(trade.get("capital_used", 0.0) or 0.0)
+            existing.option_legs_json = json.dumps(trade.get("option_legs", []))
+            existing.exit_reasoning = trade.get("exit_reasoning", "")
             existing.quantity = int(trade["quantity"])
             existing.entry_price = float(trade["entry_price"])
             existing.stop_loss = float(trade["stop_loss"])

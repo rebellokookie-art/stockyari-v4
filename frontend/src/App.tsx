@@ -18,6 +18,7 @@ import {
   PortfolioSummary,
   QuoteItem,
   ScannerSetup,
+  SupervisorSnapshot,
   TradeRecord,
 } from "./types";
 
@@ -84,6 +85,8 @@ export default function App() {
   const [journal, setJournal] = useState<any[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [brokerStatus, setBrokerStatus] = useState<any>(null);
+  const [supervisor, setSupervisor] = useState<SupervisorSnapshot | null>(null);
+  const [telegramLogs, setTelegramLogs] = useState<any[]>([]);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
 
   // Forms
@@ -106,13 +109,14 @@ export default function App() {
 
   async function refreshAll() {
     try {
-      const [h, q, s, p, t, a] = await Promise.all([
+      const [h, q, s, p, t, a, sup] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
         apiFetch<{ quotes: Record<string, QuoteItem> }>("/api/market/quotes"),
         apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run"),
         apiFetch<PortfolioSummary>("/api/portfolio/summary"),
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
+        apiFetch<SupervisorSnapshot>("/api/supervisor/status"),
       ]);
       setHealth(h);
       setQuotes(q.quotes);
@@ -120,6 +124,7 @@ export default function App() {
       setSummary(p);
       setTrades(t.trades);
       setAutonomy(a);
+      setSupervisor(sup);
     } catch (e: any) {
       notify(`Sync error: ${e.message}`);
     }
@@ -153,16 +158,18 @@ export default function App() {
 
   async function loadBrainAndControl() {
     try {
-      const [b, j, l, bs] = await Promise.all([
+      const [b, j, l, bs, tlogs] = await Promise.all([
         apiFetch<any>("/api/ai/brain"),
         apiFetch<{ entries: any[] }>("/api/journal"),
         apiFetch<{ logs: any[] }>("/api/logs"),
         apiFetch<any>("/api/broker/status"),
+        apiFetch<{ logs: any[] }>("/api/alerts/telegram/logs"),
       ]);
       setBrain(b);
       setJournal(j.entries || []);
       setLogs(l.logs || []);
       setBrokerStatus(bs);
+      setTelegramLogs(tlogs.logs || []);
     } catch {
       // ignore
     }
@@ -468,7 +475,7 @@ export default function App() {
                       </span>
                     </div>
                     <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                      {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
+                      {s.suggested_strategy} · Score {s.quality_score ?? '--'} · R:R 1:{s.risk_reward ?? '--'} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
                     </div>
                     <div className="row">
                       <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
@@ -525,8 +532,12 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-primary btn-sm" disabled>
-                  Options Paper Trading Disabled
+                <button
+                  className="btn btn-primary btn-sm"
+                  disabled={!autonomy?.options_execution_verified}
+                  onClick={executeBullCallSpread}
+                >
+                  {autonomy?.options_execution_verified ? "Paper Bull Call Spread" : "Options Gate Locked"}
                 </button>
               </div>
               <div className="kpi-label" style={{ marginBottom: 10 }}>
@@ -616,13 +627,19 @@ export default function App() {
 
             <div className="grid-2">
               <div className="card">
-                <div className="kpi-label">Virtual Equity</div>
+                <div className="kpi-label">Equity ({summary.capital_source || "SIMULATED"})</div>
                 <div className="kpi-value">₹{summary.current_equity.toLocaleString("en-IN")}</div>
+                <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                  Avail ₹{(summary.available_capital ?? summary.current_equity).toLocaleString("en-IN")} · Used ₹{(summary.capital_used ?? 0).toLocaleString("en-IN")}
+                </div>
               </div>
               <div className="card">
-                <div className="kpi-label">Net P&L (After Charges)</div>
+                <div className="kpi-label">Net P&L (Realized / Live)</div>
                 <div className={`kpi-value ${summary.realized_net_pnl >= 0 ? "text-green" : "text-red"}`}>
                   ₹{summary.realized_net_pnl.toFixed(2)}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                  Unrealised: ₹{summary.unrealized_pnl.toFixed(2)}
                 </div>
               </div>
             </div>
@@ -640,7 +657,16 @@ export default function App() {
                         <span>Qty {t.quantity}</span>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · Target ₹{t.target_price}
+                        {(() => {
+                          const st = supervisor?.open_trades.find((x) => x.order_id === t.order_id);
+                          return (
+                            <>
+                              Entry ₹{t.entry_price} · LTP ₹{st?.current_price ?? t.entry_price} · SL ₹{t.stop_loss} · Tgt ₹{t.target_price}
+                              <br />
+                              {st ? `${st.agent_name} (${st.timeframe}) · MTM ₹${st.unrealised_pnl.toFixed(2)} · Progress ${st.target_progress_pct}%` : t.strategy_name}
+                            </>
+                          );
+                        })()}
                       </div>
                       <button className="btn btn-amber btn-sm" style={{ width: "100%" }} onClick={() => closeTrade(t.order_id)}>
                         Close Paper Position
@@ -745,6 +771,7 @@ export default function App() {
                       ["master_autonomous_mode", "Master Autonomous Mode"],
                       ["intraday_enabled", "Intraday Momentum"],
                       ["options_enabled", "Defined-Risk Options"],
+                      ["options_execution_verified", "Options Leg-Level Execution Gate"],
                       ["swing_enabled", "Swing Bucket (₹3,000/trade)"],
                       ["learning_enabled", "Self-Learning Engine"],
                     ] as const
@@ -759,14 +786,58 @@ export default function App() {
                       </button>
                     </div>
                   ))}
-                  <button
-                    className="btn btn-danger"
-                    onClick={() => toggleControl("emergency_pause", !autonomy.emergency_pause)}
-                  >
-                    {autonomy.emergency_pause ? "Resume From Emergency Pause" : "Emergency Pause All"}
-                  </button>
+                  <div className="row" style={{ gap: 8 }}>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ flex: 1 }}
+                      onClick={async () => {
+                        try {
+                          const r = await apiFetch<any>("/api/autonomy/run-cycle", { method: "POST" });
+                          notify(`Cycle: ${r.cycle?.status || "OK"}`);
+                          refreshAll();
+                        } catch (e: any) {
+                          notify(e.message);
+                        }
+                      }}
+                    >
+                      Run Worker Cycle Now
+                    </button>
+                    <button
+                      className="btn btn-danger"
+                      style={{ flex: 1 }}
+                      onClick={() => toggleControl("emergency_pause", !autonomy.emergency_pause)}
+                    >
+                      {autonomy.emergency_pause ? "Resume Autonomy" : "Emergency Pause"}
+                    </button>
+                  </div>
                 </div>
               )}
+            </div>
+
+
+            <div className="card">
+              <div className="card-title">
+                <span>Central Supervisor — Strategy Agents</span>
+                <span>{Object.keys(supervisor?.agents || {}).length} Agents</span>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {Object.values(supervisor?.agents || {}).map((ag) => (
+                  <div key={ag.agent_name} className="kpi-box">
+                    <div className="row">
+                      <strong>{ag.agent_name}</strong>
+                      <span className={`badge ${ag.status === "ACTIVE" ? "badge-LIVE" : ag.status === "ERROR" ? "badge-UNAVAILABLE" : "badge-CACHED"}`}>
+                        {ag.status}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
+                      Signals: {ag.signals_generated} · Trades: {ag.trades_opened} · Errors: {ag.error_count} · Stale: {ag.stale_data_count} · Missed: {ag.missed_cycles}
+                    </div>
+                    {ag.last_error && (
+                      <div style={{ fontSize: 11, color: "var(--red)", marginTop: 2 }}>{ag.last_error}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
 
             <div className="card">
@@ -823,6 +894,11 @@ export default function App() {
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>
                   Configure TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and TELEGRAM_NOTIFICATIONS_ENABLED on the backend.
                 </div>
+                {telegramLogs.slice(0, 5).map((tl, idx) => (
+                  <div key={idx} style={{ fontSize: 11, color: "var(--muted)", borderTop: "1px solid var(--border)", paddingTop: 4 }}>
+                    [{tl.status}] {tl.event_type} {tl.symbol || ""} · {tl.created_at}
+                  </div>
+                ))}
               </div>
             </div>
 

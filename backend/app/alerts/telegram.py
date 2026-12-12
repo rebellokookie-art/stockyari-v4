@@ -227,14 +227,19 @@ class TelegramNotifier:
         ]
         if qty > 0:
             lines.append(f"Quantity: {qty}")
+        reason = str(trade.get("reasoning") or trade.get("strategy_name") or "Systematic signal")
+        ts = str(trade.get("opened_at") or "")
         lines.extend([
             risk_line,
             reward_line,
             f"Risk/Reward: {_format_ratio(rr_ratio)}",
             "",
             f"Agent: {agent_name}",
-            "Status: PAPER TRADE EXECUTED",
+            f"Reason: {reason[:160]}",
         ])
+        if ts:
+            lines.append(f"Timestamp: {ts}")
+        lines.append("Status: PAPER TRADE EXECUTED")
         return "\n".join(lines)
 
     def send_trade_open(self, trade: dict) -> bool:
@@ -343,6 +348,75 @@ class TelegramNotifier:
             f"Net P&L: {format_inr(float(trade.get('net_pnl') or 0))}"
         )
         return self.send_safe(msg, dedup_key=f"CLOSE:{raw_id}:{status}" if raw_id else "", event_type="TRADE_CLOSE", symbol=sym)
+
+    def send_opportunity_alert(self, alert: Dict[str, Any]) -> bool:
+        sym = str(alert.get("symbol", "")).upper()
+        score = float(alert.get("quality_score") or 0.0)
+        ts = str(alert.get("ts") or "")
+        dedup_key = f"OPP:{sym}:{alert.get('suggested_strategy', '')}:{ts[:13]}"
+        msg = (
+            "STOCKYARI AI — HIGH-QUALITY OPPORTUNITY\n\n"
+            f"Agent: {alert.get('agent_name', 'Stock Scanner Agent')}\n"
+            f"Symbol: {sym} ({alert.get('side', 'BUY')})\n"
+            f"Entry: {format_inr(float(alert.get('entry_price') or 0))} | "
+            f"SL: {format_inr(float(alert.get('stop_loss') or 0))} | "
+            f"Target: {format_inr(float(alert.get('target_price') or 0))}\n"
+            f"Quality Score: {score:.1f}/100\n"
+            f"Reason: {str(alert.get('reasoning') or '')[:180]}"
+        )
+        return self.send_safe(msg, dedup_key=dedup_key, event_type="OPPORTUNITY_ALERT", symbol=sym)
+
+    def send_trade_levels_updated(
+        self,
+        trade: Dict[str, Any],
+        entry_price: float,
+        stop_loss: float,
+        target_price: float,
+        reason: str = "Trade levels adjusted",
+    ) -> bool:
+        raw_id = str(trade.get("order_id") or "")
+        sym = str(trade.get("symbol", "")).upper()
+        msg = (
+            "STOCKYARI AI — TRADE LEVELS UPDATED\n\n"
+            f"Agent: {trade.get('agent_name', 'Strategy Agent')}\n"
+            f"Symbol: {sym} ({trade.get('side')})\n"
+            f"Entry: {format_inr(entry_price)} | SL: {format_inr(stop_loss)} | Target: {format_inr(target_price)}\n"
+            f"Reason: {reason}"
+        )
+        dedup_key = f"LVL:{raw_id}:{round(entry_price,2)}:{round(stop_loss,2)}:{round(target_price,2)}" if raw_id else ""
+        return self.send_safe(msg, dedup_key=dedup_key, event_type="TRADE_LEVELS_UPDATED", symbol=sym)
+
+    def send_system_failure_alert(self, component: str, error: str, dedup_bucket: str = "") -> bool:
+        dedup_key = f"SYS_FAIL:{component}:{dedup_bucket}" if dedup_bucket else ""
+        msg = (
+            "STOCKYARI AI — SYSTEM / BROKER FAILURE\n\n"
+            f"Component: {component}\n"
+            f"Error: {str(error)[:240]}\n"
+            "Status: FAIL-SAFE ENGAGED (NO NEW TRADES)"
+        )
+        return self.send_safe(msg, dedup_key=dedup_key, event_type="SYSTEM_FAILURE", symbol=component)
+
+    def send_daily_performance_report(
+        self,
+        summary: Dict[str, Any],
+        agent_snapshot: Dict[str, Any],
+        trade_date: str,
+    ) -> bool:
+        agent_lines = []
+        for name, stats in (agent_snapshot or {}).items():
+            agent_lines.append(
+                f"- {name}: Open {stats.get('open_trades', 0)} | Closed {stats.get('closed_trades', 0)} | Net {format_inr(float(stats.get('realised_pnl', 0.0)))}"
+            )
+        agents_block = "\n".join(agent_lines) if agent_lines else "No agent activity recorded."
+        msg = (
+            f"STOCKYARI AI — DAILY PERFORMANCE REPORT ({trade_date})\n\n"
+            f"Equity: {format_inr(float(summary.get('current_equity') or 0))}\n"
+            f"Realized Net P&L: {format_inr(float(summary.get('realized_net_pnl') or 0))}\n"
+            f"Unrealized P&L: {format_inr(float(summary.get('unrealized_pnl') or 0))}\n"
+            f"Win Rate: {summary.get('win_rate', 0)}% | Closed: {summary.get('closed_count', 0)}\n\n"
+            f"Agent Breakdown:\n{agents_block}"
+        )
+        return self.send_safe(msg, dedup_key=f"DAILY_PERF:{trade_date}", event_type="DAILY_PERFORMANCE_REPORT")
 
     def send_test_notification(self) -> Dict[str, Any]:
         if not self.enabled:

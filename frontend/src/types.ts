@@ -49,6 +49,12 @@ export interface ScannerSetup {
   suggested_strategy: string;
   stop_loss: number;
   target_price: number;
+  agent_name?: string;
+  timeframe?: string;
+  quality_score?: number;
+  risk_reward?: number;
+  signal_tags?: string[];
+  reasoning?: string;
 }
 
 export interface OptionChainRow {
@@ -91,6 +97,10 @@ export interface TradeRecord {
 export interface PortfolioSummary {
   execution_mode: string;
   virtual_capital: number;
+  capital_source?: string;
+  is_simulated_capital?: boolean;
+  available_capital?: number;
+  capital_used?: number;
   current_equity: number;
   realized_gross_pnl: number;
   total_charges: number;
@@ -113,6 +123,7 @@ export interface AutonomyStatus {
   master_autonomous_mode: boolean;
   intraday_enabled: boolean;
   options_enabled: boolean;
+  options_execution_verified?: boolean;
   swing_enabled: boolean;
   learning_enabled: boolean;
   emergency_pause: boolean;
@@ -123,4 +134,54 @@ export interface AutonomyStatus {
   daily_loss_locked: boolean;
   daily_warning_triggered: boolean;
   active_positions_count: number;
+}
+
+export interface AgentHealth {
+  agent_name: string;
+  status: string;
+  last_run_at?: string | null;
+  last_error?: string | null;
+  error_count: number;
+  stale_data_count: number;
+  missed_cycles: number;
+  recovered_count: number;
+  signals_generated: number;
+  trades_opened: number;
+  open_trades: number;
+  closed_trades: number;
+  realised_pnl: number;
+  unrealised_pnl: number;
+}
+
+export interface SupervisedTrade {
+  order_id: string;
+  agent_name: string;
+  strategy_name: string;
+  timeframe: string;
+  symbol: string;
+  direction: string;
+  asset_type: string;
+  entry_price: number;
+  current_price: number;
+  stop_loss: number;
+  target_price: number;
+  quantity: number;
+  capital_used: number;
+  risk_amount: number;
+  status: string;
+  unrealised_pnl: number;
+  realised_pnl: number;
+  target_progress_pct: number;
+  sl_distance_pct: number;
+  reasoning: string;
+  exit_reasoning: string;
+}
+
+export interface SupervisorSnapshot {
+  agents: Record<string, AgentHealth>;
+  open_trades: SupervisedTrade[];
+  closed_trades_count: number;
+  total_capital_used: number;
+  total_unrealised_pnl: number;
+  total_realised_pnl: number;
 }
