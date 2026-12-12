@@ -79,9 +79,6 @@ class AutonomousOrchestrator:
         open_trades = self.ledger.get_open_trades()
         all_trades = self.ledger.get_all_trades()
 
-        open_intraday_risk = sum(
-            t["allocated_risk"] for t in open_trades if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
-        )
         self.risk.open_swing_risk = sum(
             t["allocated_risk"] for t in open_trades if t["asset_type"] == "EQUITY_SWING"
         )
@@ -98,8 +95,14 @@ class AutonomousOrchestrator:
             and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
             and (t.get("closed_at") or "").startswith(today_ist)
         )
-        # Profits never replenish; realized losses consume today's Rs 3,000 budget
-        self.risk.intraday_options_allocated_risk = open_intraday_risk + max(0.0, -realized_today)
+        # Cumulative allocations for today remain consumed after a profitable close.
+        # Open positions from an earlier session also retain their reservation until closed.
+        self.risk.intraday_options_allocated_risk = sum(
+            float(t["allocated_risk"])
+            for t in all_trades
+            if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
+            and (t["status"] == "OPEN" or (t.get("closed_at") or "").startswith(today_ist))
+        )
         self.risk.update_intraday_options_mtm(realized_today, 0.0)
 
         saved_ctrl = self.ledger.load_state("autonomy_control")
@@ -167,6 +170,13 @@ class AutonomousOrchestrator:
         is_holiday: bool = False,
     ) -> Dict[str, Any]:
         """Single authoritative path for both autonomous and manual paper trade execution."""
+        # Options exit valuation currently lacks persisted leg-level marks. Fail closed rather
+        # than opening a paper spread that would be monitored/closed against the underlying index.
+        if proposal.asset_type == AssetType.OPTIONS:
+            reason = "Options paper execution is disabled until leg-level mark-to-market and safe exit valuation are implemented."
+            self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
+            return {"approved": False, "reason": reason}
+
         val: RiskValidationResult = self.risk.validate_proposal(
             proposal, quote, now_ist, is_market_holiday=is_holiday
         )
@@ -228,11 +238,9 @@ class AutonomousOrchestrator:
             self.gateway.open_positions[order_id].status = reason
             del self.gateway.open_positions[order_id]
 
-        # Release open risk reservation while keeping realized loss locked (profits never replenish)
+        # A confirmed close ends exposure but does not refund the cumulative daily
+        # risk allocation. Profits therefore never replenish today's ₹3,000 budget.
         if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
-            self.risk.intraday_options_allocated_risk = max(0.0, self.risk.intraday_options_allocated_risk - float(trade["allocated_risk"]))
-            if pnl["net_pnl"] < 0:
-                self.risk.intraday_options_allocated_risk += abs(pnl["net_pnl"])
             today_ist = now.strftime("%Y-%m-%d")
             realized_intraday = sum(
                 t["net_pnl"]
