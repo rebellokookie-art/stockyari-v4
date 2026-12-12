@@ -5,6 +5,8 @@ from app.models.schemas import (
 )
 from app.risk.engine import DeterministicRiskEngine
 from app.execution.paper_gateway import PaperExecutionGateway
+from app.autonomy.orchestrator import AutonomousOrchestrator
+from app.portfolio.ledger_store import PersistentLedgerStore
 from app.portfolio.india_charges import calculate_indian_charges
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.ai.research_agent import parse_and_validate_ai_decision
@@ -148,6 +150,33 @@ class TestStockyariAcceptance(unittest.TestCase):
         self.assertEqual(learner.active_version.version, "v1.0")
         tg = TelegramNotifier()
         self.assertFalse(tg.send_safe("Test alert", simulate_outage=True))  # Never raises
+
+    def test_13_active_orchestrator_profit_does_not_replenish_daily_budget(self):
+        ledger = PersistentLedgerStore(":memory:")
+        orch = AutonomousOrchestrator(ledger)
+        now = self.now
+        quote = MarketDataRecord(
+            symbol="TATAMOTORS", ltp=100.0, source="BROKER_API",
+            exchange_timestamp=now - timedelta(seconds=2),
+            received_timestamp=now, status=DataStatus.LIVE
+        )
+        proposal = self._equity_prop("NO-REPLENISH-ACTIVE", 1000.0, entry=100.0, sl=90.0, tgt=120.0)
+        opened = orch.execute_validated_proposal(proposal, quote, now)
+        self.assertTrue(opened["approved"])
+        self.assertEqual(orch.risk.remaining_intraday_options_risk, 2000.0)
+
+        orch.close_trade_by_id(opened["order"]["order_id"], 120.0, now_ist=now)
+        self.assertEqual(orch.risk.remaining_intraday_options_risk, 2000.0)
+
+    def test_14_active_orchestrator_blocks_options_until_leg_level_exit_valuation(self):
+        ledger = PersistentLedgerStore(":memory:")
+        orch = AutonomousOrchestrator(ledger)
+        proposal = self._option_spread_prop("OPTIONS-MTM-NOT-READY", 1000.0)
+        result = orch.execute_validated_proposal(proposal, self.live_data, self.now)
+        self.assertFalse(result["approved"])
+        self.assertIn("leg-level mark-to-market", result["reason"])
+        self.assertEqual(orch.risk.intraday_options_allocated_risk, 0.0)
+        self.assertEqual(ledger.get_open_trades(), [])
 
 if __name__ == "__main__":
     unittest.main()
