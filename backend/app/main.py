@@ -356,7 +356,7 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
     q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
-    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED, DataStatus.CACHED) and q.ltp > 0
+    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0 and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
     if req.exit_price and req.exit_price > 0:
         exit_px = req.exit_price
     elif valid_q:
