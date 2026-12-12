@@ -93,6 +93,12 @@ def build_scanner_candidates(
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     candidates: List[Dict[str, Any]] = []
     now_tag = now.strftime("%Y%m%d%H%M")
+    nifty_daily = failover.get_historical_candles("NIFTY", interval="1d", days=60)
+    nifty_closes = (
+        [float(c["close"]) for c in nifty_daily.get("candles", [])]
+        if nifty_daily.get("data_status") in ("LIVE", "DELAYED")
+        else []
+    )
 
     # 1. Autonomous Defined-Risk Options Candidates (strictly from LIVE/DELAYED option chains)
     for idx_sym in ("NIFTY", "BANKNIFTY"):
@@ -110,7 +116,7 @@ def build_scanner_candidates(
 
     # 2. Equity Intraday & Swing Candidates
     for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY") or q.ltp <= 0:
+        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
             continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
@@ -175,15 +181,31 @@ def build_scanner_candidates(
     
         swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
         sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
-        if len(sw_candles) >= 20:
+        if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
+            last_candle = sw_candles[-1]
+            delivery_pct_raw = last_candle.get("delivery_pct", last_candle.get("delivery_percentage"))
+            if delivery_pct_raw is None:
+                delivery_qty = last_candle.get("delivery_qty", last_candle.get("delivery_quantity"))
+                traded_qty = last_candle.get("volume", last_candle.get("traded_quantity"))
+                if delivery_qty is not None and traded_qty:
+                    delivery_pct_raw = (float(delivery_qty) / float(traded_qty)) * 100.0
+
+            stock_base = float(sw_candles[-20]["close"])
+            nifty_base = float(nifty_closes[-20])
+            stock_last = float(sw_candles[-1]["close"])
+            nifty_last = float(nifty_closes[-1])
+            if delivery_pct_raw is None or min(stock_base, nifty_base, stock_last, nifty_last) <= 0:
+                continue
+            delivery_pct = float(delivery_pct_raw)
+            rs_vs_nifty = (stock_last / stock_base) / (nifty_last / nifty_base)
             sw_setup = evaluate_swing_setup(
                 symbol=sym,
-                closes=[c["close"] for c in sw_candles],
-                highs=[c["high"] for c in sw_candles],
-                lows=[c["low"] for c in sw_candles],
+                closes=[float(c["close"]) for c in sw_candles],
+                highs=[float(c["high"]) for c in sw_candles],
+                lows=[float(c["low"]) for c in sw_candles],
                 volumes=[int(c.get("volume", 0)) for c in sw_candles],
-                delivery_pct=45.0,
-                rs_vs_nifty=1.05,
+                delivery_pct=delivery_pct,
+                rs_vs_nifty=rs_vs_nifty,
             )
             if sw_setup:
                 sw_score = float(sw_setup.get("quality_score", 80))
@@ -228,7 +250,16 @@ def run_single_worker_tick(
 
     if is_nse_market_hours(now) and not effective_holiday:
         nifty_chg = _compute_nifty_change_pct(quotes, failover)
-        regime, _ok, _msg = orchestrator.research_agent.evaluate_market(quotes, nifty_chg, 14.0)
+        vix_quote = quotes.get("INDIAVIX")
+        vix = (
+            vix_quote.ltp
+            if vix_quote
+            and vix_quote.status in (DataStatus.LIVE, DataStatus.DELAYED)
+            and vix_quote.ltp > 0
+            and vix_quote.delay_seconds <= 15.0
+            else None
+        )
+        regime, _ok, _msg = orchestrator.research_agent.evaluate_market(quotes, nifty_chg, vix)
         candidates = build_scanner_candidates(
             quotes,
             failover,
@@ -236,7 +267,7 @@ def run_single_worker_tick(
             regime=regime,
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
         )
-        cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, is_holiday=effective_holiday)
+        cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
         summary["cycle"] = cycle_res
     else:
         reason = cal_reason if effective_holiday else "OUTSIDE_MARKET_HOURS"
