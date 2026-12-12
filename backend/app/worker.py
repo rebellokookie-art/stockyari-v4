@@ -1,4 +1,10 @@
+import base64
+import hashlib
+import hmac
 import logging
+import os
+import struct
+import time as time_module
 from datetime import datetime, time
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -21,6 +27,41 @@ from app.strategies.swing import evaluate_swing_setup
 IST = ZoneInfo("Asia/Kolkata")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("stockyari-worker")
+
+
+def _generate_totp_code(secret: str, timestamp: Optional[float] = None) -> str:
+    """Generate a standard 6-digit SHA1 TOTP code without persisting the secret."""
+    normalized = "".join(secret.strip().upper().split())
+    if not normalized:
+        raise ValueError("KOTAK_TOTP_SECRET is empty.")
+    padded = normalized + ("=" * ((8 - len(normalized) % 8) % 8))
+    key = base64.b32decode(padded, casefold=True)
+    counter = int((time_module.time() if timestamp is None else timestamp) // 30)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
+    return f"{binary % 1_000_000:06d}"
+
+
+def _login_kotak_from_environment(provider: Any, force: bool = False, timestamp: Optional[float] = None) -> bool:
+    """Create a Kotak market-data session in the worker process using Render env secrets."""
+    if provider.is_healthy() and not force:
+        return True
+    secret = os.getenv("KOTAK_TOTP_SECRET", "").strip()
+    if not secret or not provider.is_configured():
+        logger.warning("Kotak worker session not configured; set KOTAK_CONSUMER_KEY and KOTAK_TOTP_SECRET plus mobile/UCC/MPIN. Backup provider may be used.")
+        return False
+    try:
+        code = _generate_totp_code(secret, timestamp=timestamp)
+        result = provider.login_totp(totp=code)
+        if not result.get("ok"):
+            logger.error("Kotak worker TOTP login failed: %s", result.get("error", "unknown error"))
+            return False
+        logger.info("Kotak Neo worker market-data session established.")
+        return True
+    except Exception:
+        logger.exception("Kotak worker TOTP login raised an exception.")
+        return False
 
 
 def is_nse_market_hours(now_ist: datetime) -> bool:
@@ -260,8 +301,15 @@ def run_worker_forever(poll_seconds: int = 30):
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
+    _login_kotak_from_environment(failover.kotak, force=True)
 
     scheduler = BlockingScheduler(timezone=IST)
+    scheduler.add_job(
+        lambda: _login_kotak_from_environment(failover.kotak, force=True),
+        trigger=CronTrigger(day_of_week="mon-fri", hour="9,13", minute=0, timezone=IST),
+        id="kotak_session_refresh",
+        max_instances=1,
+    )
     scheduler.add_job(
         lambda: run_single_worker_tick(orchestrator, failover),
         trigger=IntervalTrigger(seconds=poll_seconds),
