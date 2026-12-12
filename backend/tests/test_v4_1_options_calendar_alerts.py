@@ -11,7 +11,8 @@ from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.data.failover_manager import MarketDataFailoverManager
 from app.data.nse_calendar import is_nse_trading_day
-from app.main import app
+from app.main import app, _failover
+from app.worker import build_scanner_candidates
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.options_engine import generate_options_candidates, validate_option_chain_payload
@@ -194,6 +195,54 @@ class TestStockYariV41RemainingWork(unittest.TestCase):
                 res2 = orch.run_cycle(now, quotes, candidates)
                 self.assertEqual(res2["status"], "OK")
                 self.assertEqual(res2["new_orders"], [])
+
+
+    def test_06_demo_history_never_creates_ui_or_worker_trade_setups(self):
+        now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
+        live_quote = MarketDataRecord("RELIANCE", 1450.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
+        demo_candles = [
+            {"ts": f"2026-12-11T09:{i:02d}:00+05:30", "open": 1400.0 + i, "high": 1402.0 + i,
+             "low": 1399.0 + i, "close": 1401.0 + i, "volume": 25000 + i * 100}
+            for i in range(30)
+        ]
+
+        class DemoHistoryFailover:
+            def get_historical_candles(self, *args, **kwargs):
+                return {"data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "candles": demo_candles}
+            def get_option_chain(self, *args, **kwargs):
+                return {"data_status": "DEMO_SAMPLE", "chain": []}
+
+        worker_candidates = build_scanner_candidates({"RELIANCE": live_quote}, DemoHistoryFailover(), now_ist=now)
+        self.assertEqual(worker_candidates, [])
+
+        client = TestClient(app)
+        with patch("app.main._failover.get_quotes", return_value={"RELIANCE": live_quote}), \\
+             patch("app.main._failover.get_historical_candles", return_value={"data_status": "DEMO_SAMPLE", "candles": demo_candles}):
+            response = client.get("/api/scanner/run", headers=API_HEADERS)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["setups"], [])
+
+    def test_07_paper_spread_rejects_demo_or_cached_option_chain(self):
+        now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
+        live_quote = MarketDataRecord("NIFTY", 24500.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
+        demo_chain = {
+            "symbol": "NIFTY", "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR",
+            "lot_size": 75,
+            "chain": [
+                {"strike": 24500, "lot_size": 75, "ce_ltp": 135.0, "pe_ltp": 100.0},
+                {"strike": 24550, "lot_size": 75, "ce_ltp": 110.0, "pe_ltp": 140.0},
+            ],
+        }
+        client = TestClient(app)
+        payload = {
+            "symbol": "NIFTY", "long_strike": 24500, "short_strike": 24550,
+            "long_premium": 135.0, "short_premium": 110.0, "lots": 1, "option_type": "CE",
+        }
+        with patch("app.main._failover.get_quote", return_value=live_quote), \\
+             patch("app.main._failover.get_option_chain", return_value=demo_chain):
+            response = client.post("/api/paper/execute-spread", headers=API_HEADERS, json=payload)
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("LIVE/DELAYED option chain", response.json()["detail"])
 
 
 if __name__ == "__main__":
