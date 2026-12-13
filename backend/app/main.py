@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import asyncio
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -18,14 +18,15 @@ from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.autonomy.supervisor import CentralSupervisor
 from app.config import APP_VERSION, RISK_POLICY
-from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, MarketDataFailoverManager
+from app.data.instrument_master import InstrumentMasterService
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.indicators import atr, ema, rsi
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 from app.strategies.options_engine import run_options_safety_suite
-from app.strategies.stock_scanner import StockScannerAgent
+from app.strategies.stock_scanner import INDEX_EXCLUSIONS, ScannerFilter, StockScannerAgent
 from app.worker import run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -52,10 +53,22 @@ _notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
+_instrument_master = InstrumentMasterService(
+    _ledger.SessionLocal,
+    kotak_provider=_failover.kotak,
+    upstox_provider=_failover.upstox,
+)
+_failover.set_instrument_master(_instrument_master)
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
 _last_options_safety: Optional[Dict[str, Any]] = None
 _audit_logs: List[Dict[str, Any]] = []
+
+
+def _get_universe_symbols(limit: int = 50, offset: int = 0, exchange: Optional[str] = None) -> List[str]:
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    dynamic_syms = _failover.get_active_universe(limit=limit, offset=offset, exchange=exchange)
+    return list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms, *dynamic_syms]))
 
 
 def verify_api_key(x_stockyari_api_key: str = Header(default="")):
@@ -83,6 +96,11 @@ class KotakLoginRequest(BaseModel):
 
 class UpstoxTokenRequest(BaseModel):
     access_token: str
+
+
+class InstrumentSyncRequest(BaseModel):
+    segments: Optional[List[str]] = None
+    prefer_provider: str = "KOTAK"
 
 
 class PaperTradeRequest(BaseModel):
@@ -128,6 +146,8 @@ def health():
         "db_healthy": _ledger.check_health(),
         "data_provider": broker_status["active_provider"],
         "data_mode": broker_status["data_status"],
+        "last_successful_update_at": broker_status.get("last_successful_update_at"),
+        "instrument_universe": broker_status.get("instrument_master"),
         "combined_daily_risk_limit": RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK,
         "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
         "swing_per_trade_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
@@ -212,14 +232,93 @@ def broker_status():
     return _failover.get_status()
 
 
+# --- Dynamic NSE/BSE Instrument Master Routes ---
+@app.post("/api/instruments/sync", dependencies=[Depends(verify_api_key)])
+def sync_instruments(req: Optional[InstrumentSyncRequest] = None):
+    payload = req or InstrumentSyncRequest()
+    res = _instrument_master.sync_all(segments=payload.segments, prefer_provider=payload.prefer_provider)
+    _orchestrator.control.instrument_master_valid = _instrument_master.has_instruments()
+    _ledger.append_audit_log("INSTRUMENT_MASTER_SYNC", {
+        "fno_underlyings_count": res.get("fno_underlyings_count"),
+        "total_active": res.get("stats", {}).get("total_active"),
+    })
+    return res
+
+
+@app.get("/api/instruments/stats", dependencies=[Depends(verify_api_key)])
+def instrument_stats():
+    return _instrument_master.get_stats()
+
+
+@app.get("/api/instruments/search", dependencies=[Depends(verify_api_key)])
+def search_instruments(
+    q: str = "",
+    exchange: Optional[str] = None,
+    instrument_type: Optional[str] = None,
+    sector: Optional[str] = None,
+    has_fno: Optional[bool] = None,
+    active_only: bool = True,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=200),
+):
+    return _instrument_master.search(
+        query=q,
+        exchange=exchange,
+        instrument_type=instrument_type,
+        sector=sector,
+        has_fno=has_fno,
+        active_only=active_only,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@app.get("/api/instruments/fno/{underlying}", dependencies=[Depends(verify_api_key)])
+def fno_contracts(
+    underlying: str,
+    exchange: Optional[str] = None,
+    expiry: Optional[str] = None,
+    instrument_type: Optional[str] = None,
+    option_type: Optional[str] = None,
+):
+    und = underlying.strip().upper()
+    contracts = _instrument_master.get_fno_contracts(
+        underlying=und,
+        exchange=exchange,
+        expiry=expiry,
+        instrument_type=instrument_type,
+        option_type=option_type,
+    )
+    return {
+        "underlying": und,
+        "has_fno": len(contracts) > 0,
+        "expiries": _instrument_master.get_expiries(und, exchange=exchange),
+        "lot_size": contracts[0]["lot_size"] if contracts else None,
+        "count": len(contracts),
+        "contracts": contracts[:200],
+    }
+
+
 # --- Market Data, Charts, Options & Scanner ---
 @app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
-def market_quotes(symbols: Optional[str] = None):
-    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
-    quotes = _failover.get_quotes(sym_list, allow_demo_preview=True)
+def market_quotes(
+    symbols: Optional[str] = None,
+    exchange: Optional[str] = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=25, ge=1, le=100),
+):
+    if symbols:
+        sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    else:
+        offset = (page - 1) * page_size
+        sym_list = _get_universe_symbols(limit=page_size, offset=offset, exchange=exchange)
+    quotes = _failover.get_quotes_batch(sym_list, allow_demo_preview=True, batch_size=50)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
+        "last_successful_update_at": _failover.last_successful_update_at,
+        "page": page,
+        "page_size": page_size,
         "quotes": {
             sym: {
                 "symbol": q.symbol,
@@ -230,6 +329,7 @@ def market_quotes(symbols: Optional[str] = None):
                 "ask": q.ask,
                 "volume": q.volume,
                 "exchange_timestamp": q.exchange_timestamp.isoformat(),
+                "last_updated_at": (q.last_updated_at or q.received_timestamp).isoformat(),
                 "delay_seconds": round(q.delay_seconds, 2),
             }
             for sym, q in quotes.items()
@@ -266,6 +366,8 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
     atm_iv = (float(atm.get("ce_iv") or 14.0) / 100.0) if atm else 0.14
     greeks = black_scholes_greeks(spot, atm["strike"], 7 / 365.0, 0.07, max(0.05, atm_iv), "CE") if atm else {}
     raw_lot = (atm.get("lot_size") if atm else None) or raw.get("lot_size")
+    if not raw_lot and _instrument_master.has_instruments():
+        raw_lot = _instrument_master.get_lot_size(sym)
     lot_sz = int(raw_lot) if raw_lot and int(raw_lot) > 0 else None
     payoff = None
     if atm and lot_sz and len(chain) >= 2:
@@ -289,45 +391,61 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
 
 
 @app.get("/api/scanner/run", dependencies=[Depends(verify_api_key)])
-def run_scanner():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
-    setups = []
-    for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
-            continue
-        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
-            continue
-        hist = _failover.get_historical_candles(sym, interval="15m", days=10)
-        if hist.get("data_status") not in ("LIVE", "DELAYED"):
-            continue
-        closes = [c["close"] for c in hist.get("candles", [])]
-        if len(closes) < 22:
-            continue
-        e9 = ema(closes, 9)
-        e21 = ema(closes, 21)
-        r14 = rsi(closes, 14)
-        bias = "BULLISH" if e9 > e21 else "BEARISH"
-        sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
-        tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
-        setups.append({
-            "symbol": sym,
-            "ltp": q.ltp,
-            "data_status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
-            "bias": bias,
-            "ema_9": round(e9, 2),
-            "ema_21": round(e21, 2),
-            "rsi_14": round(r14, 2),
-            "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
-            "stop_loss": sl,
-            "target_price": tgt,
-        })
-    candles_map: Dict[str, Dict[str, Any]] = {}
-    for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
-            continue
-        if q.status in (DataStatus.LIVE, DataStatus.DELAYED):
-            candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
-    ranked_alerts = _stock_scanner.scan_universe(quotes, candles_map, now_ist=datetime.now(IST))
+def run_scanner(
+    exchange: Optional[str] = None,
+    instrument_type: Optional[str] = None,
+    sector: Optional[str] = None,
+    min_price: Optional[float] = None,
+    max_price: Optional[float] = None,
+    min_volume: Optional[int] = None,
+    min_rvol: Optional[float] = None,
+    market_cap_tier: Optional[str] = None,
+    signal_type: Optional[str] = None,
+    has_fno_only: bool = False,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+):
+    flt = ScannerFilter(
+        exchange=exchange,
+        instrument_type=instrument_type,
+        sector=sector,
+        min_price=min_price,
+        max_price=max_price,
+        min_volume=min_volume,
+        min_rvol=min_rvol,
+        market_cap_tier=market_cap_tier,
+        signal_types=[s.strip().upper() for s in signal_type.split(",") if s.strip()] if signal_type else None,
+        has_fno_only=has_fno_only,
+        page=page,
+        page_size=page_size,
+    )
+    scan_res = _stock_scanner.scan_full_market(
+        failover=_failover,
+        instrument_master=_instrument_master,
+        filters=flt,
+        now_ist=datetime.now(IST),
+    )
+    ranked_alerts = scan_res["alerts"]
+    setups = [
+        {
+            "symbol": a["symbol"],
+            "exchange": a.get("exchange", "NSE"),
+            "instrument_type": a.get("instrument_type", "EQUITY"),
+            "sector": a.get("sector"),
+            "has_fno": a.get("has_fno", False),
+            "ltp": a["entry_price"],
+            "data_status": a["data_status"],
+            "bias": "BULLISH" if a["direction"] == "BUY" else "BEARISH",
+            "ema_9": a["ema_9"],
+            "ema_21": a["ema_21"],
+            "rsi_14": a["rsi_14"],
+            "signals": a.get("signals", []),
+            "suggested_strategy": a["breakout_type"],
+            "stop_loss": a["stop_loss"],
+            "target_price": a["target_1"],
+        }
+        for a in ranked_alerts
+    ]
     _supervisor.record_cycle_success("stock_scanner", signals_count=len(ranked_alerts))
     for alert in ranked_alerts:
         if alert.get("quality_score", 0) >= 80:
@@ -335,6 +453,12 @@ def run_scanner():
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
+        "last_successful_update_at": _failover.last_successful_update_at,
+        "total_universe": scan_res["total_universe"],
+        "candidates_evaluated": scan_res["candidates_evaluated"],
+        "total_alerts": scan_res["total_alerts"],
+        "page": scan_res["page"],
+        "page_size": scan_res["page_size"],
         "setups": setups,
         "alerts": ranked_alerts,
     }
@@ -345,6 +469,13 @@ def run_scanner():
 def execute_paper_trade(req: PaperTradeRequest):
     now = datetime.now(IST)
     sym = req.symbol.upper()
+    if _instrument_master.has_instruments() and sym not in INDEX_EXCLUSIONS:
+        inst = _instrument_master.get_instrument(sym)
+        if not inst or not inst.get("is_active") or not inst.get("is_valid"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Instrument {sym} is invalid, delisted, or unmapped and excluded from trading signals.",
+            )
     quote = _failover.get_quote(sym, allow_demo_preview=True)
     entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
 
@@ -393,8 +524,8 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
 @app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
 def emergency_square_off():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()]
-    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
+    syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
+    quotes = _failover.get_quotes_batch(syms, allow_demo_preview=False)
     closed_ids = _orchestrator.force_square_off_intraday(quotes)
     return {"squared_off_order_ids": closed_ids, "count": len(closed_ids)}
 
@@ -407,8 +538,8 @@ def list_trades():
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
-    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
+    quotes = _failover.get_quotes_batch(syms, allow_demo_preview=True)
     return _orchestrator.get_portfolio_summary(quotes)
 
 
@@ -459,7 +590,6 @@ def update_settings(req: SettingsRequest):
     return {"settings": _ledger.get_settings()}
 
 
-
 class SpreadPaperRequest(BaseModel):
     symbol: str = Field(default="NIFTY", min_length=1, max_length=24)
     strategy_name: str = "OPTIONS_BULL_CALL_SPREAD"
@@ -480,7 +610,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
     if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED) or quote.ltp <= 0:
         raise HTTPException(status_code=400, detail="A fresh LIVE/DELAYED underlying quote is required; paper spread blocked.")
 
-    oc = _failover.get_option_chain(sym)
+    oc = _failover.get_option_chain(sym, allow_demo_preview=False)
     if oc.get("data_status") not in ("LIVE", "DELAYED"):
         raise HTTPException(status_code=400, detail="A LIVE/DELAYED option chain is required; CACHED/DEMO_SAMPLE data cannot open a paper spread.")
     chain = oc.get("chain") or []
@@ -499,6 +629,8 @@ def execute_spread_trade(req: SpreadPaperRequest):
         raise HTTPException(status_code=400, detail="Live option premiums are missing or invalid; paper spread blocked.")
 
     chain_lot = oc.get("lot_size") or long_row.get("lot_size") or short_row.get("lot_size")
+    if not chain_lot and _instrument_master.has_instruments():
+        chain_lot = _instrument_master.get_lot_size(sym)
     lot_sz = int(chain_lot) if chain_lot and int(chain_lot) > 0 else None
     if not lot_sz:
         raise HTTPException(status_code=400, detail=f"Verified live lot_size unavailable for {sym}; cannot execute spread.")
@@ -536,7 +668,8 @@ def execute_spread_trade(req: SpreadPaperRequest):
 
 @app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
 def supervisor_overview():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    syms = _get_universe_symbols(limit=25)
+    quotes = _failover.get_quotes_batch(syms, allow_demo_preview=True)
     summary = _orchestrator.get_portfolio_summary(quotes)
     return _supervisor.build_overview(
         all_trades=_ledger.get_all_trades(),
@@ -551,8 +684,6 @@ def options_safety_check():
     global _last_options_safety
     report = run_options_safety_suite(datetime.now(IST))
     _last_options_safety = report
-    # Options paper execution stays locked until leg-level persisted monitoring is enabled,
-    # while recording deterministic verification status in the Central Supervisor.
     _supervisor.set_options_execution_lock(
         locked=not report["all_passed"],
         detail=f"{report['passed_count']}/{report['total_checks']} safety checks passed",
@@ -568,7 +699,8 @@ def options_safety_check():
 @app.post("/api/alerts/telegram/daily-report", dependencies=[Depends(verify_api_key)])
 def telegram_daily_report():
     now = datetime.now(IST)
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    syms = _get_universe_symbols(limit=25)
+    quotes = _failover.get_quotes_batch(syms, allow_demo_preview=True)
     summary = _orchestrator.get_portfolio_summary(quotes)
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
@@ -597,11 +729,21 @@ async def ws_quotes(websocket: WebSocket):
             return
     try:
         while True:
-            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+            syms = _get_universe_symbols(limit=25)
+            quotes = _failover.get_quotes_batch(syms, allow_demo_preview=True)
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,
-                "quotes": {s: {"symbol": q.symbol, "ltp": q.ltp, "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value} for s, q in quotes.items()},
+                "last_successful_update_at": _failover.last_successful_update_at,
+                "quotes": {
+                    s: {
+                        "symbol": q.symbol,
+                        "ltp": q.ltp,
+                        "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+                        "last_updated_at": (q.last_updated_at or q.received_timestamp).isoformat(),
+                    }
+                    for s, q in quotes.items()
+                },
             })
             await asyncio.sleep(5)
     except WebSocketDisconnect:

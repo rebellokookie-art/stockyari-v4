@@ -7,6 +7,9 @@ from app.db.models import (
     JournalEntryModel,
     WorkerHeartbeatModel,
     AppSettingModel,
+    TelegramDeliveryLogModel,
+    InstrumentModel,
+    InstrumentSyncLogModel,
 )
 
 __all__ = [
@@ -18,4 +21,7 @@ __all__ = [
     "JournalEntryModel",
     "WorkerHeartbeatModel",
     "AppSettingModel",
+    "TelegramDeliveryLogModel",
+    "InstrumentModel",
+    "InstrumentSyncLogModel",
 ]

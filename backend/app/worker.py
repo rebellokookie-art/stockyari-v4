@@ -16,7 +16,8 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import RISK_POLICY
-from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, MarketDataFailoverManager
+from app.data.instrument_master import InstrumentMasterService
 from app.data.nse_calendar import is_nse_trading_day
 from app.models.schemas import AssetType, DataStatus, MarketRegime, Side
 from app.portfolio.ledger_store import PersistentLedgerStore
@@ -72,7 +73,7 @@ def is_nse_market_hours(now_ist: datetime) -> bool:
 
 
 def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailoverManager) -> float:
-    hist = failover.get_historical_candles("NIFTY", interval="15m", days=2)
+    hist = failover.get_historical_candles("NIFTY", interval="15m", days=2, allow_demo_preview=False)
     if hist.get("data_status") not in ("LIVE", "DELAYED"):
         return 0.0
     candles = hist.get("candles", [])
@@ -93,7 +94,7 @@ def build_scanner_candidates(
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     candidates: List[Dict[str, Any]] = []
     now_tag = now.strftime("%Y%m%d%H%M")
-    nifty_daily = failover.get_historical_candles("NIFTY", interval="1d", days=60)
+    nifty_daily = failover.get_historical_candles("NIFTY", interval="1d", days=60, allow_demo_preview=False)
     nifty_closes = (
         [float(c["close"]) for c in nifty_daily.get("candles", [])]
         if nifty_daily.get("data_status") in ("LIVE", "DELAYED")
@@ -103,7 +104,7 @@ def build_scanner_candidates(
     # 1. Autonomous Defined-Risk Options Candidates (strictly from LIVE/DELAYED option chains)
     for idx_sym in ("NIFTY", "BANKNIFTY"):
         if idx_sym in quotes and quotes[idx_sym].status in (DataStatus.LIVE, DataStatus.DELAYED):
-            raw_oc = failover.get_option_chain(idx_sym)
+            raw_oc = failover.get_option_chain(idx_sym, allow_demo_preview=False)
             candidates.extend(
                 generate_options_candidates(
                     symbol=idx_sym,
@@ -114,13 +115,19 @@ def build_scanner_candidates(
                 )
             )
 
-    # 2. Equity Intraday & Swing Candidates
+    # 2. Equity Intraday & Swing Candidates (strictly valid active instruments + LIVE/DELAYED quotes)
     for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
+        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX") or q.ltp <= 0:
             continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
-        hist = failover.get_historical_candles(sym, interval="15m", days=10)
+        inst_master = getattr(failover, 'instrument_master', None)
+        if inst_master is not None and inst_master.has_instruments():
+            inst = inst_master.get_instrument(sym)
+            if not inst or not inst.get("is_active") or not inst.get("is_valid"):
+                continue
+
+        hist = failover.get_historical_candles(sym, interval="15m", days=10, allow_demo_preview=False)
         candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
 
         if len(candles) >= 5:
@@ -131,7 +138,7 @@ def build_scanner_candidates(
             avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
             or_high = max(highs[:3]) if len(highs) >= 3 else highs[0]
             or_low = min(lows[:3]) if len(lows) >= 3 else lows[0]
-    
+
             intraday_setup = evaluate_intraday_setup(
                 symbol=sym,
                 closes=closes,
@@ -178,8 +185,8 @@ def build_scanner_candidates(
                         "score": q_score,
                         "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%",
                     })
-    
-        swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
+
+        swing_hist = failover.get_historical_candles(sym, interval="1d", days=60, allow_demo_preview=False)
         sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
         if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
             last_candle = sw_candles[-1]
@@ -235,9 +242,16 @@ def run_single_worker_tick(
     is_trading_day, cal_reason = is_nse_trading_day(now)
     effective_holiday = is_holiday or (not is_trading_day)
 
-    quotes = failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+    dynamic_syms = failover.get_active_universe(limit=50)
+    warmed_syms = list(failover.kotak._cache.keys()) + list(failover.upstox._cache.keys()) if not dynamic_syms else []
+    scan_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms, *dynamic_syms, *warmed_syms]))
+
+    quotes = failover.get_quotes_batch(scan_syms, allow_demo_preview=True, batch_size=50)
     any_live = any(q.status in (DataStatus.LIVE, DataStatus.DELAYED) for q in quotes.values())
     orchestrator.control.provider_connected = any_live
+    if failover.instrument_master is not None:
+        orchestrator.control.instrument_master_valid = failover.instrument_master.has_instruments()
 
     summary: Dict[str, Any] = {
         "ts": now.isoformat(),
@@ -246,6 +260,7 @@ def run_single_worker_tick(
         "calendar_status": cal_reason,
         "data_status": failover.active_data_status,
         "provider": failover.active_provider,
+        "universe_size": len(scan_syms),
     }
 
     if is_nse_market_hours(now) and not effective_holiday:
@@ -279,7 +294,9 @@ def run_single_worker_tick(
 
 def run_eod_squareoff(orchestrator: AutonomousOrchestrator, failover: MarketDataFailoverManager, now_ist: Optional[datetime] = None) -> List[str]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
-    quotes = failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+    syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
+    quotes = failover.get_quotes_batch(syms, allow_demo_preview=False)
     closed = orchestrator.force_square_off_intraday(quotes, now_ist=now)
     open_swing = sum(1 for t in orchestrator.ledger.get_open_trades() if t["asset_type"] == "EQUITY_SWING")
     summary = orchestrator.get_portfolio_summary(quotes)
@@ -332,42 +349,61 @@ def run_worker_forever(poll_seconds: int = 30):
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
-    _login_kotak_from_environment(failover.kotak, force=True)
+    instrument_master = InstrumentMasterService(
+        ledger.SessionLocal,
+        kotak_provider=failover.kotak,
+        upstox_provider=failover.upstox,
+    )
+    failover.set_instrument_master(instrument_master)
+
+    _login_kotak_from_environment(failover.kotak)
+    if not instrument_master.has_instruments():
+        try:
+            logger.info("Instrument master empty on startup; running initial NSE/BSE sync...")
+            instrument_master.sync_all()
+        except Exception:
+            logger.exception("Initial instrument master sync failed.")
 
     scheduler = BlockingScheduler(timezone=IST)
+
+    def _tick_job():
+        if not failover.kotak.is_healthy():
+            _login_kotak_from_environment(failover.kotak)
+        run_single_worker_tick(orchestrator, failover)
+
+    scheduler.add_job(_tick_job, IntervalTrigger(seconds=poll_seconds), id="autonomous_tick", max_instances=1, coalesce=True)
     scheduler.add_job(
         lambda: _login_kotak_from_environment(failover.kotak, force=True),
-        trigger=CronTrigger(day_of_week="mon-fri", hour="9,13", minute=0, timezone=IST),
-        id="kotak_session_refresh",
-        max_instances=1,
+        CronTrigger(hour=9, minute=5, day_of_week="mon-fri", timezone=IST),
+        id="kotak_premarket_login",
     )
     scheduler.add_job(
-        lambda: run_single_worker_tick(orchestrator, failover),
-        trigger=IntervalTrigger(seconds=poll_seconds),
-        id="market_scan_heartbeat",
-        max_instances=1,
-        coalesce=True,
+        lambda: instrument_master.sync_all(),
+        CronTrigger(hour=8, minute=30, day_of_week="mon-fri", timezone=IST),
+        id="instrument_master_daily_sync",
     )
     scheduler.add_job(
         lambda: run_eod_squareoff(orchestrator, failover),
-        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=0, timezone=IST),
-        id="eod_1500_squareoff",
+        CronTrigger(hour=15, minute=0, day_of_week="mon-fri", timezone=IST),
+        id="eod_squareoff",
     )
     scheduler.add_job(
         lambda: run_eod_pnl_report(orchestrator),
-        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=30, timezone=IST),
-        id="eod_1530_report",
+        CronTrigger(hour=15, minute=30, day_of_week="mon-fri", timezone=IST),
+        id="eod_pnl_report",
     )
     scheduler.add_job(
         lambda: run_post_market_learning(orchestrator),
-        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=45, timezone=IST),
-        id="eod_1545_learning",
+        CronTrigger(hour=15, minute=45, day_of_week="mon-fri", timezone=IST),
+        id="eod_learning",
     )
 
-    logger.info("StockYari V4.1 APScheduler Worker started (PAPER_ONLY=%s).", RISK_POLICY.EXECUTION_MODE)
-    ledger.record_worker_heartbeat("stockyari-worker", "STARTED", {"mode": RISK_POLICY.EXECUTION_MODE})
-    scheduler.start()
+    logger.info("StockYari V4 APScheduler worker started (Asia/Kolkata, poll=%ss, dynamic universe)", poll_seconds)
+    try:
+        scheduler.start()
+    except (KeyboardInterrupt, SystemExit):
+        logger.info("StockYari worker stopping...")
 
 
 if __name__ == "__main__":
-    run_worker_forever()
+    run_worker_forever(int(os.getenv("WORKER_POLL_SECONDS", "30")))

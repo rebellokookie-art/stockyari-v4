@@ -3,6 +3,7 @@ from sqlalchemy import (
     Boolean,
     Column,
     Float,
+    Index,
     Integer,
     String,
     Text,
@@ -116,3 +117,60 @@ class TelegramDeliveryLogModel(Base):
     attempts = Column(Integer, default=1)
     error = Column(Text, default="")
     created_at = Column(String(64), nullable=False)
+
+
+class InstrumentModel(Base):
+    __tablename__ = "instruments"
+
+    instrument_uid = Column(String(128), primary_key=True)
+    exchange = Column(String(16), nullable=False, index=True)
+    exchange_segment = Column(String(16), nullable=False, index=True)
+    instrument_type = Column(String(16), nullable=False, index=True)
+    series = Column(String(16), default="")
+    trading_symbol = Column(String(64), nullable=False, index=True)
+    underlying_symbol = Column(String(64), nullable=False, index=True)
+    company_name = Column(String(256), nullable=False, index=True)
+    isin = Column(String(32), nullable=True, index=True)
+    kotak_token = Column(String(64), nullable=True, index=True)
+    kotak_segment = Column(String(16), nullable=True)
+    upstox_instrument_key = Column(String(64), nullable=True, index=True)
+    exchange_token = Column(String(64), nullable=True)
+    sector = Column(String(64), nullable=True, index=True)
+    market_cap_tier = Column(String(16), default="UNKNOWN")
+    expiry = Column(String(16), nullable=True, index=True)
+    strike = Column(Float, nullable=True)
+    option_type = Column(String(8), nullable=True)
+    lot_size = Column(Integer, nullable=False, default=1)
+    tick_size = Column(Float, nullable=False, default=0.05)
+    has_fno = Column(Boolean, nullable=False, default=False, index=True)
+    is_active = Column(Boolean, nullable=False, default=True, index=True)
+    is_newly_listed = Column(Boolean, nullable=False, default=False)
+    is_valid = Column(Boolean, nullable=False, default=True)
+    source_provider = Column(String(32), nullable=False, default="KOTAK_NEO_API")
+    first_seen_at = Column(String(64), nullable=False)
+    last_seen_at = Column(String(64), nullable=False)
+    delisted_at = Column(String(64), nullable=True)
+    updated_at = Column(String(64), nullable=False)
+
+    __table_args__ = (
+        Index("ix_instruments_exch_type_active", "exchange", "instrument_type", "is_active"),
+        Index("ix_instruments_underlying_expiry", "underlying_symbol", "expiry"),
+    )
+
+
+class InstrumentSyncLogModel(Base):
+    __tablename__ = "instrument_sync_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    provider = Column(String(32), nullable=False)
+    exchange_segment = Column(String(16), nullable=False)
+    status = Column(String(32), nullable=False)
+    total_parsed = Column(Integer, default=0)
+    inserted_count = Column(Integer, default=0)
+    updated_count = Column(Integer, default=0)
+    newly_listed_count = Column(Integer, default=0)
+    delisted_count = Column(Integer, default=0)
+    invalid_skipped_count = Column(Integer, default=0)
+    deduplicated_count = Column(Integer, default=0)
+    error = Column(Text, default="")
+    synced_at = Column(String(64), nullable=False, index=True)

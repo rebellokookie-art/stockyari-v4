@@ -14,6 +14,8 @@ import {
   Candle,
   DataLabel,
   HealthStatus,
+  InstrumentItem,
+  InstrumentStats,
   OptionChainRow,
   PortfolioSummary,
   QuoteItem,
@@ -69,6 +71,13 @@ export default function App() {
   const [chartDataStatus, setChartDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
   const [indicators, setIndicators] = useState<Record<string, number>>({});
   const [setups, setSetups] = useState<ScannerSetup[]>([]);
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [searchResults, setSearchResults] = useState<InstrumentItem[]>([]);
+  const [instStats, setInstStats] = useState<InstrumentStats | null>(null);
+  const [scanExchange, setScanExchange] = useState<string>("");
+  const [scanSignal, setScanSignal] = useState<string>("");
+  const [scanFnoOnly, setScanFnoOnly] = useState<boolean>(false);
+  const [scanUniverseTotal, setScanUniverseTotal] = useState<number>(0);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
   const [optChain, setOptChain] = useState<OptionChainRow[]>([]);
@@ -111,7 +120,11 @@ export default function App() {
       const [h, q, s, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
         apiFetch<{ quotes: Record<string, QuoteItem> }>("/api/market/quotes"),
-        apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run"),
+        apiFetch<{ setups: ScannerSetup[]; total_universe?: number }>(`/api/scanner/run?${new URLSearchParams({
+          ...(scanExchange ? { exchange: scanExchange } : {}),
+          ...(scanSignal ? { signal_type: scanSignal } : {}),
+          ...(scanFnoOnly ? { has_fno_only: "true" } : {}),
+        }).toString()}`),
         apiFetch<PortfolioSummary>("/api/portfolio/summary"),
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
@@ -119,6 +132,8 @@ export default function App() {
       setHealth(h);
       setQuotes(q.quotes);
       setSetups(s.setups);
+      if (typeof s.total_universe === "number") setScanUniverseTotal(s.total_universe);
+      if (h.instrument_universe) setInstStats(h.instrument_universe);
       setSummary(p);
       setTrades(t.trades);
       setAutonomy(a);
@@ -137,6 +152,37 @@ export default function App() {
       setIndicators(res.indicators);
     } catch {
       // ignore
+    }
+  }
+
+  async function runUniversalSearch(q: string) {
+    setSearchQuery(q);
+    if (!q.trim()) {
+      setSearchResults([]);
+      return;
+    }
+    try {
+      const res = await apiFetch<{ items: InstrumentItem[] }>(
+        `/api/instruments/search?q=${encodeURIComponent(q.trim())}&page_size=15`
+      );
+      setSearchResults(res.items || []);
+    } catch {
+      setSearchResults([]);
+    }
+  }
+
+  async function syncInstrumentMaster() {
+    try {
+      notify("Syncing NSE & BSE instrument master...");
+      const res = await apiFetch<{ stats: InstrumentStats }>("/api/instruments/sync", {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+      if (res.stats) setInstStats(res.stats);
+      notify(`Synced ${res.stats?.total_active ?? 0} active NSE/BSE instruments`);
+      await refreshAll();
+    } catch (e: any) {
+      notify(`Instrument sync failed: ${e.message}`);
     }
   }
 
@@ -453,6 +499,46 @@ export default function App() {
 
             <div className="card">
               <div className="card-title">
+                <span>NSE / BSE Universal Search</span>
+                <button className="btn btn-secondary btn-sm" onClick={syncInstrumentMaster}>
+                  Sync Master ({instStats?.total_active ?? 0})
+                </button>
+              </div>
+              <input
+                type="text"
+                placeholder="Search any NSE/BSE stock, ETF, index by symbol or company name..."
+                value={searchQuery}
+                onChange={(e) => runUniversalSearch(e.target.value)}
+                style={{ width: "100%", marginBottom: searchResults.length ? 8 : 0 }}
+              />
+              {searchResults.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220, overflowY: "auto" }}>
+                  {searchResults.map((item) => (
+                    <div
+                      key={item.instrument_uid}
+                      className="kpi-box"
+                      style={{ cursor: "pointer", padding: "6px 10px" }}
+                      onClick={() => {
+                        setChartSym(item.trading_symbol);
+                        setSearchResults([]);
+                        setSearchQuery(item.trading_symbol);
+                      }}
+                    >
+                      <div className="row">
+                        <strong>{item.trading_symbol} · {item.exchange}</strong>
+                        <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                          {item.instrument_type}{item.has_fno ? " · F&O" : ""}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--muted)" }}>{item.company_name}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <div className="card-title">
                 <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span></span>
                 <select
                   value={chartSym}
@@ -479,8 +565,32 @@ export default function App() {
 
             <div className="card">
               <div className="card-title">
-                <span>AI Quantitative Scanner</span>
+                <span>AI Quantitative Scanner ({scanUniverseTotal} Universe)</span>
                 <span>{setups.length} Setups</span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 10 }}>
+                <select value={scanExchange} onChange={(e) => setScanExchange(e.target.value)} style={{ width: "auto", minHeight: 30, fontSize: 12 }}>
+                  <option value="">All Exchanges (NSE+BSE)</option>
+                  <option value="NSE">NSE</option>
+                  <option value="BSE">BSE</option>
+                </select>
+                <select value={scanSignal} onChange={(e) => setScanSignal(e.target.value)} style={{ width: "auto", minHeight: 30, fontSize: 12 }}>
+                  <option value="">All Signals</option>
+                  <option value="BREAKOUT">Breakout</option>
+                  <option value="BREAKDOWN">Breakdown</option>
+                  <option value="UNUSUAL_VOLUME">Unusual Volume</option>
+                  <option value="RELATIVE_STRENGTH">Relative Strength</option>
+                  <option value="TREND_REVERSAL">Trend Reversal</option>
+                  <option value="MOMENTUM">Momentum</option>
+                  <option value="VOLATILITY_EXPANSION">Volatility Expansion</option>
+                  <option value="SECTOR_ROTATION">Sector Rotation</option>
+                  <option value="FNO_OPPORTUNITY">F&O Opportunity</option>
+                </select>
+                <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+                  <input type="checkbox" checked={scanFnoOnly} onChange={(e) => setScanFnoOnly(e.target.checked)} />
+                  F&O Only
+                </label>
+                <button className="btn btn-secondary btn-sm" onClick={refreshAll}>Apply</button>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {setups.map((s) => (

@@ -42,6 +42,7 @@ class MarketDataRecord:
     bid: Optional[float] = None
     ask: Optional[float] = None
     volume: int = 0
+    last_updated_at: Optional[datetime] = None
 
     @property
     def delay_seconds(self) -> float:
