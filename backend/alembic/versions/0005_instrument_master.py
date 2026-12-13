@@ -1,4 +1,4 @@
-"""Add instruments table for full NSE/BSE/F&O instrument master.
+"""Add dynamic NSE/BSE instruments and instrument_sync_logs tables (V4.6 unified schema).
 
 Revision ID: 0005_instrument_master
 Revises: 0004_v43_fii_news
@@ -18,38 +18,80 @@ def upgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
 
+    if insp.has_table("instruments"):
+        cols = {c["name"] for c in insp.get_columns("instruments")}
+        if "instrument_uid" not in cols:
+            op.drop_table("instruments")
+
     if not insp.has_table("instruments"):
         op.create_table(
             "instruments",
-            sa.Column("instrument_id", sa.String(128), primary_key=True),
-            sa.Column("symbol", sa.String(64), nullable=False),
-            sa.Column("company_name", sa.String(256), nullable=True, server_default=""),
-            sa.Column("exchange", sa.String(16), nullable=False),
-            sa.Column("segment", sa.String(16), nullable=False),
-            sa.Column("isin", sa.String(32), nullable=True, server_default=""),
-            sa.Column("kotak_token", sa.String(64), nullable=True, server_default=""),
-            sa.Column("upstox_key", sa.String(128), nullable=True, server_default=""),
-            sa.Column("underlying", sa.String(64), nullable=True, server_default=""),
-            sa.Column("expiry", sa.String(16), nullable=True, server_default=""),
+            sa.Column("instrument_uid", sa.String(length=128), primary_key=True),
+            sa.Column("exchange", sa.String(length=16), nullable=False),
+            sa.Column("exchange_segment", sa.String(length=16), nullable=False),
+            sa.Column("instrument_type", sa.String(length=16), nullable=False),
+            sa.Column("series", sa.String(length=16), nullable=True),
+            sa.Column("trading_symbol", sa.String(length=64), nullable=False),
+            sa.Column("underlying_symbol", sa.String(length=64), nullable=False),
+            sa.Column("company_name", sa.String(length=256), nullable=False),
+            sa.Column("isin", sa.String(length=32), nullable=True),
+            sa.Column("kotak_token", sa.String(length=64), nullable=True),
+            sa.Column("kotak_segment", sa.String(length=16), nullable=True),
+            sa.Column("upstox_instrument_key", sa.String(length=64), nullable=True),
+            sa.Column("exchange_token", sa.String(length=64), nullable=True),
+            sa.Column("sector", sa.String(length=64), nullable=True),
+            sa.Column("market_cap_tier", sa.String(length=16), nullable=True),
+            sa.Column("expiry", sa.String(length=16), nullable=True),
             sa.Column("strike", sa.Float(), nullable=True),
-            sa.Column("option_type", sa.String(8), nullable=True, server_default=""),
-            sa.Column("tick_size", sa.Float(), nullable=True, server_default="0.05"),
-            sa.Column("lot_size", sa.Integer(), nullable=True, server_default="1"),
-            sa.Column("is_fo_eligible", sa.Boolean(), nullable=True, server_default=sa.text("0")),
-            sa.Column("is_active", sa.Boolean(), nullable=True, server_default=sa.text("1")),
-            sa.Column("sector", sa.String(64), nullable=True, server_default="UNKNOWN"),
-            sa.Column("avg_daily_turnover", sa.Float(), nullable=True, server_default="0"),
-            sa.Column("source", sa.String(64), nullable=True, server_default="EXCHANGE_REF"),
-            sa.Column("updated_at", sa.String(64), nullable=False),
+            sa.Column("option_type", sa.String(length=8), nullable=True),
+            sa.Column("lot_size", sa.Integer(), nullable=False, server_default="1"),
+            sa.Column("tick_size", sa.Float(), nullable=False, server_default="0.05"),
+            sa.Column("has_fno", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+            sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.text("1")),
+            sa.Column("is_newly_listed", sa.Boolean(), nullable=False, server_default=sa.text("0")),
+            sa.Column("is_valid", sa.Boolean(), nullable=False, server_default=sa.text("1")),
+            sa.Column("source_provider", sa.String(length=32), nullable=False),
+            sa.Column("first_seen_at", sa.String(length=64), nullable=False),
+            sa.Column("last_seen_at", sa.String(length=64), nullable=False),
+            sa.Column("delisted_at", sa.String(length=64), nullable=True),
+            sa.Column("updated_at", sa.String(length=64), nullable=False),
         )
-        op.create_index("ix_instruments_symbol", "instruments", ["symbol"])
         op.create_index("ix_instruments_exchange", "instruments", ["exchange"])
-        op.create_index("ix_instruments_segment", "instruments", ["segment"])
+        op.create_index("ix_instruments_exchange_segment", "instruments", ["exchange_segment"])
+        op.create_index("ix_instruments_instrument_type", "instruments", ["instrument_type"])
+        op.create_index("ix_instruments_trading_symbol", "instruments", ["trading_symbol"])
+        op.create_index("ix_instruments_underlying_symbol", "instruments", ["underlying_symbol"])
+        op.create_index("ix_instruments_company_name", "instruments", ["company_name"])
+        op.create_index("ix_instruments_isin", "instruments", ["isin"])
         op.create_index("ix_instruments_kotak_token", "instruments", ["kotak_token"])
-        op.create_index("ix_instruments_upstox_key", "instruments", ["upstox_key"])
-        op.create_index("ix_instruments_underlying", "instruments", ["underlying"])
-        op.create_index("ix_instruments_active", "instruments", ["is_active"])
+        op.create_index("ix_instruments_upstox_instrument_key", "instruments", ["upstox_instrument_key"])
+        op.create_index("ix_instruments_sector", "instruments", ["sector"])
+        op.create_index("ix_instruments_expiry", "instruments", ["expiry"])
+        op.create_index("ix_instruments_has_fno", "instruments", ["has_fno"])
+        op.create_index("ix_instruments_is_active", "instruments", ["is_active"])
+        op.create_index("ix_instruments_exch_type_active", "instruments", ["exchange", "instrument_type", "is_active"])
+        op.create_index("ix_instruments_underlying_expiry", "instruments", ["underlying_symbol", "expiry"])
+
+    if not insp.has_table("instrument_sync_logs"):
+        op.create_table(
+            "instrument_sync_logs",
+            sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+            sa.Column("provider", sa.String(length=32), nullable=False),
+            sa.Column("exchange_segment", sa.String(length=16), nullable=False),
+            sa.Column("status", sa.String(length=32), nullable=False),
+            sa.Column("total_parsed", sa.Integer(), server_default="0"),
+            sa.Column("inserted_count", sa.Integer(), server_default="0"),
+            sa.Column("updated_count", sa.Integer(), server_default="0"),
+            sa.Column("newly_listed_count", sa.Integer(), server_default="0"),
+            sa.Column("delisted_count", sa.Integer(), server_default="0"),
+            sa.Column("invalid_skipped_count", sa.Integer(), server_default="0"),
+            sa.Column("deduplicated_count", sa.Integer(), server_default="0"),
+            sa.Column("error", sa.Text(), nullable=True),
+            sa.Column("synced_at", sa.String(length=64), nullable=False),
+        )
+        op.create_index("ix_instrument_sync_logs_synced_at", "instrument_sync_logs", ["synced_at"])
 
 
 def downgrade() -> None:
+    op.drop_table("instrument_sync_logs")
     op.drop_table("instruments")

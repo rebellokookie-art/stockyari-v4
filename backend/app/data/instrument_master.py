@@ -1,542 +1,1089 @@
-"""Dynamic NSE/BSE/NFO/BFO Instrument Master Service for StockYari V4.
+"""Dynamic NSE & BSE Instrument Master Service.
 
-Replaces the legacy hardcoded 12-stock list with a database-backed,
-deduplicated, incrementally updatable instrument master supporting:
-- NSE & BSE equities
-- Benchmark & sector indices
-- ETFs
-- Eligible F&O securities, futures contracts, and options contracts (expiries/strikes)
-- Kotak Neo token & Upstox instrument_key mapping
-- Delisted/inactive instrument handling
-- Sector, liquidity, and company-name/symbol search
+Primary source: Kotak Neo scrip_master(exchange_segment=...)
+Backup source: Upstox public/authenticated instrument master (NSE.json.gz, BSE.json.gz)
+
+Supports:
+- Automated download, parsing, validation, deduplication, and incremental DB upsert
+- All listed NSE & BSE equities, ETFs, indices, and F&O contracts (futures & options)
+- Dynamic F&O contract, expiry, strike, and lot-size discovery (never assuming every stock has F&O)
+- Universal search by company name and trading symbol with pagination
+- Newly listed discovery & delisted/inactive marking
+- NSE/BSE ISIN cross-exchange mapping
 """
+
 from __future__ import annotations
 
 import csv
+import gzip
 import io
+import json
 import logging
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
-from sqlalchemy import func
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy import case, func, or_
+from sqlalchemy.orm import Session
 
-from app.db.models import InstrumentModel
+from app.data.rate_limiter import TokenBucketRateLimiter
+from app.db.models import InstrumentModel, InstrumentSyncLogModel
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.instrument_master")
 
-VALID_EXCHANGES = {"NSE", "BSE", "NFO", "BFO", "MCX"}
-VALID_SEGMENTS = {"EQ", "IDX", "ETF", "FUT", "OPT"}
+USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 
-# Verified baseline Indian market reference metadata (no prices fabricated).
-# Full 2,000+ NSE / 4,000+ BSE lists are ingested via ingest_nse_equity_csv /
-# ingest_bse_equity_rows / ingest_kotak_scrip_master / ingest_upstox_instruments.
-BASELINE_REFERENCE_INSTRUMENTS: List[Dict[str, Any]] = [
-    # Indices
-    {"symbol": "NIFTY", "company_name": "NIFTY 50 Index", "exchange": "NSE", "segment": "IDX", "sector": "INDEX", "is_fo_eligible": True, "lot_size": 75},
-    {"symbol": "BANKNIFTY", "company_name": "NIFTY Bank Index", "exchange": "NSE", "segment": "IDX", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 30},
-    {"symbol": "FINNIFTY", "company_name": "NIFTY Financial Services Index", "exchange": "NSE", "segment": "IDX", "sector": "FINANCE", "is_fo_eligible": True, "lot_size": 65},
-    {"symbol": "MIDCPNIFTY", "company_name": "NIFTY Midcap Select Index", "exchange": "NSE", "segment": "IDX", "sector": "INDEX", "is_fo_eligible": True, "lot_size": 120},
-    {"symbol": "INDIAVIX", "company_name": "India VIX Volatility Index", "exchange": "NSE", "segment": "IDX", "sector": "VOLATILITY", "is_fo_eligible": False, "lot_size": 1},
-    {"symbol": "SENSEX", "company_name": "BSE SENSEX 30 Index", "exchange": "BSE", "segment": "IDX", "sector": "INDEX", "is_fo_eligible": True, "lot_size": 20},
-    # ETFs
-    {"symbol": "NIFTYBEES", "company_name": "Nippon India ETF Nifty 50 BeES", "exchange": "NSE", "segment": "ETF", "sector": "ETF", "is_fo_eligible": False},
-    {"symbol": "BANKBEES", "company_name": "Nippon India ETF Bank BeES", "exchange": "NSE", "segment": "ETF", "sector": "ETF", "is_fo_eligible": False},
-    {"symbol": "GOLDBEES", "company_name": "Nippon India ETF Gold BeES", "exchange": "NSE", "segment": "ETF", "sector": "ETF", "is_fo_eligible": False},
-    {"symbol": "LIQUIDBEES", "company_name": "Nippon India ETF Liquid BeES", "exchange": "NSE", "segment": "ETF", "sector": "ETF", "is_fo_eligible": False},
-    # Major NSE Equities (F&O eligible & non-F&O mix)
-    {"symbol": "RELIANCE", "company_name": "Reliance Industries Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": True, "lot_size": 500, "isin": "INE002A01018"},
-    {"symbol": "TCS", "company_name": "Tata Consultancy Services Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": True, "lot_size": 175, "isin": "INE467B01029"},
-    {"symbol": "HDFCBANK", "company_name": "HDFC Bank Limited", "exchange": "NSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 550, "isin": "INE040A01034"},
-    {"symbol": "ICICIBANK", "company_name": "ICICI Bank Limited", "exchange": "NSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 700, "isin": "INE090A01021"},
-    {"symbol": "INFY", "company_name": "Infosys Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": True, "lot_size": 400, "isin": "INE009A01021"},
-    {"symbol": "SBIN", "company_name": "State Bank of India", "exchange": "NSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 750, "isin": "INE062A01020"},
-    {"symbol": "BHARTIARTL", "company_name": "Bharti Airtel Limited", "exchange": "NSE", "segment": "EQ", "sector": "TELECOM", "is_fo_eligible": True, "lot_size": 475, "isin": "INE397D01024"},
-    {"symbol": "ITC", "company_name": "ITC Limited", "exchange": "NSE", "segment": "EQ", "sector": "FMCG", "is_fo_eligible": True, "lot_size": 1600, "isin": "INE154A01025"},
-    {"symbol": "LT", "company_name": "Larsen & Toubro Limited", "exchange": "NSE", "segment": "EQ", "sector": "INFRA", "is_fo_eligible": True, "lot_size": 150, "isin": "INE018A01030"},
-    {"symbol": "KOTAKBANK", "company_name": "Kotak Mahindra Bank Limited", "exchange": "NSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 400, "isin": "INE237A01028"},
-    {"symbol": "AXISBANK", "company_name": "Axis Bank Limited", "exchange": "NSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": True, "lot_size": 625, "isin": "INE238A01034"},
-    {"symbol": "HINDUNILVR", "company_name": "Hindustan Unilever Limited", "exchange": "NSE", "segment": "EQ", "sector": "FMCG", "is_fo_eligible": True, "lot_size": 300, "isin": "INE030A01027"},
-    {"symbol": "MARUTI", "company_name": "Maruti Suzuki India Limited", "exchange": "NSE", "segment": "EQ", "sector": "AUTO", "is_fo_eligible": True, "lot_size": 50, "isin": "INE585B01010"},
-    {"symbol": "TATAMOTORS", "company_name": "Tata Motors Limited", "exchange": "NSE", "segment": "EQ", "sector": "AUTO", "is_fo_eligible": True, "lot_size": 550, "isin": "INE155A01022"},
-    {"symbol": "M&M", "company_name": "Mahindra & Mahindra Limited", "exchange": "NSE", "segment": "EQ", "sector": "AUTO", "is_fo_eligible": True, "lot_size": 350, "isin": "INE101A01026"},
-    {"symbol": "SUNPHARMA", "company_name": "Sun Pharmaceutical Industries Limited", "exchange": "NSE", "segment": "EQ", "sector": "PHARMA", "is_fo_eligible": True, "lot_size": 350, "isin": "INE044A01036"},
-    {"symbol": "CIPLA", "company_name": "Cipla Limited", "exchange": "NSE", "segment": "EQ", "sector": "PHARMA", "is_fo_eligible": True, "lot_size": 650, "isin": "INE059A01026"},
-    {"symbol": "DRREDDY", "company_name": "Dr. Reddy's Laboratories Limited", "exchange": "NSE", "segment": "EQ", "sector": "PHARMA", "is_fo_eligible": True, "lot_size": 625, "isin": "INE089A01031"},
-    {"symbol": "TATASTEEL", "company_name": "Tata Steel Limited", "exchange": "NSE", "segment": "EQ", "sector": "METALS", "is_fo_eligible": True, "lot_size": 5500, "isin": "INE081A01020"},
-    {"symbol": "JSWSTEEL", "company_name": "JSW Steel Limited", "exchange": "NSE", "segment": "EQ", "sector": "METALS", "is_fo_eligible": True, "lot_size": 675, "isin": "INE019A01038"},
-    {"symbol": "HINDALCO", "company_name": "Hindalco Industries Limited", "exchange": "NSE", "segment": "EQ", "sector": "METALS", "is_fo_eligible": True, "lot_size": 1400, "isin": "INE038A01020"},
-    {"symbol": "NTPC", "company_name": "NTPC Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": True, "lot_size": 1500, "isin": "INE733E01010"},
-    {"symbol": "POWERGRID", "company_name": "Power Grid Corporation of India Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": True, "lot_size": 1800, "isin": "INE752E01010"},
-    {"symbol": "ONGC", "company_name": "Oil and Natural Gas Corporation Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": True, "lot_size": 1925, "isin": "INE213A01029"},
-    {"symbol": "COALINDIA", "company_name": "Coal India Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": True, "lot_size": 1050, "isin": "INE522F01014"},
-    {"symbol": "TRENT", "company_name": "Trent Limited", "exchange": "NSE", "segment": "EQ", "sector": "RETAIL", "is_fo_eligible": True, "lot_size": 100, "isin": "INE849A01020"},
-    {"symbol": "TITAN", "company_name": "Titan Company Limited", "exchange": "NSE", "segment": "EQ", "sector": "CONSUMER", "is_fo_eligible": True, "lot_size": 175, "isin": "INE280A01028"},
-    {"symbol": "BAJFINANCE", "company_name": "Bajaj Finance Limited", "exchange": "NSE", "segment": "EQ", "sector": "FINANCE", "is_fo_eligible": True, "lot_size": 125, "isin": "INE296A01024"},
-    {"symbol": "BAJAJFINSV", "company_name": "Bajaj Finserv Limited", "exchange": "NSE", "segment": "EQ", "sector": "FINANCE", "is_fo_eligible": True, "lot_size": 500, "isin": "INE918I01026"},
-    {"symbol": "WIPRO", "company_name": "Wipro Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": True, "lot_size": 1500, "isin": "INE075A01022"},
-    {"symbol": "HCLTECH", "company_name": "HCL Technologies Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": True, "lot_size": 350, "isin": "INE860A01027"},
-    {"symbol": "TECHM", "company_name": "Tech Mahindra Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": True, "lot_size": 600, "isin": "INE669C01036"},
-    {"symbol": "DLF", "company_name": "DLF Limited", "exchange": "NSE", "segment": "EQ", "sector": "REALTY", "is_fo_eligible": True, "lot_size": 825, "isin": "INE271C01023"},
-    {"symbol": "ADANIENT", "company_name": "Adani Enterprises Limited", "exchange": "NSE", "segment": "EQ", "sector": "CONGLOMERATE", "is_fo_eligible": True, "lot_size": 300, "isin": "INE423A01024"},
-    {"symbol": "ADANIPORTS", "company_name": "Adani Ports and Special Economic Zone Limited", "exchange": "NSE", "segment": "EQ", "sector": "INFRA", "is_fo_eligible": True, "lot_size": 400, "isin": "INE742F01042"},
-    {"symbol": "ASIANPAINT", "company_name": "Asian Paints Limited", "exchange": "NSE", "segment": "EQ", "sector": "CONSUMER", "is_fo_eligible": True, "lot_size": 200, "isin": "INE021A01026"},
-    {"symbol": "ULTRACEMCO", "company_name": "UltraTech Cement Limited", "exchange": "NSE", "segment": "EQ", "sector": "CEMENT", "is_fo_eligible": True, "lot_size": 50, "isin": "INE481G01011"},
-    {"symbol": "NESTLEIND", "company_name": "Nestle India Limited", "exchange": "NSE", "segment": "EQ", "sector": "FMCG", "is_fo_eligible": True, "lot_size": 200, "isin": "INE239A01024"},
-    {"symbol": "HAL", "company_name": "Hindustan Aeronautics Limited", "exchange": "NSE", "segment": "EQ", "sector": "DEFENCE", "is_fo_eligible": True, "lot_size": 150, "isin": "INE066F01020"},
-    {"symbol": "BEL", "company_name": "Bharat Electronics Limited", "exchange": "NSE", "segment": "EQ", "sector": "DEFENCE", "is_fo_eligible": True, "lot_size": 2850, "isin": "INE263A01024"},
-    {"symbol": "ZOMATO", "company_name": "Eternal Limited (Zomato)", "exchange": "NSE", "segment": "EQ", "sector": "NEW_AGE", "is_fo_eligible": True, "lot_size": 2000, "isin": "INE758T01015"},
-    # Non-F&O NSE Equities (explicitly is_fo_eligible=False)
-    {"symbol": "KPITTECH", "company_name": "KPIT Technologies Limited", "exchange": "NSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": False, "isin": "INE04I401011"},
-    {"symbol": "COCHINSHIP", "company_name": "Cochin Shipyard Limited", "exchange": "NSE", "segment": "EQ", "sector": "DEFENCE", "is_fo_eligible": False, "isin": "INE704P01025"},
-    {"symbol": "MAZAGON", "company_name": "Mazagon Dock Shipbuilders Limited", "exchange": "NSE", "segment": "EQ", "sector": "DEFENCE", "is_fo_eligible": False, "isin": "INE249Z01012"},
-    {"symbol": "SUZLON", "company_name": "Suzlon Energy Limited", "exchange": "NSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": False, "isin": "INE040H01021"},
-    # BSE Equities
-    {"symbol": "RELIANCE", "company_name": "Reliance Industries Limited", "exchange": "BSE", "segment": "EQ", "sector": "ENERGY", "is_fo_eligible": False, "isin": "INE002A01018"},
-    {"symbol": "TCS", "company_name": "Tata Consultancy Services Limited", "exchange": "BSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": False, "isin": "INE467B01029"},
-    {"symbol": "HDFCBANK", "company_name": "HDFC Bank Limited", "exchange": "BSE", "segment": "EQ", "sector": "BANKING", "is_fo_eligible": False, "isin": "INE040A01034"},
-    {"symbol": "INFY", "company_name": "Infosys Limited", "exchange": "BSE", "segment": "EQ", "sector": "IT", "is_fo_eligible": False, "isin": "INE009A01021"},
-    {"symbol": "BSE", "company_name": "BSE Limited", "exchange": "NSE", "segment": "EQ", "sector": "FINANCE", "is_fo_eligible": True, "lot_size": 375, "isin": "INE118H01025"},
-    {"symbol": "CDSL", "company_name": "Central Depository Services (India) Limited", "exchange": "NSE", "segment": "EQ", "sector": "FINANCE", "is_fo_eligible": True, "lot_size": 350, "isin": "INE736A01011"},
-]
+UPSTOX_INSTRUMENT_URLS: Dict[str, str] = {
+    "NSE": "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz",
+    "BSE": "https://assets.upstox.com/market-quote/instruments/exchange/BSE.json.gz",
+}
+
+CORE_INDEX_ALIASES: Dict[str, str] = {
+    "NIFTY 50": "NIFTY",
+    "NIFTY50": "NIFTY",
+    "NIFTY": "NIFTY",
+    "NIFTY BANK": "BANKNIFTY",
+    "BANKNIFTY": "BANKNIFTY",
+    "INDIA VIX": "INDIAVIX",
+    "INDIAVIX": "INDIAVIX",
+    "NIFTY FIN SERVICE": "FINNIFTY",
+    "FINNIFTY": "FINNIFTY",
+    "NIFTY MID SELECT": "MIDCPNIFTY",
+    "MIDCPNIFTY": "MIDCPNIFTY",
+    "SENSEX": "SENSEX",
+    "BSE SENSEX": "SENSEX",
+    "BANKEX": "BANKEX",
+    "BSE BANKEX": "BANKEX",
+}
+
+VALID_NSE_EQ_SERIES = {"EQ", "BE", "SM", "ST", "BZ", "ETF"}
+VALID_BSE_EQ_SERIES = {"EQ", "A", "B", "T", "X", "XT", "M", "MT", "Z", "P", "ETF", "IF", "F"}
+DEBT_SERIES_PREFIXES = ("SG", "GS", "TB", "GB", "IV", "RR", "IT", "D1", "E1", "W1")
 
 
-def make_instrument_id(
+def _now_ist() -> datetime:
+    return datetime.now(IST)
+
+
+def _normalize_expiry(raw: Any) -> Optional[str]:
+    if raw is None or raw == "" or str(raw).strip() in ("0", "-1", "NA", "None"):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0:
+            return None
+        sec = val / 1000.0 if val > 1e11 else val
+        return datetime.fromtimestamp(sec, tz=IST).strftime("%Y-%m-%d")
+    s = str(raw).strip()
+    if s.isdigit():
+        val = float(s)
+        if val <= 0:
+            return None
+        sec = val / 1000.0 if val > 1e11 else val
+        return datetime.fromtimestamp(sec, tz=IST).strftime("%Y-%m-%d")
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def _classify_cash_type(series: str, isin: str, trading_symbol: str, company_name: str, raw_type: str = "") -> Optional[str]:
+    ser = (series or raw_type or "").strip().upper()
+    sym = (trading_symbol or "").strip().upper()
+    name_u = (company_name or "").strip().upper()
+    isin_u = (isin or "").strip().upper()
+
+    if ser in ("INDEX", "IDX"):
+        return "INDEX"
+    if ser in DEBT_SERIES_PREFIXES:
+        return None
+    if isin_u.startswith(("IN00", "IN1", "IN2", "IN3")):
+        # Sovereign/State govt bonds & T-bills
+        return None
+    if ser == "ETF" or isin_u.startswith("INF") or (
+        "ETF" in name_u or sym.endswith("BEES") or sym.endswith("IETF") or sym.endswith("ETF")
+    ):
+        if ser in ("", "EQ", "ETF", "A", "B", "T", "X", "XT", "M", "MT", "IF", "F"):
+            return "ETF"
+    if ser in VALID_NSE_EQ_SERIES or ser in VALID_BSE_EQ_SERIES:
+        return "EQUITY"
+    if isin_u.startswith("INE") and not ser.startswith(("N", "Y", "Z")):
+        return "EQUITY"
+    return None
+
+
+def _normalize_symbol_for_index(raw_sym: str, name: str) -> str:
+    s_u = (raw_sym or "").strip().upper()
+    n_u = (name or "").strip().upper()
+    if s_u in CORE_INDEX_ALIASES:
+        return CORE_INDEX_ALIASES[s_u]
+    if n_u in CORE_INDEX_ALIASES:
+        return CORE_INDEX_ALIASES[n_u]
+    return s_u
+
+
+def _build_uid(
     exchange: str,
-    segment: str,
-    symbol: str,
-    expiry: str = "",
-    strike: Optional[float] = None,
-    option_type: str = "",
+    instrument_type: str,
+    trading_symbol: str,
+    underlying_symbol: str,
+    expiry: Optional[str],
+    strike: Optional[float],
+    option_type: Optional[str],
 ) -> str:
-    ex = exchange.strip().upper()
-    seg = segment.strip().upper()
-    sym = symbol.strip().upper()
-    if seg in ("FUT", "OPT"):
-        parts = [ex, seg, sym, expiry.strip()]
-        if seg == "OPT":
-            st = f"{float(strike):.2f}".rstrip("0").rstrip(".") if strike is not None else ""
-            parts.extend([st, option_type.strip().upper()])
-        return ":".join(parts)
-    return f"{ex}:{seg}:{sym}"
+    ex = exchange.upper()
+    it = instrument_type.upper()
+    if it in ("FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"):
+        strike_str = f"{strike:g}" if strike is not None and strike > 0 else "0"
+        opt = (option_type or "XX").upper()
+        exp = expiry or "NA"
+        und = underlying_symbol.upper()
+        return f"{ex}:{it}:{und}:{exp}:{strike_str}:{opt}"
+    return f"{ex}:{it}:{trading_symbol.upper()}"
 
 
 class InstrumentMasterService:
-    """Manages ingestion, validation, deduplication, and querying of NSE/BSE/NFO/BFO instruments."""
+    """Manages dynamic NSE & BSE instrument database with Kotak Neo primary and Upstox backup."""
 
-    def __init__(self, session_factory: sessionmaker):
+    def __init__(
+        self,
+        session_factory: Any,
+        kotak_provider: Optional[Any] = None,
+        upstox_provider: Optional[Any] = None,
+        http_client: Optional[httpx.Client] = None,
+        kotak_limiter: Optional[TokenBucketRateLimiter] = None,
+        upstox_limiter: Optional[TokenBucketRateLimiter] = None,
+    ):
         self.SessionLocal = session_factory
+        self.kotak = kotak_provider
+        self.upstox = upstox_provider
+        self._http = http_client or httpx.Client(timeout=20.0, headers={"User-Agent": USER_AGENT})
+        self.kotak_limiter = kotak_limiter or TokenBucketRateLimiter(rate_per_sec=6.0, burst=10)
+        self.upstox_limiter = upstox_limiter or TokenBucketRateLimiter(rate_per_sec=8.0, burst=12)
+
+    # ------------------------------------------------------------------
+    # Validation & Normalization
+    # ------------------------------------------------------------------
+    @staticmethod
+    def validate_and_normalize(raw: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool, str]:
+        exchange = str(raw.get("exchange") or "").strip().upper()
+        if exchange not in ("NSE", "BSE"):
+            return None, False, f"Unsupported exchange: {exchange}"
+
+        inst_type = str(raw.get("instrument_type") or "").strip().upper()
+        valid_types = {"EQUITY", "ETF", "INDEX", "FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"}
+        if inst_type not in valid_types:
+            return None, False, f"Invalid instrument_type: {inst_type}"
+
+        trading_symbol = str(raw.get("trading_symbol") or "").strip().upper()
+        if not trading_symbol:
+            return None, False, "Missing trading_symbol"
+
+        underlying = str(raw.get("underlying_symbol") or trading_symbol).strip().upper()
+        company_name = str(raw.get("company_name") or trading_symbol).strip()
+        if not company_name:
+            company_name = trading_symbol
+
+        try:
+            lot_size = int(float(raw.get("lot_size") or 1))
+        except (TypeError, ValueError):
+            return None, False, "Invalid lot_size"
+        if lot_size < 1:
+            return None, False, f"Non-positive lot_size: {lot_size}"
+
+        try:
+            tick_size = float(raw.get("tick_size") or 0.05)
+        except (TypeError, ValueError):
+            return None, False, "Invalid tick_size"
+        if tick_size <= 0:
+            return None, False, f"Non-positive tick_size: {tick_size}"
+
+        expiry = _normalize_expiry(raw.get("expiry"))
+        strike_raw = raw.get("strike")
+        strike: Optional[float] = None
+        if strike_raw is not None and str(strike_raw).strip() != "":
+            try:
+                strike = float(strike_raw)
+            except (TypeError, ValueError):
+                return None, False, f"Invalid strike: {strike_raw}"
+
+        option_type = str(raw.get("option_type") or "").strip().upper() or None
+
+        if inst_type in ("FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"):
+            if not expiry:
+                return None, False, f"Missing expiry for F&O {trading_symbol}"
+            if not underlying:
+                return None, False, f"Missing underlying for F&O {trading_symbol}"
+            if inst_type in ("OPTIDX", "OPTSTK"):
+                if strike is None or strike <= 0:
+                    return None, False, f"Invalid option strike for {trading_symbol}"
+                if option_type not in ("CE", "PE"):
+                    return None, False, f"Invalid option_type {option_type} for {trading_symbol}"
+            else:
+                option_type = "XX"
+                strike = None
+
+        seg = str(raw.get("exchange_segment") or "").strip().lower()
+        if not seg:
+            if inst_type in ("FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"):
+                seg = "nse_fo" if exchange == "NSE" else "bse_fo"
+            else:
+                seg = "nse_cm" if exchange == "NSE" else "bse_cm"
+
+        uid = _build_uid(exchange, inst_type, trading_symbol, underlying, expiry, strike, option_type)
+        normalized = {
+            "instrument_uid": uid,
+            "exchange": exchange,
+            "exchange_segment": seg,
+            "instrument_type": inst_type,
+            "series": str(raw.get("series") or "").strip().upper()[:16],
+            "trading_symbol": trading_symbol[:64],
+            "underlying_symbol": underlying[:64],
+            "company_name": company_name[:256],
+            "isin": (str(raw.get("isin")).strip().upper()[:32] if raw.get("isin") else None),
+            "kotak_token": (str(raw.get("kotak_token")).strip()[:64] if raw.get("kotak_token") else None),
+            "kotak_segment": (str(raw.get("kotak_segment") or seg).strip().lower()[:16]),
+            "upstox_instrument_key": (
+                str(raw.get("upstox_instrument_key")).strip()[:64]
+                if raw.get("upstox_instrument_key")
+                else None
+            ),
+            "exchange_token": (str(raw.get("exchange_token")).strip()[:64] if raw.get("exchange_token") else None),
+            "sector": (str(raw.get("sector")).strip()[:64] if raw.get("sector") else None),
+            "market_cap_tier": str(raw.get("market_cap_tier") or "UNKNOWN").strip().upper()[:16],
+            "expiry": expiry,
+            "strike": strike,
+            "option_type": option_type,
+            "lot_size": lot_size,
+            "tick_size": round(tick_size, 4),
+            "source_provider": str(raw.get("source_provider") or "UNKNOWN").strip().upper()[:32],
+        }
+        return normalized, True, "ok"
+
+    # ------------------------------------------------------------------
+    # Parsers: Kotak Neo CSV & Upstox JSON
+    # ------------------------------------------------------------------
+    @staticmethod
+    def parse_kotak_csv_rows(rows: Iterable[Dict[str, Any]], exchange_segment: str) -> List[Dict[str, Any]]:
+        seg_l = exchange_segment.strip().lower()
+        exchange = "BSE" if seg_l.startswith("bse") else "NSE"
+        is_fo = seg_l.endswith("_fo")
+        parsed: List[Dict[str, Any]] = []
+
+        for r in rows:
+            # Strip whitespace from keys if CSV header had spaces
+            row = {str(k).strip(): v for k, v in r.items() if k is not None}
+            token = str(row.get("pSymbol") or row.get("instrument_token") or "").strip()
+            trd_sym = str(row.get("pTrdSymbol") or row.get("trading_symbol") or "").strip()
+            name = str(row.get("pSymbolName") or row.get("pDesc") or row.get("company_name") or trd_sym).strip()
+            raw_inst = str(row.get("pInstType") or row.get("instrument_type") or "").strip().upper()
+            series = str(row.get("pGroup") or row.get("pSeries") or raw_inst or "").strip().upper()
+            isin = str(row.get("pISIN") or row.get("isin") or "").strip().upper() or None
+            lot_raw = row.get("lLotSize") or row.get("iLotSize") or row.get("lot_size") or 1
+            tick_raw = row.get("dTickSize") or row.get("tick_size") or 0.05
+
+            if is_fo:
+                opt_type = str(row.get("pOptionType") or row.get("option_type") or "").strip().upper()
+                und = str(row.get("pSymbolName") or row.get("underlying_symbol") or "").strip().upper()
+                und = _normalize_symbol_for_index(und, und)
+                expiry = row.get("pExpiryDate") or row.get("lExpiryDate") or row.get("expiry")
+                strike_raw = row.get("dStrikePrice") or row.get("strike")
+                if raw_inst in ("FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"):
+                    inst_type = raw_inst
+                elif opt_type in ("CE", "PE"):
+                    inst_type = "OPTIDX" if und in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX") else "OPTSTK"
+                else:
+                    inst_type = "FUTIDX" if und in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX") else "FUTSTK"
+                parsed.append({
+                    "exchange": exchange,
+                    "exchange_segment": seg_l,
+                    "instrument_type": inst_type,
+                    "series": opt_type if opt_type in ("CE", "PE") else "FUT",
+                    "trading_symbol": trd_sym,
+                    "underlying_symbol": und or trd_sym,
+                    "company_name": name or und or trd_sym,
+                    "isin": isin,
+                    "kotak_token": token,
+                    "kotak_segment": seg_l,
+                    "exchange_token": token,
+                    "expiry": expiry,
+                    "strike": strike_raw,
+                    "option_type": opt_type or "XX",
+                    "lot_size": lot_raw,
+                    "tick_size": tick_raw if float(tick_raw or 0) > 0 else 0.05,
+                    "source_provider": "KOTAK_NEO_API",
+                })
+            else:
+                if raw_inst in ("INDEX", "IDX") or series in ("INDEX", "IDX") or trd_sym.upper() in CORE_INDEX_ALIASES:
+                    inst_type = "INDEX"
+                    norm_sym = _normalize_symbol_for_index(trd_sym, name)
+                else:
+                    inst_type = _classify_cash_type(series, isin or "", trd_sym, name, raw_inst)
+                    if not inst_type:
+                        continue
+                    norm_sym = trd_sym.upper()
+                parsed.append({
+                    "exchange": exchange,
+                    "exchange_segment": seg_l,
+                    "instrument_type": inst_type,
+                    "series": series or ("INDEX" if inst_type == "INDEX" else "EQ"),
+                    "trading_symbol": norm_sym,
+                    "underlying_symbol": norm_sym,
+                    "company_name": name or norm_sym,
+                    "isin": isin,
+                    "kotak_token": token or norm_sym,
+                    "kotak_segment": seg_l,
+                    "exchange_token": token,
+                    "lot_size": lot_raw or 1,
+                    "tick_size": tick_raw if float(tick_raw or 0) > 0 else 0.05,
+                    "sector": row.get("sector"),
+                    "market_cap_tier": row.get("market_cap_tier") or "UNKNOWN",
+                    "source_provider": "KOTAK_NEO_API",
+                })
+        return parsed
 
     @staticmethod
-    def validate_row(row: Dict[str, Any]) -> Tuple[bool, str]:
-        sym = str(row.get("symbol") or "").strip().upper()
-        ex = str(row.get("exchange") or "").strip().upper()
-        seg = str(row.get("segment") or "").strip().upper()
-        if not sym:
-            return False, "Missing symbol"
-        if ex not in VALID_EXCHANGES:
-            return False, f"Unsupported exchange: {ex}"
-        if seg not in VALID_SEGMENTS:
-            return False, f"Unsupported segment: {seg}"
-        tick = float(row.get("tick_size") or 0.05)
-        lot = int(row.get("lot_size") or 1)
-        if tick <= 0:
-            return False, f"Invalid tick_size {tick} for {sym}"
-        if lot <= 0:
-            return False, f"Invalid lot_size {lot} for {sym}"
-        if seg == "OPT":
-            opt_type = str(row.get("option_type") or "").strip().upper()
-            if opt_type not in ("CE", "PE"):
-                return False, f"Invalid option_type {opt_type} for {sym}"
-            if row.get("strike") is None or float(row["strike"]) <= 0:
-                return False, f"Invalid strike for option {sym}"
-            if not str(row.get("expiry") or "").strip():
-                return False, f"Missing expiry for option {sym}"
-        if seg == "FUT" and not str(row.get("expiry") or "").strip():
-            return False, f"Missing expiry for future {sym}"
-        return True, "OK"
-
-    def upsert_instruments(
-        self,
-        rows: Iterable[Dict[str, Any]],
-        source: str = "EXCHANGE_REF",
-        deactivate_absent_scope: Optional[Tuple[str, str]] = None,
-    ) -> Dict[str, Any]:
-        """Validates, deduplicates, and incrementally upserts instruments into DB."""
-        now_iso = datetime.now(IST).isoformat()
-        deduped: Dict[str, Dict[str, Any]] = {}
-        rejected: List[Dict[str, str]] = []
-
-        for raw in rows:
-            ok, reason = self.validate_row(raw)
-            if not ok:
-                rejected.append({"symbol": str(raw.get("symbol") or ""), "reason": reason})
+    def parse_upstox_records(records: Iterable[Dict[str, Any]], target_segments: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
+        parsed: List[Dict[str, Any]] = []
+        for row in records:
+            seg = str(row.get("segment") or "").strip().upper()
+            if target_segments and seg not in target_segments:
                 continue
-            ex = str(raw["exchange"]).strip().upper()
-            seg = str(raw["segment"]).strip().upper()
-            sym = str(raw["symbol"]).strip().upper()
-            expiry = str(raw.get("expiry") or "").strip()
-            strike = float(raw["strike"]) if raw.get("strike") is not None else None
-            opt_type = str(raw.get("option_type") or "").strip().upper()
-            iid = str(raw.get("instrument_id") or make_instrument_id(ex, seg, sym, expiry, strike, opt_type))
-            deduped[iid] = {
-                "instrument_id": iid,
-                "symbol": sym,
-                "company_name": str(raw.get("company_name") or sym).strip(),
-                "exchange": ex,
-                "segment": seg,
-                "isin": str(raw.get("isin") or "").strip(),
-                "kotak_token": str(raw.get("kotak_token") or "").strip(),
-                "upstox_key": str(raw.get("upstox_key") or "").strip(),
-                "underlying": str(raw.get("underlying") or (sym if seg in ("FUT", "OPT") else "")).strip().upper(),
-                "expiry": expiry,
-                "strike": strike,
-                "option_type": opt_type,
-                "tick_size": float(raw.get("tick_size") or 0.05),
-                "lot_size": int(raw.get("lot_size") or 1),
-                "is_fo_eligible": bool(raw.get("is_fo_eligible", False)),
-                "is_active": bool(raw.get("is_active", True)),
-                "sector": str(raw.get("sector") or "UNKNOWN").strip().upper(),
-                "avg_daily_turnover": float(raw.get("avg_daily_turnover") or 0.0),
-                "source": str(raw.get("source") or source),
-                "updated_at": now_iso,
-            }
+            if seg not in ("NSE_EQ", "NSE_INDEX", "NSE_FO", "BSE_EQ", "BSE_INDEX", "BSE_FO"):
+                continue
+
+            exchange = "BSE" if seg.startswith("BSE") else "NSE"
+            raw_type = str(row.get("instrument_type") or "").strip().upper()
+            trd_sym = str(row.get("trading_symbol") or row.get("tradingsymbol") or "").strip()
+            name = str(row.get("name") or trd_sym).strip()
+            isin = str(row.get("isin") or "").strip().upper() or None
+            upstox_key = str(row.get("instrument_key") or "").strip()
+            exch_token = str(row.get("exchange_token") or "").strip() or None
+            lot_raw = row.get("lot_size") or 1
+            tick_raw = row.get("tick_size") or 0.05
+            # Upstox tick_size in JSON is often in paise (e.g., 5.0 for 0.05 or 1.0 for 0.01) or rupees; normalize positive
+            try:
+                tick_val = float(tick_raw) if tick_raw is not None else 0.05
+                if tick_val <= 0:
+                    tick_val = 0.05
+            except (TypeError, ValueError):
+                tick_val = 0.05
+
+            if seg in ("NSE_INDEX", "BSE_INDEX"):
+                norm_sym = _normalize_symbol_for_index(trd_sym, name)
+                parsed.append({
+                    "exchange": exchange,
+                    "exchange_segment": "nse_cm" if exchange == "NSE" else "bse_cm",
+                    "instrument_type": "INDEX",
+                    "series": "INDEX",
+                    "trading_symbol": norm_sym,
+                    "underlying_symbol": norm_sym,
+                    "company_name": name or norm_sym,
+                    "isin": isin,
+                    "upstox_instrument_key": upstox_key,
+                    "exchange_token": exch_token,
+                    "lot_size": 1,
+                    "tick_size": tick_val,
+                    "source_provider": "UPSTOX_API",
+                })
+            elif seg in ("NSE_EQ", "BSE_EQ"):
+                inst_type = _classify_cash_type(raw_type, isin or "", trd_sym, name, raw_type)
+                if not inst_type:
+                    continue
+                parsed.append({
+                    "exchange": exchange,
+                    "exchange_segment": "nse_cm" if exchange == "NSE" else "bse_cm",
+                    "instrument_type": inst_type,
+                    "series": raw_type or "EQ",
+                    "trading_symbol": trd_sym.upper(),
+                    "underlying_symbol": trd_sym.upper(),
+                    "company_name": name or trd_sym.upper(),
+                    "isin": isin,
+                    "upstox_instrument_key": upstox_key,
+                    "exchange_token": exch_token,
+                    "lot_size": lot_raw or 1,
+                    "tick_size": tick_val,
+                    "sector": row.get("sector"),
+                    "market_cap_tier": row.get("market_cap_tier") or "UNKNOWN",
+                    "source_provider": "UPSTOX_API",
+                })
+            elif seg in ("NSE_FO", "BSE_FO"):
+                und = str(row.get("underlying_symbol") or row.get("asset_symbol") or name or "").strip().upper()
+                und = _normalize_symbol_for_index(und, und)
+                asset_type = str(row.get("asset_type") or "").strip().upper()
+                is_idx = asset_type == "INDEX" or und in ("NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "SENSEX", "BANKEX")
+                if raw_type == "FUT":
+                    inst_type = "FUTIDX" if is_idx else "FUTSTK"
+                    opt_type = "XX"
+                elif raw_type in ("CE", "PE"):
+                    inst_type = "OPTIDX" if is_idx else "OPTSTK"
+                    opt_type = raw_type
+                else:
+                    continue
+                parsed.append({
+                    "exchange": exchange,
+                    "exchange_segment": "nse_fo" if exchange == "NSE" else "bse_fo",
+                    "instrument_type": inst_type,
+                    "series": raw_type,
+                    "trading_symbol": trd_sym.upper(),
+                    "underlying_symbol": und,
+                    "company_name": name or und,
+                    "isin": isin,
+                    "upstox_instrument_key": upstox_key,
+                    "exchange_token": exch_token,
+                    "expiry": row.get("expiry"),
+                    "strike": row.get("strike_price") or row.get("strike"),
+                    "option_type": opt_type,
+                    "lot_size": lot_raw or 1,
+                    "tick_size": tick_val,
+                    "source_provider": "UPSTOX_API",
+                })
+        return parsed
+
+    # ------------------------------------------------------------------
+    # Incremental DB Sync + Deduplication + F&O Flag Refresh
+    # ------------------------------------------------------------------
+    def ingest_segment_records(
+        self,
+        raw_records: List[Dict[str, Any]],
+        exchange_segment: str,
+        provider: str,
+        mark_missing_delisted: bool = True,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        now = (now_ist or _now_ist()).astimezone(IST)
+        now_iso = now.isoformat()
+        seg_l = exchange_segment.strip().lower()
+
+        deduped: Dict[str, Dict[str, Any]] = {}
+        invalid_skipped = 0
+        dedup_count = 0
+
+        for raw in raw_records:
+            norm, ok, _reason = self.validate_and_normalize(raw)
+            if not ok or norm is None:
+                invalid_skipped += 1
+                continue
+            uid = norm["instrument_uid"]
+            if uid in deduped:
+                dedup_count += 1
+                existing_rec = deduped[uid]
+                for field in ("isin", "kotak_token", "upstox_instrument_key", "exchange_token", "sector"):
+                    if not existing_rec.get(field) and norm.get(field):
+                        existing_rec[field] = norm[field]
+            else:
+                deduped[uid] = norm
 
         inserted = 0
         updated = 0
-        deactivated = 0
-        with self.SessionLocal() as db:
-            existing_map = {
-                m.instrument_id: m
-                for m in db.query(InstrumentModel).filter(InstrumentModel.instrument_id.in_(list(deduped.keys()))).all()
-            } if deduped else {}
+        newly_listed = 0
+        delisted = 0
 
-            for iid, data in deduped.items():
-                if iid in existing_map:
-                    obj = existing_map[iid]
-                    for k, v in data.items():
-                        setattr(obj, k, v)
+        with self.SessionLocal() as session:
+            existing_rows: Dict[str, InstrumentModel] = {
+                row.instrument_uid: row
+                for row in session.query(InstrumentModel)
+                .filter(InstrumentModel.exchange_segment == seg_l)
+                .all()
+            }
+            had_prior_records = len(existing_rows) > 0
+            seen_uids: Set[str] = set()
+            to_insert: List[InstrumentModel] = []
+
+            for uid, norm in deduped.items():
+                seen_uids.add(uid)
+                if uid in existing_rows:
+                    row = existing_rows[uid]
+                    row.exchange = norm["exchange"]
+                    row.exchange_segment = norm["exchange_segment"]
+                    row.instrument_type = norm["instrument_type"]
+                    row.series = norm["series"]
+                    row.trading_symbol = norm["trading_symbol"]
+                    row.underlying_symbol = norm["underlying_symbol"]
+                    row.company_name = norm["company_name"]
+                    if norm.get("isin"):
+                        row.isin = norm["isin"]
+                    if norm.get("kotak_token"):
+                        row.kotak_token = norm["kotak_token"]
+                        row.kotak_segment = norm.get("kotak_segment")
+                    if norm.get("upstox_instrument_key"):
+                        row.upstox_instrument_key = norm["upstox_instrument_key"]
+                    if norm.get("exchange_token"):
+                        row.exchange_token = norm["exchange_token"]
+                    if norm.get("sector"):
+                        row.sector = norm["sector"]
+                    if norm.get("market_cap_tier") and norm["market_cap_tier"] != "UNKNOWN":
+                        row.market_cap_tier = norm["market_cap_tier"]
+                    row.expiry = norm["expiry"]
+                    row.strike = norm["strike"]
+                    row.option_type = norm["option_type"]
+                    row.lot_size = norm["lot_size"]
+                    row.tick_size = norm["tick_size"]
+                    row.is_active = True
+                    row.is_valid = True
+                    row.delisted_at = None
+                    row.source_provider = provider
+                    row.last_seen_at = now_iso
+                    row.updated_at = now_iso
                     updated += 1
                 else:
-                    db.add(InstrumentModel(**data))
+                    is_new = had_prior_records
+                    if is_new:
+                        newly_listed += 1
+                    to_insert.append(
+                        InstrumentModel(
+                            instrument_uid=uid,
+                            exchange=norm["exchange"],
+                            exchange_segment=norm["exchange_segment"],
+                            instrument_type=norm["instrument_type"],
+                            series=norm["series"],
+                            trading_symbol=norm["trading_symbol"],
+                            underlying_symbol=norm["underlying_symbol"],
+                            company_name=norm["company_name"],
+                            isin=norm.get("isin"),
+                            kotak_token=norm.get("kotak_token"),
+                            kotak_segment=norm.get("kotak_segment"),
+                            upstox_instrument_key=norm.get("upstox_instrument_key"),
+                            exchange_token=norm.get("exchange_token"),
+                            sector=norm.get("sector"),
+                            market_cap_tier=norm.get("market_cap_tier") or "UNKNOWN",
+                            expiry=norm.get("expiry"),
+                            strike=norm.get("strike"),
+                            option_type=norm.get("option_type"),
+                            lot_size=norm["lot_size"],
+                            tick_size=norm["tick_size"],
+                            has_fno=False,
+                            is_active=True,
+                            is_newly_listed=is_new,
+                            is_valid=True,
+                            source_provider=provider,
+                            first_seen_at=now_iso,
+                            last_seen_at=now_iso,
+                            delisted_at=None,
+                            updated_at=now_iso,
+                        )
+                    )
                     inserted += 1
 
-            if deactivate_absent_scope is not None:
-                scope_ex, scope_seg = deactivate_absent_scope
-                active_ids = set(deduped.keys())
-                stale_rows = (
-                    db.query(InstrumentModel)
+            if to_insert:
+                for idx in range(0, len(to_insert), 1000):
+                    session.bulk_save_objects(to_insert[idx : idx + 1000])
+
+            if mark_missing_delisted and had_prior_records and seen_uids:
+                for uid, row in existing_rows.items():
+                    if uid not in seen_uids and row.is_active:
+                        row.is_active = False
+                        row.delisted_at = now_iso
+                        row.updated_at = now_iso
+                        delisted += 1
+
+            session.add(
+                InstrumentSyncLogModel(
+                    provider=provider,
+                    exchange_segment=seg_l,
+                    status="SUCCESS",
+                    total_parsed=len(raw_records),
+                    inserted_count=inserted,
+                    updated_count=updated,
+                    newly_listed_count=newly_listed,
+                    delisted_count=delisted,
+                    invalid_skipped_count=invalid_skipped,
+                    deduplicated_count=dedup_count,
+                    error="",
+                    synced_at=now_iso,
+                )
+            )
+            session.commit()
+
+        return {
+            "status": "SUCCESS",
+            "provider": provider,
+            "exchange_segment": seg_l,
+            "total_parsed": len(raw_records),
+            "inserted": inserted,
+            "updated": updated,
+            "newly_listed": newly_listed,
+            "delisted": delisted,
+            "invalid_skipped": invalid_skipped,
+            "deduplicated": dedup_count,
+            "synced_at": now_iso,
+        }
+
+    def refresh_fno_flags(self, now_ist: Optional[datetime] = None) -> int:
+        """Dynamically mark has_fno=True ONLY on cash/index instruments with active non-expired F&O contracts."""
+        today_str = (now_ist or _now_ist()).astimezone(IST).strftime("%Y-%m-%d")
+        with self.SessionLocal() as session:
+            active_fno_underlyings = {
+                row[0]
+                for row in session.query(InstrumentModel.underlying_symbol)
+                .filter(
+                    InstrumentModel.is_active == True,  # noqa: E712
+                    InstrumentModel.is_valid == True,  # noqa: E712
+                    InstrumentModel.instrument_type.in_(["FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"]),
+                    or_(InstrumentModel.expiry.is_(None), InstrumentModel.expiry >= today_str),
+                )
+                .distinct()
+                .all()
+            }
+            session.query(InstrumentModel).update({InstrumentModel.has_fno: False}, synchronize_session=False)
+            if active_fno_underlyings:
+                underlyings_list = list(active_fno_underlyings)
+                for idx in range(0, len(underlyings_list), 500):
+                    chunk = underlyings_list[idx : idx + 500]
+                    session.query(InstrumentModel).filter(
+                        InstrumentModel.underlying_symbol.in_(chunk),
+                        InstrumentModel.is_active == True,  # noqa: E712
+                    ).update({InstrumentModel.has_fno: True}, synchronize_session=False)
+            session.commit()
+            return len(active_fno_underlyings)
+
+    # ------------------------------------------------------------------
+    # Download & Sync from Kotak Neo (Primary) + Upstox (Backup)
+    # ------------------------------------------------------------------
+    def _fetch_kotak_segment(self, exchange_segment: str) -> Optional[List[Dict[str, Any]]]:
+        if self.kotak is None or not self.kotak.is_healthy():
+            return None
+        if not self.kotak_limiter.acquire(timeout=5.0):
+            raise RuntimeError("Kotak Neo rate limit reached while fetching scrip master.")
+        raw = self.kotak.get_scrip_master(exchange_segment=exchange_segment)
+        if not raw:
+            return None
+
+        # Handle URL list / dict / raw CSV text / list of dicts
+        urls: List[str] = []
+        if isinstance(raw, dict):
+            paths = raw.get("filesPaths") or raw.get("data", {}).get("filesPaths") or []
+            if isinstance(paths, list):
+                urls = [str(u) for u in paths if str(u).startswith("http")]
+            elif isinstance(raw.get("data"), list):
+                return self.parse_kotak_csv_rows(raw["data"], exchange_segment)
+        elif isinstance(raw, list):
+            if raw and isinstance(raw[0], dict):
+                return self.parse_kotak_csv_rows(raw, exchange_segment)
+            urls = [str(u) for u in raw if str(u).startswith("http")]
+        elif isinstance(raw, str):
+            if raw.strip().startswith("http"):
+                urls = [raw.strip()]
+            else:
+                reader = csv.DictReader(io.StringIO(raw))
+                return self.parse_kotak_csv_rows(reader, exchange_segment)
+
+        if not urls:
+            return None
+
+        all_rows: List[Dict[str, Any]] = []
+        for url in urls:
+            if not self.kotak_limiter.acquire(timeout=5.0):
+                break
+            resp = self._http.get(url)
+            resp.raise_for_status()
+            text = resp.text
+            reader = csv.DictReader(io.StringIO(text))
+            all_rows.extend(self.parse_kotak_csv_rows(reader, exchange_segment))
+        return all_rows
+
+    def _fetch_upstox_exchange_data(self, exchange: str) -> List[Dict[str, Any]]:
+        ex = exchange.upper()
+        url = UPSTOX_INSTRUMENT_URLS.get(ex)
+        if not url:
+            return []
+        if not self.upstox_limiter.acquire(timeout=5.0):
+            raise RuntimeError("Upstox rate limit reached while fetching instrument master.")
+        resp = self._http.get(url)
+        resp.raise_for_status()
+        content = resp.content
+        if url.endswith(".gz") or content[:2] == b"\x1f\x8b":
+            content = gzip.decompress(content)
+        payload = json.loads(content.decode("utf-8"))
+        return payload if isinstance(payload, list) else []
+
+    def sync_all(
+        self,
+        segments: Optional[List[str]] = None,
+        prefer_provider: str = "KOTAK",
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        target_segments = segments or ["nse_cm", "bse_cm", "nse_fo", "bse_fo"]
+        results: List[Dict[str, Any]] = []
+        upstox_cache: Dict[str, List[Dict[str, Any]]] = {}
+        now = (now_ist or _now_ist()).astimezone(IST)
+
+        for seg in target_segments:
+            seg_l = seg.strip().lower()
+            ex = "BSE" if seg_l.startswith("bse") else "NSE"
+            parsed_rows: Optional[List[Dict[str, Any]]] = None
+            used_provider = ""
+
+            # 1. Primary: Kotak Neo
+            if prefer_provider.upper() == "KOTAK":
+                try:
+                    parsed_rows = self._fetch_kotak_segment(seg_l)
+                    if parsed_rows:
+                        used_provider = "KOTAK_NEO_API"
+                except Exception as exc:
+                    log.warning("Kotak scrip_master failed for %s: %s", seg_l, exc)
+
+            # 2. Backup: Upstox
+            if not parsed_rows:
+                try:
+                    if ex not in upstox_cache:
+                        upstox_cache[ex] = self._fetch_upstox_exchange_data(ex)
+                    seg_map = {
+                        "nse_cm": {"NSE_EQ", "NSE_INDEX"},
+                        "nse_fo": {"NSE_FO"},
+                        "bse_cm": {"BSE_EQ", "BSE_INDEX"},
+                        "bse_fo": {"BSE_FO"},
+                    }
+                    parsed_rows = self.parse_upstox_records(upstox_cache[ex], target_segments=seg_map.get(seg_l))
+                    if parsed_rows:
+                        used_provider = "UPSTOX_API"
+                except Exception as exc:
+                    log.warning("Upstox backup instrument sync failed for %s: %s", seg_l, exc)
+                    with self.SessionLocal() as session:
+                        session.add(
+                            InstrumentSyncLogModel(
+                                provider="UPSTOX_API",
+                                exchange_segment=seg_l,
+                                status="FAILED",
+                                error=str(exc),
+                                synced_at=now.isoformat(),
+                            )
+                        )
+                        session.commit()
+                    results.append({"status": "FAILED", "exchange_segment": seg_l, "error": str(exc)})
+                    continue
+
+            if parsed_rows:
+                res = self.ingest_segment_records(parsed_rows, seg_l, used_provider, now_ist=now)
+                results.append(res)
+            else:
+                results.append({"status": "SKIPPED", "exchange_segment": seg_l, "reason": "No records returned"})
+
+        fno_underlyings = self.refresh_fno_flags(now_ist=now)
+        return {
+            "synced_at": now.isoformat(),
+            "segments": results,
+            "fno_underlyings_count": fno_underlyings,
+            "stats": self.get_stats(),
+        }
+
+    # ------------------------------------------------------------------
+    # Query, Search, Cross-Exchange & Dynamic F&O Discovery
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_dict(row: InstrumentModel) -> Dict[str, Any]:
+        return {
+            "instrument_uid": row.instrument_uid,
+            "exchange": row.exchange,
+            "exchange_segment": row.exchange_segment,
+            "instrument_type": row.instrument_type,
+            "series": row.series,
+            "trading_symbol": row.trading_symbol,
+            "underlying_symbol": row.underlying_symbol,
+            "company_name": row.company_name,
+            "isin": row.isin,
+            "kotak_token": row.kotak_token,
+            "kotak_segment": row.kotak_segment,
+            "upstox_instrument_key": row.upstox_instrument_key,
+            "exchange_token": row.exchange_token,
+            "sector": row.sector,
+            "market_cap_tier": row.market_cap_tier,
+            "expiry": row.expiry,
+            "strike": row.strike,
+            "option_type": row.option_type,
+            "lot_size": row.lot_size,
+            "tick_size": row.tick_size,
+            "has_fno": bool(row.has_fno),
+            "is_active": bool(row.is_active),
+            "is_newly_listed": bool(row.is_newly_listed),
+            "is_valid": bool(row.is_valid),
+            "source_provider": row.source_provider,
+            "first_seen_at": row.first_seen_at,
+            "last_seen_at": row.last_seen_at,
+            "delisted_at": row.delisted_at,
+        }
+
+    def has_instruments(self) -> bool:
+        with self.SessionLocal() as session:
+            return session.query(InstrumentModel.instrument_uid).filter(InstrumentModel.is_active == True).first() is not None  # noqa: E712
+
+    def get_instrument(self, symbol: str, exchange: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        sym = symbol.strip().upper()
+        with self.SessionLocal() as session:
+            q = session.query(InstrumentModel).filter(
+                InstrumentModel.is_active == True,  # noqa: E712
+                InstrumentModel.is_valid == True,  # noqa: E712
+                InstrumentModel.trading_symbol == sym,
+            )
+            if exchange:
+                q = q.filter(InstrumentModel.exchange == exchange.strip().upper())
+            # Prefer NSE over BSE, and EQUITY/ETF/INDEX over F&O when looking up by symbol
+            rows = q.all()
+            if not rows:
+                return None
+            rows.sort(
+                key=lambda r: (
+                    0 if r.exchange == "NSE" else 1,
+                    0 if r.instrument_type in ("EQUITY", "ETF", "INDEX") else 1,
+                )
+            )
+            return self._row_to_dict(rows[0])
+
+    def get_cross_exchange_mapping(self, symbol_or_isin: str) -> List[Dict[str, Any]]:
+        key = symbol_or_isin.strip().upper()
+        with self.SessionLocal() as session:
+            matched = (
+                session.query(InstrumentModel)
+                .filter(
+                    InstrumentModel.is_active == True,  # noqa: E712
+                    InstrumentModel.instrument_type.in_(["EQUITY", "ETF", "INDEX"]),
+                    or_(InstrumentModel.trading_symbol == key, InstrumentModel.isin == key),
+                )
+                .all()
+            )
+            isins = {r.isin for r in matched if r.isin}
+            if isins:
+                matched = (
+                    session.query(InstrumentModel)
                     .filter(
-                        InstrumentModel.exchange == scope_ex.upper(),
-                        InstrumentModel.segment == scope_seg.upper(),
-                        InstrumentModel.is_active.is_(True),
+                        InstrumentModel.is_active == True,  # noqa: E712
+                        InstrumentModel.instrument_type.in_(["EQUITY", "ETF", "INDEX"]),
+                        or_(InstrumentModel.trading_symbol == key, InstrumentModel.isin.in_(list(isins))),
                     )
                     .all()
                 )
-                for row in stale_rows:
-                    if row.instrument_id not in active_ids:
-                        row.is_active = False
-                        row.updated_at = now_iso
-                        deactivated += 1
+            return [self._row_to_dict(r) for r in matched]
 
-            db.commit()
-
+    def resolve_for_kotak(self, symbol: str, exchange: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        inst = self.get_instrument(symbol, exchange=exchange)
+        if not inst:
+            return None
+        token = inst.get("kotak_token") or inst.get("exchange_token") or inst["trading_symbol"]
         return {
-            "inserted": inserted,
-            "updated": updated,
-            "deactivated": deactivated,
-            "rejected_count": len(rejected),
-            "rejected_samples": rejected[:10],
-            "counts_by_exchange_segment": self.report_counts(),
+            "exchange_segment": inst["kotak_segment"] or inst["exchange_segment"],
+            "instrument_token": token,
+            "is_valid": bool(inst["is_active"] and inst["is_valid"]),
+            "instrument": inst,
         }
 
-    def seed_baseline_universe(self) -> Dict[str, Any]:
-        """Seeds baseline verified NSE/BSE/Index/ETF reference metadata if empty or updating."""
-        return self.upsert_instruments(BASELINE_REFERENCE_INSTRUMENTS, source="BASELINE_EXCHANGE_REF")
-
-    def ensure_seeded(self) -> None:
-        with self.SessionLocal() as db:
-            cnt = db.query(func.count(InstrumentModel.instrument_id)).scalar() or 0
-        if cnt == 0:
-            self.seed_baseline_universe()
-
-    def ingest_nse_equity_csv(self, csv_text: str, fo_symbols: Optional[set] = None) -> Dict[str, Any]:
-        """Ingests official NSE EQUITY_L.csv format into the instrument master."""
-        reader = csv.DictReader(io.StringIO(csv_text.strip()))
-        fo_set = {s.upper() for s in (fo_symbols or set())}
-        rows: List[Dict[str, Any]] = []
-        for r in reader:
-            sym = (r.get("SYMBOL") or "").strip().upper()
-            series = (r.get(" SERIES") or r.get("SERIES") or "EQ").strip().upper()
-            if not sym or series not in ("EQ", "BE", "SM", "BZ"):
-                continue
-            rows.append({
-                "symbol": sym,
-                "company_name": (r.get("NAME OF COMPANY") or sym).strip(),
-                "exchange": "NSE",
-                "segment": "EQ",
-                "isin": (r.get(" ISIN NUMBER") or r.get("ISIN NUMBER") or "").strip(),
-                "lot_size": int((r.get(" MARKET LOT") or r.get("MARKET LOT") or "1").strip() or 1),
-                "tick_size": 0.05,
-                "is_fo_eligible": sym in fo_set,
-                "is_active": True,
-            })
-        return self.upsert_instruments(rows, source="NSE_EQUITY_CSV")
-
-    def ingest_kotak_scrip_master(self, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Ingests Kotak Neo scrip master records (EQ, IDX, FUT, OPT)."""
-        parsed: List[Dict[str, Any]] = []
-        for r in rows:
-            exch_seg = str(r.get("pExchSeg") or "").lower()
-            if "nse_cm" in exch_seg:
-                ex, seg = "NSE", "EQ"
-            elif "bse_cm" in exch_seg:
-                ex, seg = "BSE", "EQ"
-            elif "nse_fo" in exch_seg:
-                ex = "NFO"
-                inst_type = str(r.get("pInstrumentType") or "").upper()
-                seg = "FUT" if "FUT" in inst_type else "OPT"
-            elif "bse_fo" in exch_seg:
-                ex = "BFO"
-                inst_type = str(r.get("pInstrumentType") or "").upper()
-                seg = "FUT" if "FUT" in inst_type else "OPT"
-            else:
-                continue
-
-            sym = str(r.get("pSymbolName") or r.get("pTrdSymbol") or "").strip().upper()
-            parsed.append({
-                "symbol": str(r.get("pTrdSymbol") or sym).strip().upper(),
-                "company_name": str(r.get("pDesc") or sym).strip(),
-                "exchange": ex,
-                "segment": seg,
-                "kotak_token": str(r.get("pSymbol") or "").strip(),
-                "underlying": sym,
-                "expiry": str(r.get("pExpiryDate") or "").strip(),
-                "strike": float(r["dStrikePrice"]) / 100.0 if r.get("dStrikePrice") and float(r["dStrikePrice"]) > 100000 else (float(r["dStrikePrice"]) if r.get("dStrikePrice") else None),
-                "option_type": str(r.get("pOptionType") or "").strip().upper(),
-                "lot_size": max(1, int(r.get("lLotSize") or 1)),
-                "tick_size": max(0.01, float(r.get("dTickSize") or 0.05)),
-                "is_fo_eligible": ex in ("NFO", "BFO"),
-                "is_active": True,
-            })
-        return self.upsert_instruments(parsed, source="KOTAK_SCRIP_MASTER")
-
-    def ingest_upstox_instruments(self, rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Ingests Upstox instrument master JSON/CSV rows."""
-        parsed: List[Dict[str, Any]] = []
-        for r in rows:
-            ex = str(r.get("exchange") or "").upper()
-            itype = str(r.get("instrument_type") or "EQ").upper()
-            if ex in ("NSE_EQ", "NSE"):
-                ex_norm, seg = "NSE", ("ETF" if "ETF" in itype else ("IDX" if "INDEX" in itype else "EQ"))
-            elif ex in ("BSE_EQ", "BSE"):
-                ex_norm, seg = "BSE", ("IDX" if "INDEX" in itype else "EQ")
-            elif ex in ("NSE_FO", "NFO"):
-                ex_norm, seg = "NFO", ("FUT" if "FUT" in itype else "OPT")
-            elif ex in ("BSE_FO", "BFO"):
-                ex_norm, seg = "BFO", ("FUT" if "FUT" in itype else "OPT")
-            else:
-                continue
-
-            parsed.append({
-                "symbol": str(r.get("tradingsymbol") or "").strip().upper(),
-                "company_name": str(r.get("name") or r.get("tradingsymbol") or "").strip(),
-                "exchange": ex_norm,
-                "segment": seg,
-                "isin": str(r.get("isin") or "").strip(),
-                "upstox_key": str(r.get("instrument_key") or "").strip(),
-                "underlying": str(r.get("underlying_symbol") or "").strip().upper(),
-                "expiry": str(r.get("expiry") or "").strip(),
-                "strike": float(r["strike"]) if r.get("strike") not in (None, "", 0) else None,
-                "option_type": str(r.get("option_type") or itype if itype in ("CE", "PE") else "").upper(),
-                "lot_size": max(1, int(r.get("lot_size") or 1)),
-                "tick_size": max(0.01, float(r.get("tick_size") or 0.05)),
-                "is_fo_eligible": ex_norm in ("NFO", "BFO"),
-                "is_active": True,
-            })
-        return self.upsert_instruments(parsed, source="UPSTOX_INSTRUMENTS")
-
-    def refresh_from_nse_public(self, timeout_sec: float = 10.0) -> Dict[str, Any]:
-        """Attempts live NSE EQUITY_L.csv download with compliant User-Agent; never fabricates on failure."""
-        url = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+    def resolve_for_upstox(self, symbol: str, exchange: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        inst = self.get_instrument(symbol, exchange=exchange)
+        if not inst:
+            return None
+        key = inst.get("upstox_instrument_key")
+        if not key and inst.get("isin"):
+            seg = "NSE_EQ" if inst["exchange"] == "NSE" else "BSE_EQ"
+            key = f"{seg}|{inst['isin']}"
+        if not key:
+            return None
+        return {
+            "instrument_key": key,
+            "is_valid": bool(inst["is_active"] and inst["is_valid"]),
+            "instrument": inst,
         }
-        try:
-            resp = httpx.get(url, headers=headers, timeout=timeout_sec, follow_redirects=True)
-            resp.raise_for_status()
-            if "SYMBOL" not in resp.text[:200]:
-                return {"status": "FAILED", "reason": "Unexpected CSV format from NSE archives"}
-            res = self.ingest_nse_equity_csv(resp.text)
-            res["status"] = "OK"
-            return res
-        except Exception as exc:
-            log.warning("NSE public CSV fetch failed: %s", exc)
-            return {"status": "UNAVAILABLE", "reason": str(exc)}
 
     def search(
         self,
         query: str = "",
         exchange: Optional[str] = None,
-        segment: Optional[str] = None,
-        fo_only: bool = False,
+        instrument_type: Optional[str] = None,
         sector: Optional[str] = None,
-        min_turnover: float = 0.0,
+        has_fno: Optional[bool] = None,
         active_only: bool = True,
-        limit: int = 50,
-    ) -> List[Dict[str, Any]]:
-        self.ensure_seeded()
-        q = query.strip().upper()
-        with self.SessionLocal() as db:
-            stmt = db.query(InstrumentModel)
+        page: int = 1,
+        page_size: int = 25,
+    ) -> Dict[str, Any]:
+        page = max(1, int(page))
+        page_size = max(1, min(200, int(page_size)))
+        q_str = query.strip()
+
+        with self.SessionLocal() as session:
+            stmt = session.query(InstrumentModel).filter(InstrumentModel.is_valid == True)  # noqa: E712
             if active_only:
-                stmt = stmt.filter(InstrumentModel.is_active.is_(True))
+                stmt = stmt.filter(InstrumentModel.is_active == True)  # noqa: E712
             if exchange:
-                stmt = stmt.filter(InstrumentModel.exchange == exchange.upper())
-            if segment:
-                stmt = stmt.filter(InstrumentModel.segment == segment.upper())
-            if fo_only:
-                stmt = stmt.filter(InstrumentModel.is_fo_eligible.is_(True))
+                stmt = stmt.filter(InstrumentModel.exchange == exchange.strip().upper())
+            if instrument_type:
+                stmt = stmt.filter(InstrumentModel.instrument_type == instrument_type.strip().upper())
             if sector:
-                stmt = stmt.filter(InstrumentModel.sector == sector.upper())
-            if min_turnover > 0:
-                stmt = stmt.filter(InstrumentModel.avg_daily_turnover >= min_turnover)
-            if q:
-                like_pat = f"%{q}%"
+                stmt = stmt.filter(func.lower(InstrumentModel.sector) == sector.strip().lower())
+            if has_fno is not None:
+                stmt = stmt.filter(InstrumentModel.has_fno == bool(has_fno))
+
+            if q_str:
+                q_upper = q_str.upper()
+                like_pat = f"%{q_upper}%"
                 stmt = stmt.filter(
-                    (InstrumentModel.symbol.ilike(like_pat))
-                    | (InstrumentModel.company_name.ilike(like_pat))
-                    | (InstrumentModel.isin.ilike(like_pat))
+                    or_(
+                        func.upper(InstrumentModel.trading_symbol).like(like_pat),
+                        func.upper(InstrumentModel.company_name).like(like_pat),
+                        func.upper(InstrumentModel.isin).like(like_pat),
+                    )
                 )
-            rows = stmt.order_by(InstrumentModel.is_fo_eligible.desc(), InstrumentModel.symbol.asc()).limit(max(1, min(limit, 500))).all()
-            return [self._to_dict(r) for r in rows]
+                rank_expr = case(
+                    (func.upper(InstrumentModel.trading_symbol) == q_upper, 0),
+                    (func.upper(InstrumentModel.trading_symbol).like(f"{q_upper}%"), 1),
+                    (func.upper(InstrumentModel.company_name).like(f"{q_upper}%"), 2),
+                    else_=3,
+                )
+                stmt = stmt.order_by(rank_expr, InstrumentModel.exchange.asc(), InstrumentModel.trading_symbol.asc())
+            else:
+                stmt = stmt.order_by(InstrumentModel.exchange.asc(), InstrumentModel.trading_symbol.asc())
+
+            total = stmt.count()
+            rows = stmt.offset((page - 1) * page_size).limit(page_size).all()
+            return {
+                "items": [self._row_to_dict(r) for r in rows],
+                "total": total,
+                "page": page,
+                "page_size": page_size,
+                "total_pages": max(1, (total + page_size - 1) // page_size),
+            }
 
     def get_scan_universe(
         self,
         exchange: Optional[str] = None,
-        segment: str = "EQ",
+        instrument_types: Optional[List[str]] = None,
         sector: Optional[str] = None,
-        fo_only: bool = False,
-        min_turnover: float = 0.0,
-        limit: int = 250,
-    ) -> List[str]:
-        """Returns dynamic universe of active tradable symbols (never hardcoded to 12 stocks)."""
-        self.ensure_seeded()
-        with self.SessionLocal() as db:
-            stmt = db.query(InstrumentModel.symbol).filter(InstrumentModel.is_active.is_(True))
+        market_cap_tier: Optional[str] = None,
+        has_fno_only: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        types = [t.upper() for t in instrument_types] if instrument_types else ["EQUITY", "ETF"]
+        with self.SessionLocal() as session:
+            stmt = session.query(InstrumentModel).filter(
+                InstrumentModel.is_active == True,  # noqa: E712
+                InstrumentModel.is_valid == True,  # noqa: E712
+                InstrumentModel.instrument_type.in_(types),
+            )
             if exchange:
-                stmt = stmt.filter(InstrumentModel.exchange == exchange.upper())
-            if segment:
-                stmt = stmt.filter(InstrumentModel.segment == segment.upper())
+                stmt = stmt.filter(InstrumentModel.exchange == exchange.strip().upper())
             if sector:
-                stmt = stmt.filter(InstrumentModel.sector == sector.upper())
-            if fo_only:
-                stmt = stmt.filter(InstrumentModel.is_fo_eligible.is_(True))
-            if min_turnover > 0:
-                stmt = stmt.filter(InstrumentModel.avg_daily_turnover >= min_turnover)
-            rows = stmt.distinct().limit(max(1, limit)).all()
-            return [r[0] for r in rows if r[0] != "INDIAVIX"]
-
-    def get_instrument(self, symbol: str, exchange: str = "NSE", segment: str = "EQ") -> Optional[Dict[str, Any]]:
-        self.ensure_seeded()
-        with self.SessionLocal() as db:
-            row = (
-                db.query(InstrumentModel)
-                .filter(
-                    InstrumentModel.symbol == symbol.strip().upper(),
-                    InstrumentModel.exchange == exchange.strip().upper(),
-                    InstrumentModel.segment == segment.strip().upper(),
-                )
-                .first()
+                stmt = stmt.filter(func.lower(InstrumentModel.sector) == sector.strip().lower())
+            if market_cap_tier:
+                stmt = stmt.filter(InstrumentModel.market_cap_tier == market_cap_tier.strip().upper())
+            if has_fno_only:
+                stmt = stmt.filter(InstrumentModel.has_fno == True)  # noqa: E712
+            stmt = stmt.order_by(
+                InstrumentModel.has_fno.desc(),
+                InstrumentModel.exchange.asc(),
+                InstrumentModel.trading_symbol.asc(),
             )
-            return self._to_dict(row) if row else None
+            if offset > 0:
+                stmt = stmt.offset(offset)
+            if limit is not None and limit > 0:
+                stmt = stmt.limit(limit)
+            return [self._row_to_dict(r) for r in stmt.all()]
 
-    def is_fo_eligible(self, symbol: str) -> bool:
-        self.ensure_seeded()
-        with self.SessionLocal() as db:
-            row = (
-                db.query(InstrumentModel)
-                .filter(
-                    InstrumentModel.symbol == symbol.strip().upper(),
-                    InstrumentModel.is_active.is_(True),
-                    InstrumentModel.is_fo_eligible.is_(True),
-                )
-                .first()
-            )
-            return row is not None
-
-    def get_fo_contracts(
+    def get_fno_contracts(
         self,
         underlying: str,
-        segment: Optional[str] = None,
+        exchange: Optional[str] = None,
         expiry: Optional[str] = None,
+        instrument_type: Optional[str] = None,
+        option_type: Optional[str] = None,
+        active_only: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Returns actual imported F&O contracts from DB. Never fabricates missing contracts."""
-        with self.SessionLocal() as db:
-            stmt = db.query(InstrumentModel).filter(
-                InstrumentModel.underlying == underlying.strip().upper(),
-                InstrumentModel.segment.in_(["FUT", "OPT"]),
-                InstrumentModel.is_active.is_(True),
+        und = underlying.strip().upper()
+        today_str = _now_ist().strftime("%Y-%m-%d")
+        with self.SessionLocal() as session:
+            stmt = session.query(InstrumentModel).filter(
+                InstrumentModel.underlying_symbol == und,
+                InstrumentModel.is_valid == True,  # noqa: E712
+                InstrumentModel.instrument_type.in_(["FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"]),
             )
-            if segment:
-                stmt = stmt.filter(InstrumentModel.segment == segment.upper())
-            if expiry:
-                stmt = stmt.filter(InstrumentModel.expiry == expiry)
-            rows = stmt.order_by(InstrumentModel.expiry.asc(), InstrumentModel.strike.asc()).all()
-            return [self._to_dict(r) for r in rows]
-
-    def report_counts(self) -> Dict[str, Any]:
-        with self.SessionLocal() as db:
-            grouped = (
-                db.query(
-                    InstrumentModel.exchange,
-                    InstrumentModel.segment,
-                    InstrumentModel.is_active,
-                    func.count(InstrumentModel.instrument_id),
+            if active_only:
+                stmt = stmt.filter(
+                    InstrumentModel.is_active == True,  # noqa: E712
+                    or_(InstrumentModel.expiry.is_(None), InstrumentModel.expiry >= today_str),
                 )
-                .group_by(InstrumentModel.exchange, InstrumentModel.segment, InstrumentModel.is_active)
+            if exchange:
+                stmt = stmt.filter(InstrumentModel.exchange == exchange.strip().upper())
+            if expiry:
+                stmt = stmt.filter(InstrumentModel.expiry == expiry.strip())
+            if instrument_type:
+                stmt = stmt.filter(InstrumentModel.instrument_type == instrument_type.strip().upper())
+            if option_type:
+                stmt = stmt.filter(InstrumentModel.option_type == option_type.strip().upper())
+            stmt = stmt.order_by(InstrumentModel.expiry.asc(), InstrumentModel.strike.asc(), InstrumentModel.option_type.asc())
+            return [self._row_to_dict(r) for r in stmt.all()]
+
+    def get_expiries(self, underlying: str, exchange: Optional[str] = None) -> List[str]:
+        contracts = self.get_fno_contracts(underlying, exchange=exchange)
+        return sorted({c["expiry"] for c in contracts if c.get("expiry")})
+
+    def get_strikes(self, underlying: str, expiry: Optional[str] = None, exchange: Optional[str] = None) -> List[float]:
+        contracts = self.get_fno_contracts(underlying, exchange=exchange, expiry=expiry)
+        return sorted({float(c["strike"]) for c in contracts if c.get("strike") is not None})
+
+    def get_lot_size(self, underlying: str, exchange: Optional[str] = None) -> Optional[int]:
+        contracts = self.get_fno_contracts(underlying, exchange=exchange)
+        if not contracts:
+            return None
+        return int(contracts[0]["lot_size"])
+
+    def get_stats(self) -> Dict[str, Any]:
+        with self.SessionLocal() as session:
+            rows = (
+                session.query(
+                    InstrumentModel.exchange,
+                    InstrumentModel.instrument_type,
+                    func.count(InstrumentModel.instrument_uid),
+                )
+                .filter(InstrumentModel.is_active == True)  # noqa: E712
+                .group_by(InstrumentModel.exchange, InstrumentModel.instrument_type)
                 .all()
             )
-        by_exchange_segment: Dict[str, int] = {}
-        active_total = 0
-        inactive_total = 0
-        for ex, seg, active, cnt in grouped:
-            key = f"{ex}:{seg}"
-            if active:
-                by_exchange_segment[key] = by_exchange_segment.get(key, 0) + cnt
-                active_total += cnt
-            else:
-                inactive_total += cnt
-        return {
-            "active_total": active_total,
-            "inactive_total": inactive_total,
-            "by_exchange_segment": by_exchange_segment,
-        }
+            by_exchange_type: Dict[str, Dict[str, int]] = {}
+            total_active = 0
+            for ex, itype, cnt in rows:
+                by_exchange_type.setdefault(ex, {})[itype] = int(cnt)
+                total_active += int(cnt)
 
-    @staticmethod
-    def _to_dict(m: InstrumentModel) -> Dict[str, Any]:
-        return {
-            "instrument_id": m.instrument_id,
-            "symbol": m.symbol,
-            "company_name": m.company_name,
-            "exchange": m.exchange,
-            "segment": m.segment,
-            "isin": m.isin,
-            "kotak_token": m.kotak_token,
-            "upstox_key": m.upstox_key,
-            "underlying": m.underlying,
-            "expiry": m.expiry,
-            "strike": m.strike,
-            "option_type": m.option_type,
-            "tick_size": m.tick_size,
-            "lot_size": m.lot_size,
-            "is_fo_eligible": bool(m.is_fo_eligible),
-            "is_active": bool(m.is_active),
-            "sector": m.sector,
-            "avg_daily_turnover": m.avg_daily_turnover,
-            "source": m.source,
-            "updated_at": m.updated_at,
-        }
+            delisted_count = (
+                session.query(func.count(InstrumentModel.instrument_uid))
+                .filter(InstrumentModel.is_active == False)  # noqa: E712
+                .scalar()
+                or 0
+            )
+            newly_listed_count = (
+                session.query(func.count(InstrumentModel.instrument_uid))
+                .filter(InstrumentModel.is_active == True, InstrumentModel.is_newly_listed == True)  # noqa: E712
+                .scalar()
+                or 0
+            )
+            fno_enabled_underlyings = (
+                session.query(func.count(InstrumentModel.instrument_uid))
+                .filter(
+                    InstrumentModel.is_active == True,  # noqa: E712
+                    InstrumentModel.instrument_type.in_(["EQUITY", "INDEX"]),
+                    InstrumentModel.has_fno == True,  # noqa: E712
+                )
+                .scalar()
+                or 0
+            )
+            last_sync = (
+                session.query(InstrumentSyncLogModel)
+                .order_by(InstrumentSyncLogModel.id.desc())
+                .first()
+            )
+            return {
+                "total_active": total_active,
+                "delisted_inactive": int(delisted_count),
+                "newly_listed": int(newly_listed_count),
+                "fno_enabled_underlyings": int(fno_enabled_underlyings),
+                "by_exchange_type": by_exchange_type,
+                "last_sync": {
+                    "provider": last_sync.provider,
+                    "exchange_segment": last_sync.exchange_segment,
+                    "status": last_sync.status,
+                    "synced_at": last_sync.synced_at,
+                }
+                if last_sync
+                else None,
+            }

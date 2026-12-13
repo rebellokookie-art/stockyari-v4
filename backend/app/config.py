@@ -23,7 +23,7 @@ class ImmutableRiskPolicy:
 
 
 RISK_POLICY = ImmutableRiskPolicy()
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.6.0"
 
 
 def get_database_url() -> str:

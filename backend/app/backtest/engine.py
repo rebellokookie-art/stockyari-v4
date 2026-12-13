@@ -59,6 +59,10 @@ class BacktestResult:
     sortino_ratio: float
     avg_r_multiple: float
     avg_slippage_bps: float
+    validation_mode: str = "SYNTHETIC_TEST_ONLY"
+    dataset_start: str = ""
+    dataset_end: str = ""
+    limitations: List[str] = field(default_factory=list)
     trades: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -104,12 +108,29 @@ class BacktestEngine:
             return MarketRegime.WEAK_BEARISH
         return MarketRegime.SIDEWAYS
 
+    @staticmethod
+    def load_ohlcv_csv(csv_text: str) -> List[Dict[str, Any]]:
+        import csv, io
+        reader = csv.DictReader(io.StringIO(csv_text.strip()))
+        out: List[Dict[str, Any]] = []
+        for r in reader:
+            ts = str(r.get("ts") or r.get("date") or r.get("Date") or r.get("timestamp") or "").strip()
+            o = float(r.get("open") or r.get("Open") or 0)
+            h = float(r.get("high") or r.get("High") or 0)
+            l = float(r.get("low") or r.get("Low") or 0)
+            c = float(r.get("close") or r.get("Close") or 0)
+            v = int(float(r.get("volume") or r.get("Volume") or 0))
+            if min(o, h, l, c) > 0:
+                out.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
+        return out
+
     def run(
         self,
         symbol: str,
         candles: List[Dict[str, Any]],
         warmup_bars: int = 30,
         max_hold_bars: int = 16,
+        validation_mode: str = "SYNTHETIC_TEST_ONLY",
     ) -> BacktestResult:
         if len(candles) <= warmup_bars + 2:
             return BacktestResult(symbol, len(candles), 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -225,7 +246,15 @@ class BacktestEngine:
             )
             i = exit_idx + 1
 
-        return self._summarize(symbol, len(candles), trades)
+        res = self._summarize(symbol, len(candles), trades)
+        res.validation_mode = validation_mode
+        res.dataset_start = str(candles[0].get("ts") or "") if candles else ""
+        res.dataset_end = str(candles[-1].get("ts") or "") if candles else ""
+        if validation_mode != "REAL_MARKET_DATA":
+            res.limitations.append("Evaluated on non-live/synthetic candles; do NOT extrapolate profitability to live markets.")
+        if res.total_trades < 30:
+            res.limitations.append(f"Sample size ({res.total_trades} trades) < 30; statistically insufficient.")
+        return res
 
     def _summarize(self, symbol: str, total_bars: int, trades: List[BacktestTrade]) -> BacktestResult:
         if not trades:

@@ -11,6 +11,7 @@ from app.db.models import (
     FiiDiiHistoryModel,
     MarketNewsModel,
     InstrumentModel,
+    InstrumentSyncLogModel,
 )
 
 __all__ = [
@@ -26,4 +27,5 @@ __all__ = [
     "FiiDiiHistoryModel",
     "MarketNewsModel",
     "InstrumentModel",
+    "InstrumentSyncLogModel",
 ]

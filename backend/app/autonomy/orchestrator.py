@@ -22,6 +22,7 @@ from app.risk.engine import DeterministicRiskEngine
 from app.execution.paper_gateway import PaperExecutionGateway
 from app.portfolio.ledger_store import PersistentLedgerStore
 from app.alerts.telegram import TelegramNotifier
+from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator, TradeReviewAgent
 from app.autonomy.agents import (
     MarketResearchAgent,
     StrategySelectionAgent,
@@ -67,6 +68,9 @@ class AutonomousOrchestrator:
         self.allocation_agent = CapitalAllocationAgent()
         self.portfolio_agent = PortfolioManagementAndLearningAgent()
         self.learning_engine = SelfLearningEngine()
+        self.specialist_orchestrator = StockYariAIOrchestrator()
+        self.trade_reviewer = TradeReviewAgent()
+        self.last_specialist_packets: Dict[str, Dict[str, Any]] = {}
         self.control = AutonomyControlState()
         self._logger = logging.getLogger("stockyari.orchestrator")
 
@@ -279,6 +283,14 @@ class AutonomousOrchestrator:
             "status": reason,
             "closed_at": now.isoformat(),
         })
+        try:
+            rev_rep = self.trade_reviewer.execute(AgentInput(symbol=trade["symbol"], closed_trade=trade, now_ist=now))
+            ctx = dict(trade.get("trade_context") or {})
+            ctx["post_trade_review"] = rev_rep.to_dict()
+            trade["trade_context"] = ctx
+            self.ledger.append_audit_log("TRADE_REVIEW_COMPLETED", {"order_id": order_id, "symbol": trade["symbol"], "findings": rev_rep.supporting_evidence})
+        except Exception as exc:
+            self._logger.warning("Post-trade review failed for %s: %s", order_id, exc)
         self.ledger.save_trade(trade)
         if order_id in self.gateway.open_positions:
             self.gateway.open_positions[order_id].status = reason
@@ -362,6 +374,85 @@ class AutonomousOrchestrator:
             self.control.options_enabled,
             self.control.swing_enabled,
         )
+
+        # 4a. 10-Specialist-Agent Orchestrator (evidence aggregation & disagreement resolution)
+        if ranked:
+            fii_hist = self.ledger.get_fii_dii_history(days=1)
+            fii_latest = fii_hist[0] if fii_hist else None
+            pos_cnt = sum(1 for q in quotes.values() if q.ltp > 0 and getattr(q, "change_pct", 0.0) >= 0)
+            neg_cnt = sum(1 for q in quotes.values() if q.ltp > 0 and getattr(q, "change_pct", 0.0) < 0)
+            ad_ratio = round(pos_cnt / max(1, neg_cnt), 2) if (pos_cnt + neg_cnt) > 0 else None
+            specialist_passed: List[Dict] = []
+            for cand in ranked:
+                sym = str(cand.get("symbol") or "").upper()
+                q_obj = quotes.get(sym)
+                q_dict = {
+                    "ltp": q_obj.ltp,
+                    "bid": q_obj.bid,
+                    "ask": q_obj.ask,
+                    "bid_qty": q_obj.bid_qty,
+                    "ask_qty": q_obj.ask_qty,
+                    "source": q_obj.source,
+                    "status": q_obj.status.value,
+                } if q_obj else None
+                ind_dict = dict(cand.get("indicators") or {})
+                if q_obj and "ltp" not in ind_dict:
+                    ind_dict["ltp"] = q_obj.ltp
+                    ind_dict.setdefault("data_status", q_obj.status.value)
+                news_items = self.ledger.get_market_news(symbol=sym, limit=8)
+                side_val = cand["side"].value if hasattr(cand["side"], "value") else str(cand["side"])
+                atype_val = cand["asset_type"].value if hasattr(cand["asset_type"], "value") else str(cand["asset_type"])
+                agent_inp = AgentInput(
+                    symbol=sym,
+                    quote=q_dict,
+                    indicators=ind_dict,
+                    option_chain=cand.get("option_chain"),
+                    fii_dii=fii_latest,
+                    news=news_items,
+                    macro={
+                        "india_vix": vix,
+                        "nifty_change_pct": nifty_change_pct,
+                        "advance_decline_ratio": cand.get("advance_decline_ratio", ad_ratio),
+                        "data_status": "LIVE" if vix else "UNAVAILABLE",
+                    },
+                    proposal={
+                        "side": side_val,
+                        "strategy_name": cand.get("strategy_name"),
+                        "quality_score": cand.get("quality_score", 75.0),
+                        "asset_type": atype_val,
+                        "proposed_risk": cand.get("proposed_risk", 1500.0),
+                    },
+                    risk_state={
+                        "daily_loss_locked": self.risk.daily_loss_locked,
+                        "remaining_intraday_options_risk": self.risk.remaining_intraday_options_risk,
+                    },
+                    now_ist=now_ist,
+                )
+                packet = self.specialist_orchestrator.evaluate(agent_inp)
+                self.last_specialist_packets[sym] = packet
+                ctx = dict(cand.get("trade_context") or {})
+                ctx["specialist_agents"] = {
+                    "bullish_agents": packet["bullish_agents"],
+                    "bearish_agents": packet["bearish_agents"],
+                    "neutral_agents": packet["neutral_agents"],
+                    "unavailable_agents": packet["unavailable_agents"],
+                    "failed_agents": packet["failed_agents"],
+                    "disagreement_detected": packet["disagreement_detected"],
+                    "conflicts": packet["conflicts"],
+                    "risk_auditor_approved": packet["risk_auditor_approved"],
+                }
+                cand["trade_context"] = ctx
+                if not packet["risk_auditor_approved"]:
+                    self.ledger.append_audit_log("SPECIALIST_RISK_AUDITOR_BLOCK", {"symbol": sym, "strategy": cand.get("strategy_name")})
+                    continue
+                if packet["disagreement_detected"]:
+                    bull_n = len(packet["bullish_agents"])
+                    bear_n = len(packet["bearish_agents"])
+                    if (side_val == "BUY" and bear_n > bull_n) or (side_val == "SELL" and bull_n > bear_n):
+                        self.ledger.append_audit_log("SPECIALIST_DISAGREEMENT_BLOCK", {"symbol": sym, "conflicts": packet["conflicts"]})
+                        continue
+                specialist_passed.append(cand)
+            ranked = specialist_passed
 
         # 4b. AI Analysis / Learning Agent (when LLM API key is configured; fail-safe to deterministic rules)
         if ranked and self.control.learning_enabled and (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):

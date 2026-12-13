@@ -16,7 +16,8 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import RISK_POLICY
-from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.instrument_master import InstrumentMasterService
 from app.data.nse_calendar import is_nse_trading_day
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
@@ -118,9 +119,14 @@ def build_scanner_candidates(
             )
 
     # 2. Equity Intraday & Swing Candidates
+    inst_master = getattr(failover, "instrument_master", None)
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
             continue
+        if inst_master is not None and inst_master.has_instruments():
+            inst = inst_master.get_instrument(sym)
+            if inst is None or not inst.get("is_active", True) or not inst.get("is_valid", True):
+                continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
             continue
         hist = failover.get_historical_candles(sym, interval="15m", days=10)
@@ -258,7 +264,14 @@ def run_single_worker_tick(
     is_trading_day, cal_reason = is_nse_trading_day(now)
     effective_holiday = is_holiday or (not is_trading_day)
 
-    quotes = failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+    dynamic_syms = failover.get_active_universe(limit=500)
+    if not dynamic_syms:
+        dynamic_syms = list(DEFAULT_UNIVERSE)
+    scan_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms, *dynamic_syms]))
+    quotes = failover.get_quotes_batch(scan_syms, allow_demo_preview=True, batch_size=50)
+    if failover.instrument_master is not None:
+        orchestrator.control.instrument_master_valid = failover.instrument_master.has_instruments()
     any_live = any(q.status in (DataStatus.LIVE, DataStatus.DELAYED) for q in quotes.values())
     orchestrator.control.provider_connected = any_live
 
@@ -269,6 +282,8 @@ def run_single_worker_tick(
         "calendar_status": cal_reason,
         "data_status": failover.active_data_status,
         "provider": failover.active_provider,
+        "universe_size": len(scan_syms),
+        "specialist_agents_count": len(orchestrator.specialist_orchestrator.agents),
     }
 
     if is_nse_market_hours(now) and not effective_holiday:
@@ -292,6 +307,7 @@ def run_single_worker_tick(
         )
         cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
         summary["cycle"] = cycle_res
+        summary["specialist_packets_evaluated"] = len(orchestrator.last_specialist_packets)
     else:
         reason = cal_reason if effective_holiday else "OUTSIDE_MARKET_HOURS"
         summary["cycle"] = {"status": "OUTSIDE_TRADING_SESSION", "reason": reason, "exits": [], "new_orders": []}
@@ -302,7 +318,8 @@ def run_single_worker_tick(
 
 def run_eod_squareoff(orchestrator: AutonomousOrchestrator, failover: MarketDataFailoverManager, now_ist: Optional[datetime] = None) -> List[str]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
-    quotes = failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+    quotes = failover.get_quotes_batch(list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms])), allow_demo_preview=False)
     closed = orchestrator.force_square_off_intraday(quotes, now_ist=now)
     open_swing = sum(1 for t in orchestrator.ledger.get_open_trades() if t["asset_type"] == "EQUITY_SWING")
     summary = orchestrator.get_portfolio_summary(quotes)
@@ -355,7 +372,18 @@ def run_worker_forever(poll_seconds: int = 30):
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
+    instrument_master = InstrumentMasterService(
+        ledger.SessionLocal,
+        kotak_provider=failover.kotak,
+        upstox_provider=failover.upstox,
+    )
+    failover.set_instrument_master(instrument_master)
     _login_kotak_from_environment(failover.kotak, force=True)
+    if not instrument_master.has_instruments():
+        try:
+            instrument_master.sync_all()
+        except Exception:
+            logger.exception("Initial instrument master sync failed.")
 
     scheduler = BlockingScheduler(timezone=IST)
     scheduler.add_job(
@@ -409,6 +437,12 @@ def run_worker_forever(poll_seconds: int = 30):
         _job_fii_dii,
         trigger=CronTrigger(day_of_week="mon-fri", hour=18, minute=30, timezone=IST),
         id="fii_dii_1830_collection",
+        max_instances=1,
+    )
+    scheduler.add_job(
+        lambda: instrument_master.sync_all(),
+        trigger=CronTrigger(day_of_week="mon-fri", hour=8, minute=45, timezone=IST),
+        id="instrument_master_daily_sync",
         max_instances=1,
     )
     scheduler.add_job(

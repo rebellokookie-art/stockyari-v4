@@ -66,9 +66,12 @@ _intelligence = MarketIntelligenceEngine()
 _fii_collector = FiiDiiCollector()
 _news_service = MarketNewsService()
 _last_options_safety: Optional[Dict[str, Any]] = None
-_instrument_master = InstrumentMasterService(_ledger.SessionLocal)
-_instrument_master.ensure_seeded()
-_failover.attach_instrument_master(_instrument_master)
+_instrument_master = InstrumentMasterService(
+    _ledger.SessionLocal,
+    kotak_provider=_failover.kotak,
+    upstox_provider=_failover.upstox,
+)
+_failover.set_instrument_master(_instrument_master)
 _multi_agent = StockYariAIOrchestrator()
 _backtest_engine = BacktestEngine()
 
@@ -380,9 +383,18 @@ def run_scanner(
     sector: Optional[str] = None,
     fo_only: bool = False,
     limit: int = 100,
+    offset: int = 0,
 ):
-    universe_syms = _failover.get_universe_symbols(exchange=exchange, sector=sector, fo_only=fo_only, limit=limit)
-    quotes = _failover.get_quotes(universe_syms, allow_demo_preview=True)
+    universe_syms = _failover.get_active_universe(
+        exchange=exchange,
+        sector=sector,
+        has_fno_only=fo_only,
+        limit=limit,
+        offset=offset,
+    )
+    if not universe_syms:
+        universe_syms = list(DEFAULT_UNIVERSE)
+    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=True, batch_size=50)
     setups = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
@@ -810,6 +822,16 @@ def telegram_daily_report():
 
 
 
+def _format_instrument_for_ui(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        **row,
+        "instrument_id": row.get("instrument_uid", ""),
+        "symbol": row.get("trading_symbol", ""),
+        "segment": row.get("instrument_type", ""),
+        "is_fo_eligible": bool(row.get("has_fno", False)),
+    }
+
+
 @app.get("/api/instruments/search", dependencies=[Depends(verify_api_key)])
 def search_instruments(
     q: str = "",
@@ -817,40 +839,56 @@ def search_instruments(
     segment: Optional[str] = None,
     fo_only: bool = False,
     sector: Optional[str] = None,
-    min_turnover: float = 0.0,
+    page: int = 1,
     limit: int = 50,
 ):
-    items = _instrument_master.search(
+    res = _instrument_master.search(
         query=q,
         exchange=exchange,
-        segment=segment,
-        fo_only=fo_only,
+        instrument_type=segment,
         sector=sector,
-        min_turnover=min_turnover,
-        limit=limit,
+        has_fno=True if fo_only else None,
+        active_only=True,
+        page=page,
+        page_size=limit,
     )
-    return {"count": len(items), "instruments": items}
+    items = [_format_instrument_for_ui(r) for r in res.get("items", [])]
+    return {"count": res.get("total", len(items)), "page": res.get("page", 1), "pages": res.get("pages", 1), "instruments": items}
 
 
 @app.get("/api/instruments/counts", dependencies=[Depends(verify_api_key)])
 def instrument_counts():
-    _instrument_master.ensure_seeded()
-    return _instrument_master.report_counts()
+    stats = _instrument_master.get_stats()
+    return {
+        "active_total": stats.get("total_active", 0),
+        "inactive_total": stats.get("total_inactive", 0),
+        "by_exchange_segment": stats.get("by_exchange_segment", {}),
+        "by_exchange": stats.get("by_exchange", {}),
+        "by_type": stats.get("by_type", {}),
+        "fno_eligible_equities": stats.get("fno_eligible_equities", 0),
+        "last_sync": stats.get("last_sync"),
+    }
 
 
 @app.post("/api/instruments/sync", dependencies=[Depends(verify_api_key)])
-def sync_instruments(fetch_nse_public: bool = False):
-    base_res = _instrument_master.seed_baseline_universe()
-    nse_res = _instrument_master.refresh_from_nse_public() if fetch_nse_public else {"status": "SKIPPED"}
-    return {"baseline": base_res, "nse_public": nse_res, "counts": _instrument_master.report_counts()}
+def sync_instruments(prefer_provider: str = "KOTAK"):
+    sync_res = _instrument_master.sync_all(prefer_provider=prefer_provider)
+    return {"sync": sync_res, "counts": instrument_counts()}
 
 
 @app.get("/api/instruments/fo-contracts/{underlying}", dependencies=[Depends(verify_api_key)])
-def fo_contracts(underlying: str, segment: Optional[str] = None, expiry: Optional[str] = None):
+def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Optional[str] = None, segment: Optional[str] = None):
     sym = underlying.strip().upper()
-    eligible = _instrument_master.is_fo_eligible(sym)
-    contracts = _instrument_master.get_fo_contracts(sym, segment=segment, expiry=expiry) if eligible else []
-    return {"underlying": sym, "is_fo_eligible": eligible, "count": len(contracts), "contracts": contracts}
+    inst = _instrument_master.get_instrument(sym)
+    eligible = bool(inst and inst.get("has_fno", False))
+    contracts = _instrument_master.get_fno_contracts(sym, exchange=exchange, expiry=expiry, instrument_type=segment)
+    return {
+        "underlying": sym,
+        "is_fo_eligible": eligible,
+        "expiries": _instrument_master.get_expiries(sym, exchange=exchange),
+        "count": len(contracts),
+        "contracts": [_format_instrument_for_ui(c) for c in contracts],
+    }
 
 
 @app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
@@ -889,7 +927,8 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
             "data_status": hist.get("data_status", q.status.value),
         }
 
-    is_fo = _instrument_master.is_fo_eligible(sym)
+    inst_meta = _instrument_master.get_instrument(sym)
+    is_fo = bool(inst_meta and inst_meta.get('has_fno', False))
     oc = _failover.get_option_chain(sym) if is_fo else None
     fii_hist = _ledger.get_fii_dii_history(days=1)
     news_items = _ledger.get_market_news(symbol=sym, limit=10)
@@ -957,7 +996,7 @@ def evaluate_strategies(symbol: str, timeframe: str = "15m"):
         "support": sr["support"],
         "resistance": sr["resistance"],
         "false_breakout": detect_false_breakout(highs, lows, closes),
-        "is_fo_eligible": _instrument_master.is_fo_eligible(sym),
+        "is_fo_eligible": bool((_instrument_master.get_instrument(sym) or {}).get("has_fno", False)),
     }
     regime = _backtest_engine._classify_causal_regime(closes, highs, lows)
     return run_strategy_suite(sym, features, regime)
@@ -975,7 +1014,8 @@ def run_backtest(req: BacktestRequest):
     sym = req.symbol.strip().upper()
     hist = _failover.get_historical_candles(sym, interval=req.interval, days=req.days)
     candles = hist.get("candles") or []
-    bt = _backtest_engine.run(sym, candles)
+    vmode = "REAL_MARKET_DATA" if hist.get("data_status") in ("LIVE", "DELAYED", "CACHED") else "SYNTHETIC_TEST_ONLY"
+    bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
     wf = _backtest_engine.run_walk_forward(sym, candles, folds=req.walk_forward_folds)
     return {
         "symbol": sym,

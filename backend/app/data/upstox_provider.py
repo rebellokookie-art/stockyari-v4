@@ -1,6 +1,6 @@
 """Upstox Secondary/Backup Market Data Provider (Upstox API v2/v3).
 
-Used ONLY for live quotes, historical candles, and option chain data.
+Used ONLY for live quotes, historical candles, instrument master backup, and option chain data.
 """
 
 from __future__ import annotations
@@ -9,12 +9,13 @@ import logging
 import os
 import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import httpx
 
 from app.data.kotak_neo_provider import _parse_exchange_ts
+from app.data.rate_limiter import TokenBucketRateLimiter
 from app.models.schemas import DataStatus, MarketDataRecord
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -22,47 +23,37 @@ log = logging.getLogger("stockyari.data.upstox")
 
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
 
-UPSTOX_INSTRUMENT_MAP: Dict[str, str] = {
+# Minimal benchmark index fallback used ONLY before instrument master DB is synced.
+CORE_INDEX_FALLBACK: Dict[str, str] = {
     "NIFTY": "NSE_INDEX|Nifty 50",
     "BANKNIFTY": "NSE_INDEX|Nifty Bank",
     "INDIAVIX": "NSE_INDEX|India VIX",
-    "RELIANCE": "NSE_EQ|INE002A01018",
-    "TCS": "NSE_EQ|INE467B01029",
-    "HDFCBANK": "NSE_EQ|INE040A01034",
-    "INFY": "NSE_EQ|INE009A01021",
-    "ICICIBANK": "NSE_EQ|INE090A01021",
-    "SBIN": "NSE_EQ|INE062A01020",
-    "TATAMOTORS": "NSE_EQ|INE155A01022",
-    "TRENT": "NSE_EQ|INE849A01020",
-    "BHARTIARTL": "NSE_EQ|INE397D01024",
-    "ITC": "NSE_EQ|INE154A01025",
-    "SUNPHARMA": "NSE_EQ|INE044A01036",
-    "TATASTEEL": "NSE_EQ|INE081A01020",
-    "NTPC": "NSE_EQ|INE733E01010",
-    "MARUTI": "NSE_EQ|INE585B01010",
-    "DLF": "NSE_EQ|INE271C01023",
-    "NIFTY BANK": "NSE_INDEX|Nifty Bank",
-    "NIFTY IT": "NSE_INDEX|Nifty IT",
-    "NIFTY AUTO": "NSE_INDEX|Nifty Auto",
-    "NIFTY PHARMA": "NSE_INDEX|Nifty Pharma",
-    "NIFTY FMCG": "NSE_INDEX|Nifty FMCG",
-    "NIFTY METAL": "NSE_INDEX|Nifty Metal",
-    "NIFTY ENERGY": "NSE_INDEX|Nifty Energy",
-    "NIFTY PSU BANK": "NSE_INDEX|Nifty PSU Bank",
-    "NIFTY REALTY": "NSE_INDEX|Nifty Realty",
+    "FINNIFTY": "NSE_INDEX|Nifty Fin Service",
+    "MIDCPNIFTY": "NSE_INDEX|NIFTY MID SELECT",
 }
 
 
 class UpstoxMarketDataProvider:
     """Secondary/Backup market-data provider backed by Upstox REST API v2."""
 
-    def __init__(self, access_token: str = "", http_client: Optional[httpx.Client] = None):
+    def __init__(
+        self,
+        access_token: str = "",
+        http_client: Optional[httpx.Client] = None,
+        instrument_master: Optional[Any] = None,
+        rate_limiter: Optional[TokenBucketRateLimiter] = None,
+    ):
         self.access_token = access_token or os.getenv("UPSTOX_ACCESS_TOKEN", "")
-        self._http = http_client or httpx.Client(timeout=5.0)
+        self._http = http_client or httpx.Client(timeout=8.0)
+        self.instrument_master = instrument_master
+        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=10.0, burst=20)
         self.last_error: Optional[str] = None
         self._failure_count: int = 0
         self._circuit_open_until: float = 0.0
         self._cache: Dict[str, MarketDataRecord] = {}
+
+    def set_instrument_master(self, instrument_master: Any) -> None:
+        self.instrument_master = instrument_master
 
     def provider_name(self) -> str:
         return "UPSTOX_API"
@@ -85,6 +76,21 @@ class UpstoxMarketDataProvider:
             "Authorization": f"Bearer {self.access_token}",
         }
 
+    def _resolve_instrument_key(self, symbol: str) -> Tuple[Optional[str], bool]:
+        sym = symbol.strip().upper()
+        if self.instrument_master is not None and self.instrument_master.has_instruments():
+            resolved = self.instrument_master.resolve_for_upstox(sym)
+            if resolved is not None and resolved.get("is_valid"):
+                return resolved["instrument_key"], True
+            if sym in CORE_INDEX_FALLBACK:
+                return CORE_INDEX_FALLBACK[sym], True
+            return None, False
+        if sym in CORE_INDEX_FALLBACK:
+            return CORE_INDEX_FALLBACK[sym], True
+        if self.instrument_master is None and sym == "RELIANCE":
+            return "NSE_EQ|INE002A01018", True
+        return None, False
+
     def _record_failure(self, reason: str) -> None:
         self._failure_count += 1
         self.last_error = reason
@@ -104,15 +110,53 @@ class UpstoxMarketDataProvider:
                 bid=cached.bid,
                 ask=cached.ask,
                 volume=cached.volume,
+                last_updated_at=cached.last_updated_at or cached.received_timestamp,
             )
         return MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.UNAVAILABLE)
+
+    def _parse_quote_obj(self, sym: str, quote_obj: Dict[str, Any], now: datetime) -> MarketDataRecord:
+        ltp = float(quote_obj.get("last_price") or 0.0)
+        if ltp <= 0:
+            raise ValueError(f"Invalid Upstox LTP {ltp} for {sym}")
+        depth = quote_obj.get("depth", {})
+        buy_depth = depth.get("buy", [{}])
+        sell_depth = depth.get("sell", [{}])
+        bid = float(buy_depth[0].get("price", ltp)) if buy_depth else ltp
+        ask = float(sell_depth[0].get("price", ltp)) if sell_depth else ltp
+        vol = int(quote_obj.get("volume") or 0)
+        exch_ts = _parse_exchange_ts(
+            quote_obj.get("timestamp") or quote_obj.get("last_trade_time"),
+            now,
+        )
+        delay_s = max(0.0, (now - exch_ts).total_seconds())
+        status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+        rec = MarketDataRecord(
+            symbol=sym,
+            ltp=ltp,
+            source=self.provider_name(),
+            exchange_timestamp=exch_ts,
+            received_timestamp=now,
+            status=status,
+            bid=bid,
+            ask=ask,
+            volume=vol,
+            last_updated_at=now,
+        )
+        self._cache[sym] = rec
+        return rec
 
     def get_quote(self, symbol: str) -> MarketDataRecord:
         now = datetime.now(IST)
         sym = symbol.upper()
-        instrument_key = UPSTOX_INSTRUMENT_MAP.get(sym)
+        instrument_key, is_valid = self._resolve_instrument_key(sym)
+        if not is_valid or not instrument_key:
+            return MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
 
-        if not self.is_healthy() or not instrument_key:
+        if not self.is_healthy():
+            return self._cached_or_unavailable(sym, now)
+
+        if not self.rate_limiter.acquire(timeout=2.0):
+            self.last_error = "Upstox rate limit reached"
             return self._cached_or_unavailable(sym, now)
 
         try:
@@ -129,60 +173,87 @@ class UpstoxMarketDataProvider:
             quote_obj = next(iter(data_map.values()), None)
             if not quote_obj:
                 raise ValueError(f"Empty Upstox data for {sym}")
-            ltp = float(quote_obj.get("last_price") or 0.0)
-            if ltp <= 0:
-                raise ValueError(f"Invalid Upstox LTP {ltp} for {sym}")
-            depth = quote_obj.get("depth", {})
-            buy_depth = depth.get("buy", []) if isinstance(depth, dict) else []
-            sell_depth = depth.get("sell", []) if isinstance(depth, dict) else []
-            depth_bids = [
-                {"price": float(b.get("price") or 0.0), "qty": int(b.get("quantity") or b.get("qty") or 0)}
-                for b in buy_depth[:5]
-                if float(b.get("price") or 0.0) > 0
-            ]
-            depth_asks = [
-                {"price": float(a.get("price") or 0.0), "qty": int(a.get("quantity") or a.get("qty") or 0)}
-                for a in sell_depth[:5]
-                if float(a.get("price") or 0.0) > 0
-            ]
-            bid = float(depth_bids[0]["price"]) if depth_bids else ltp
-            ask = float(depth_asks[0]["price"]) if depth_asks else ltp
-            bid_qty = int(quote_obj.get("total_buy_quantity") or sum(d["qty"] for d in depth_bids) or 0)
-            ask_qty = int(quote_obj.get("total_sell_quantity") or sum(d["qty"] for d in depth_asks) or 0)
-            vol = int(quote_obj.get("volume") or 0)
-            exch_ts = _parse_exchange_ts(
-                quote_obj.get("timestamp") or quote_obj.get("last_trade_time"),
-                now,
-            )
-            delay_s = max(0.0, (now - exch_ts).total_seconds())
-            status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
-            rec = MarketDataRecord(
-                symbol=sym,
-                ltp=ltp,
-                source=self.provider_name(),
-                exchange_timestamp=exch_ts,
-                received_timestamp=now,
-                status=status,
-                bid=bid,
-                ask=ask,
-                volume=vol,
-                bid_qty=bid_qty,
-                ask_qty=ask_qty,
-                depth_bids=depth_bids,
-                depth_asks=depth_asks,
-            )
-            self._cache[sym] = rec
+            rec = self._parse_quote_obj(sym, quote_obj, now)
             self._failure_count = 0
             return rec
         except Exception as exc:
             self._record_failure(str(exc))
             return self._cached_or_unavailable(sym, now)
 
+    def get_quotes_batch(self, symbols: List[str], batch_size: int = 100) -> Dict[str, MarketDataRecord]:
+        now = datetime.now(IST)
+        results: Dict[str, MarketDataRecord] = {}
+        valid_pairs: List[Tuple[str, str]] = []
+
+        for s in symbols:
+            sym = s.strip().upper()
+            ikey, is_valid = self._resolve_instrument_key(sym)
+            if not is_valid or not ikey:
+                results[sym] = MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
+            else:
+                valid_pairs.append((sym, ikey))
+
+        if not self.is_healthy():
+            for sym, _ in valid_pairs:
+                results[sym] = self._cached_or_unavailable(sym, now)
+            return results
+
+        step = max(1, min(500, int(batch_size)))
+        for idx in range(0, len(valid_pairs), step):
+            chunk = valid_pairs[idx : idx + step]
+            if not self.rate_limiter.acquire(timeout=3.0):
+                self.last_error = "Upstox batch rate limit reached"
+                for sym, _ in chunk:
+                    results[sym] = self._cached_or_unavailable(sym, now)
+                continue
+
+            key_to_sym = {ikey: sym for sym, ikey in chunk}
+            try:
+                resp = self._http.get(
+                    f"{UPSTOX_BASE_URL}/market-quote/quotes",
+                    params={"instrument_key": ",".join(ikey for _, ikey in chunk)},
+                    headers=self._headers(),
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                if payload.get("status") != "success":
+                    raise ValueError(f"Upstox batch status={payload.get('status')}")
+                data_map = payload.get("data", {})
+                matched_syms = set()
+                for resp_key, quote_obj in data_map.items():
+                    tok = str(quote_obj.get("instrument_token") or resp_key)
+                    sym = key_to_sym.get(tok) or key_to_sym.get(resp_key)
+                    if not sym:
+                        # Upstox sometimes returns NSE_EQ:RELIANCE as key while instrument_token is NSE_EQ|ISIN
+                        for ikey, sname in key_to_sym.items():
+                            if sname in resp_key.upper() or ikey == tok:
+                                sym = sname
+                                break
+                    if not sym:
+                        continue
+                    try:
+                        results[sym] = self._parse_quote_obj(sym, quote_obj, now)
+                        matched_syms.add(sym)
+                    except Exception:
+                        results[sym] = self._cached_or_unavailable(sym, now)
+                for sym, _ in chunk:
+                    if sym not in matched_syms and sym not in results:
+                        results[sym] = self._cached_or_unavailable(sym, now)
+                self._failure_count = 0
+            except Exception as exc:
+                self._record_failure(str(exc))
+                for sym, _ in chunk:
+                    results[sym] = self._cached_or_unavailable(sym, now)
+
+        return results
+
     def get_historical_candles(self, symbol: str, interval: str = "30minute", days: int = 30) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy():
             return None
-        instrument_key = UPSTOX_INSTRUMENT_MAP.get(symbol.upper())
-        if not instrument_key:
+        instrument_key, is_valid = self._resolve_instrument_key(symbol)
+        if not is_valid or not instrument_key:
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
             to_date = datetime.now(IST).strftime("%Y-%m-%d")
@@ -212,8 +283,10 @@ class UpstoxMarketDataProvider:
     def get_option_chain(self, symbol: str, expiry_date: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy():
             return None
-        instrument_key = UPSTOX_INSTRUMENT_MAP.get(symbol.upper())
-        if not instrument_key:
+        instrument_key, is_valid = self._resolve_instrument_key(symbol)
+        if not is_valid or not instrument_key:
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
             params: Dict[str, str] = {"instrument_key": instrument_key}
