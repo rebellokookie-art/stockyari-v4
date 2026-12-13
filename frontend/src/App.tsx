@@ -485,6 +485,8 @@ export default function App() {
     }
   }
 
+  const worker = health?.worker_heartbeat;
+  const scan = worker?.last_cycle_summary;
   const dataMode = health?.data_mode || "UNAVAILABLE";
   const openTrades = trades.filter((t) => t.status === "OPEN");
   const closedTrades = trades.filter((t) => t.status !== "OPEN");
@@ -850,14 +852,15 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
+                    {!optChain.length && <tr><td colSpan={7}>No option chain available for {optSymbol}.</td></tr>}
                     {optChain.map((row) => (
                       <tr key={row.strike} style={row.is_atm ? { background: "var(--green-soft)" } : undefined}>
                         <td>{(row.ce_oi / 100000).toFixed(1)}L</td>
-                        <td>{row.ce_iv}%</td>
+                        <td>{row.ce_iv == null ? "—" : `${row.ce_iv}%`}</td>
                         <td>₹{row.ce_ltp}</td>
                         <td style={{ fontWeight: 700 }}>{row.strike}</td>
                         <td>₹{row.pe_ltp}</td>
-                        <td>{row.pe_iv}%</td>
+                        <td>{row.pe_iv == null ? "—" : `${row.pe_iv}%`}</td>
                         <td>{(row.pe_oi / 100000).toFixed(1)}L</td>
                       </tr>
                     ))}
@@ -910,7 +913,9 @@ export default function App() {
             <div className="grid-4">
               <div className="card">
                 <div className="kpi-label">Virtual Equity</div>
-                <div className="kpi-value">₹{analytics.current_equity.toLocaleString("en-IN")}</div>
+                {analytics.unpriced_symbols?.length ? (
+                  <div role="status">Valuation unavailable: {analytics.unpriced_symbols.join(", ")}</div>
+                ) : <div className="kpi-value">₹{analytics.current_equity.toLocaleString("en-IN")}</div>}
               </div>
               <div className="card">
                 <div className="kpi-label">Total P&L</div>
@@ -1086,6 +1091,19 @@ export default function App() {
 
         {tab === "brain" && (
           <>
+            <section className="card" aria-label="Autonomous worker">
+              <div className="card-title">
+                <span>Autonomous worker</span>
+                <span className="badge badge-CACHED">{scan?.cycle?.status || worker?.status || "NOT STARTED"}</span>
+              </div>
+              <div className="row">
+                <span>{scan?.specialist_agents_count ?? "—"} specialists</span>
+                <span>{scan?.universe_size ?? "—"} symbols scanned</span>
+                <span>{scan?.specialist_packets_evaluated ?? "—"} evaluations</span>
+              </div>
+              <p className="kpi-label">Last heartbeat: {worker?.last_heartbeat || "Unavailable"}</p>
+              {scan?.cycle?.reason && <p>{scan.cycle.reason}</p>}
+            </section>
             <div className="grid-2">
               <div className="card">
                 <div className="kpi-label">Win Rate</div>
