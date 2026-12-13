@@ -109,6 +109,8 @@ class CapitalAllocationAgent:
                     option_legs=s.get("option_legs", []),
                     max_theoretical_loss=s.get("max_theoretical_loss"),
                     lot_size=s.get("lot_size", 1),
+                    target_2=s.get("target_2"),
+                    trade_context=s.get("trade_context") or {},
                 ))
                 daily_left -= alloc
 
@@ -128,6 +130,8 @@ class CapitalAllocationAgent:
                 proposed_risk=3000.0,
                 market_regime=regime,
                 reasoning=s.get("reasoning", "Autonomous Swing allocation"),
+                target_2=s.get("target_2"),
+                trade_context=s.get("trade_context") or {},
             ))
             swing_left -= 3000.0
 

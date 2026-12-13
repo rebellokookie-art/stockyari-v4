@@ -76,6 +76,8 @@ class TradeProposal:
     max_theoretical_loss: Optional[float] = None
     lot_size: int = 1
     tick_size: float = 0.05
+    target_2: Optional[float] = None
+    trade_context: Dict[str, Any] = field(default_factory=dict)
 
 @dataclass
 class RiskValidationResult:

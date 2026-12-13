@@ -4,71 +4,64 @@ import {
   BarChart3,
   Brain,
   Briefcase,
+  Compass,
+  Moon,
   RefreshCw,
   ShieldAlert,
   Sliders,
+  Sun,
+  type LucideIcon,
 } from "lucide-react";
 import { apiFetch, getApiConfig, saveApiConfig } from "./api";
+import { CandlestickChart } from "./components/CandlestickChart";
+import { EquityCurveChart } from "./components/EquityCurveChart";
+import { IntelligenceView } from "./components/IntelligenceView";
+import { TradeDetailModal } from "./components/TradeDetailModal";
 import {
   AutonomyStatus,
   Candle,
   DataLabel,
   HealthStatus,
+  IntelligenceOverview,
   OptionChainRow,
-  PortfolioSummary,
+  PortfolioAnalytics,
   QuoteItem,
   ScannerSetup,
+  ThemeMode,
+  TradeDetail,
   TradeRecord,
 } from "./types";
 
-type TabId = "radar" | "options" | "trades" | "brain" | "control";
+type TabId = "radar" | "intel" | "options" | "trades" | "brain" | "control";
 
-function PriceChart({ candles, symbol }: { candles: Candle[]; symbol: string }) {
-  if (!candles.length) return <div className="kpi-label">No candle data available.</div>;
-  const closes = candles.map((c) => c.close);
-  const min = Math.min(...closes);
-  const max = Math.max(...closes);
-  const range = max - min || 1;
-  const w = 340;
-  const h = 110;
-  const points = closes
-    .map((c, idx) => {
-      const x = (idx / Math.max(1, closes.length - 1)) * w;
-      const y = h - ((c - min) / range) * (h - 16) - 8;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
-  const isUp = closes[closes.length - 1] >= closes[0];
-  return (
-    <div>
-      <div className="row" style={{ marginBottom: 6 }}>
-        <span style={{ fontWeight: 700 }}>{symbol} (15m)</span>
-        <span className={isUp ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-          ₹{closes[closes.length - 1].toFixed(2)}
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 110, background: "#0e1420", borderRadius: 10 }}>
-        <polyline
-          fill="none"
-          stroke={isUp ? "#10b981" : "#ef4444"}
-          strokeWidth="2.5"
-          points={points}
-        />
-      </svg>
-    </div>
-  );
-}
+const NAV_ITEMS: Array<{ id: TabId; label: string; Icon: LucideIcon }> = [
+  { id: "radar", label: "Watch", Icon: Activity },
+  { id: "intel", label: "Intel", Icon: Compass },
+  { id: "options", label: "Options", Icon: BarChart3 },
+  { id: "trades", label: "Portfolio", Icon: Briefcase },
+  { id: "brain", label: "AI Brain", Icon: Brain },
+  { id: "control", label: "Control", Icon: Sliders },
+];
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("radar");
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem("stockyari_theme") as ThemeMode) || "dark"
+  );
   const [toast, setToast] = useState<string>("");
+  const [loadingSync, setLoadingSync] = useState<boolean>(false);
+
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [quotes, setQuotes] = useState<Record<string, QuoteItem>>({});
   const [chartSym, setChartSym] = useState<string>("NIFTY");
+  const [chartInterval, setChartInterval] = useState<string>("15m");
   const [candles, setCandles] = useState<Candle[]>([]);
   const [chartDataStatus, setChartDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
   const [indicators, setIndicators] = useState<Record<string, number>>({});
   const [setups, setSetups] = useState<ScannerSetup[]>([]);
+
+  const [intel, setIntel] = useState<IntelligenceOverview | null>(null);
+  const [loadingIntel, setLoadingIntel] = useState<boolean>(false);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
   const [optChain, setOptChain] = useState<OptionChainRow[]>([]);
@@ -78,7 +71,10 @@ export default function App() {
   const [optPayoff, setOptPayoff] = useState<Record<string, number>>({});
 
   const [trades, setTrades] = useState<TradeRecord[]>([]);
-  const [summary, setSummary] = useState<PortfolioSummary | null>(null);
+  const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
+  const [selectedTradeDetail, setSelectedTradeDetail] = useState<TradeDetail | null>(null);
+  const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
+
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
   const [brain, setBrain] = useState<any>(null);
   const [journal, setJournal] = useState<any[]>([]);
@@ -101,42 +97,62 @@ export default function App() {
   const [cfgUrl, setCfgUrl] = useState(getApiConfig().apiUrl);
   const [cfgKey, setCfgKey] = useState(getApiConfig().apiKey);
 
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("stockyari_theme", theme);
+  }, [theme]);
+
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(""), 5000);
   };
 
   async function refreshAll() {
+    setLoadingSync(true);
     try {
       const [h, q, s, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
         apiFetch<{ quotes: Record<string, QuoteItem> }>("/api/market/quotes"),
         apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run"),
-        apiFetch<PortfolioSummary>("/api/portfolio/summary"),
+        apiFetch<PortfolioAnalytics>("/api/portfolio/analytics"),
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
       ]);
       setHealth(h);
       setQuotes(q.quotes);
       setSetups(s.setups);
-      setSummary(p);
+      setAnalytics(p);
       setTrades(t.trades);
       setAutonomy(a);
     } catch (e: any) {
       notify(`Sync error: ${e.message}`);
+    } finally {
+      setLoadingSync(false);
     }
   }
 
-  async function loadChart(sym: string) {
+  async function loadChart(sym: string, iv: string = chartInterval) {
     try {
       const res = await apiFetch<{ candles: Candle[]; data_status?: DataLabel; indicators: Record<string, number> }>(
-        `/api/market/history/${sym}`
+        `/api/market/history/${sym}?interval=${iv}&days=${iv === "1d" ? 60 : 10}`
       );
       setCandles(res.candles);
       if (res.data_status) setChartDataStatus(res.data_status);
       setIndicators(res.indicators);
     } catch {
       // ignore
+    }
+  }
+
+  async function loadIntelligence() {
+    setLoadingIntel(true);
+    try {
+      const res = await apiFetch<IntelligenceOverview>("/api/intelligence/overview");
+      setIntel(res);
+    } catch (e: any) {
+      notify(`Intelligence error: ${e.message}`);
+    } finally {
+      setLoadingIntel(false);
     }
   }
 
@@ -172,10 +188,24 @@ export default function App() {
     }
   }
 
+  async function openTradeDetail(orderId: string) {
+    setLoadingTradeDetail(true);
+    setSelectedTradeDetail(null);
+    try {
+      const detail = await apiFetch<TradeDetail>(`/api/trades/${orderId}/detail`);
+      setSelectedTradeDetail(detail);
+    } catch (e: any) {
+      notify(`Trade detail error: ${e.message}`);
+    } finally {
+      setLoadingTradeDetail(false);
+    }
+  }
+
   useEffect(() => {
     refreshAll();
-    loadChart(chartSym);
+    loadChart(chartSym, chartInterval);
     loadOptions(optSymbol);
+    loadIntelligence();
     loadBrainAndControl();
     const timer = setInterval(() => {
       refreshAll();
@@ -215,7 +245,7 @@ export default function App() {
               );
             }
           } catch {
-            // ignore malformed ws frame
+            // ignore
           }
         };
         ws.onerror = () => setWsConnected(false);
@@ -240,42 +270,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadChart(chartSym);
-  }, [chartSym]);
+    loadChart(chartSym, chartInterval);
+  }, [chartSym, chartInterval]);
 
   useEffect(() => {
     loadOptions(optSymbol);
   }, [optSymbol]);
-
-
-  async function executeBullCallSpread() {
-    const atm = optChain.find((r) => r.is_atm) || optChain[Math.floor(optChain.length / 2)];
-    if (!atm) {
-      notify("Option chain not loaded yet.");
-      return;
-    }
-    const step = optSymbol === "NIFTY" ? 50 : 100;
-    const nextStrike = optChain.find((r) => r.strike === atm.strike + step);
-    try {
-      const res = await apiFetch<any>("/api/paper/execute-spread", {
-        method: "POST",
-        body: JSON.stringify({
-          symbol: optSymbol,
-          strategy_name: "OPTIONS_BULL_CALL_SPREAD",
-          long_strike: atm.strike,
-          short_strike: atm.strike + step,
-          long_premium: atm.ce_ltp,
-          short_premium: nextStrike ? nextStrike.ce_ltp : Math.max(10, atm.ce_ltp * 0.6),
-          lots: 1,
-          option_type: "CE",
-        }),
-      });
-      notify(`Spread Paper Fill: ${res.order.symbol} ${atm.strike}/${atm.strike + step} CE`);
-      refreshAll();
-    } catch (e: any) {
-      notify(`Risk Gate Blocked: ${e.message}`);
-    }
-  }
 
   async function proposeTrade(setup: ScannerSetup, assetType: "EQUITY_INTRADAY" | "EQUITY_SWING") {
     try {
@@ -327,19 +327,19 @@ export default function App() {
     try {
       const res = await apiFetch<any>("/api/options/safety-check", { method: "POST" });
       setOptionsSafety(res);
-      setToast(`Options Safety Suite: ${res.passed_count}/${res.total_checks} checks passed`);
+      notify(`Options Safety Suite: ${res.passed_count}/${res.total_checks} checks passed`);
       loadBrainAndControl();
     } catch (err: any) {
-      setToast(`Options safety check failed: ${err.message}`);
+      notify(`Options safety check failed: ${err.message}`);
     }
   }
 
   async function handleSendDailyReport() {
     try {
       const res = await apiFetch<any>("/api/alerts/telegram/daily-report", { method: "POST" });
-      setToast(res.ok ? `Daily Telegram report sent (${res.agents_reported} agents)` : "Telegram daily report skipped (configure bot token & chat ID)");
+      notify(res.ok ? `Daily Telegram report sent (${res.agents_reported} agents)` : "Telegram daily report skipped (configure bot token & chat ID)");
     } catch (err: any) {
-      setToast(`Daily report error: ${err.message}`);
+      notify(`Daily report error: ${err.message}`);
     }
   }
 
@@ -411,21 +411,47 @@ export default function App() {
   const dataMode = health?.data_mode || "DEMO_SAMPLE";
   const openTrades = trades.filter((t) => t.status === "OPEN");
   const closedTrades = trades.filter((t) => t.status !== "OPEN");
-  const riskPct = summary ? Math.min(100, (summary.daily_risk_used / summary.daily_risk_budget) * 100) : 0;
+  const riskPct = analytics ? Math.min(100, (analytics.daily_risk_used / analytics.daily_risk_budget) * 100) : 0;
 
   return (
     <>
       <header className="topbar">
         <div>
-          <div className="brand">STOCKYARI V4</div>
+          <div className="brand">
+            STOCKYARI <span style={{ color: "var(--blue)" }}>V4.3</span>
+          </div>
           <div style={{ fontSize: 11, color: "var(--muted)" }}>
             {health?.data_provider || "Connecting..."} · {wsConnected ? "WS Live" : "Polling"}
           </div>
         </div>
+
+        <nav className="desktop-nav">
+          {NAV_ITEMS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              className={`desk-tab ${tab === id ? "active" : ""}`}
+              onClick={() => {
+                setTab(id);
+                if (id === "intel") loadIntelligence();
+                if (id === "brain" || id === "control") loadBrainAndControl();
+              }}
+            >
+              <Icon size={15} /> {label}
+            </button>
+          ))}
+        </nav>
+
         <div className="badges">
           <span className="badge badge-paper">PAPER_ONLY</span>
           <span className={`badge badge-${dataMode}`}>{dataMode}</span>
-          <button className="btn btn-secondary btn-sm" onClick={refreshAll} aria-label="Refresh">
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            aria-label="Toggle theme"
+          >
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={refreshAll} aria-label="Refresh" disabled={loadingSync}>
             <RefreshCw size={14} />
           </button>
         </div>
@@ -436,84 +462,170 @@ export default function App() {
 
         {tab === "radar" && (
           <>
-            <div className="grid-2">
-              {["NIFTY", "BANKNIFTY"].map((idx) => {
+            <div className="grid-3">
+              {["NIFTY", "BANKNIFTY", "INDIAVIX"].map((idx) => {
                 const q = quotes[idx];
                 return (
-                  <div className="card" key={idx} onClick={() => setChartSym(idx)} style={{ cursor: "pointer" }}>
+                  <div
+                    className="card"
+                    key={idx}
+                    onClick={() => idx !== "INDIAVIX" && setChartSym(idx)}
+                    style={{ cursor: idx !== "INDIAVIX" ? "pointer" : "default" }}
+                  >
                     <div className="row">
                       <span className="kpi-label">{idx}</span>
                       <span className={`badge badge-${q?.status || "DEMO_SAMPLE"}`}>{q?.status || "DEMO_SAMPLE"}</span>
                     </div>
-                    <div className="kpi-value">₹{q ? q.ltp.toLocaleString("en-IN") : "--"}</div>
+                    <div className="kpi-value">
+                      {idx === "INDIAVIX" ? (q ? q.ltp.toFixed(2) : "--") : `₹${q ? q.ltp.toLocaleString("en-IN") : "--"}`}
+                    </div>
                   </div>
                 );
               })}
             </div>
 
+            {intel && (
+              <div className="card" style={{ padding: "10px 14px" }}>
+                <div className="row" style={{ flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 13 }}>
+                    <strong>Market Regime:</strong> {intel.regime.label.replace(/_/g, " ")} ({intel.regime.confidence}% conf)
+                    <span style={{ color: "var(--muted)", marginLeft: 8 }}>{intel.regime.summary}</span>
+                  </div>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setTab("intel")}>
+                    Full Intelligence
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="card">
               <div className="card-title">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span></span>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span>
+                </span>
                 <select
                   value={chartSym}
                   onChange={(e) => setChartSym(e.target.value)}
                   style={{ width: "auto", minHeight: 32, padding: "4px 8px", fontSize: 12 }}
                 >
-                  {Object.keys(quotes).map((s) => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
+                  {Object.keys(quotes)
+                    .filter((s) => s !== "INDIAVIX")
+                    .map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
                 </select>
               </div>
-              <PriceChart candles={candles} symbol={chartSym} />
-              <div className="grid-2" style={{ marginTop: 10 }}>
+              <CandlestickChart
+                candles={candles}
+                symbol={chartSym}
+                interval={chartInterval}
+                onIntervalChange={setChartInterval}
+              />
+              <div className="grid-3" style={{ marginTop: 10 }}>
                 <div className="kpi-box">
                   <div className="kpi-label">EMA 9 / EMA 21</div>
-                  <div style={{ fontWeight: 700 }}>{indicators.ema_9 ?? "--"} / {indicators.ema_21 ?? "--"}</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>
+                    {indicators.ema_9 ?? "--"} / {indicators.ema_21 ?? "--"}
+                  </div>
                 </div>
                 <div className="kpi-box">
                   <div className="kpi-label">RSI (14) / ATR (14)</div>
-                  <div style={{ fontWeight: 700 }}>{indicators.rsi_14 ?? "--"} / {indicators.atr_14 ?? "--"}</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>
+                    {indicators.rsi_14 ?? "--"} / {indicators.atr_14 ?? "--"}
+                  </div>
                 </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">VWAP (20-bar)</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>₹{indicators.vwap ?? "--"}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Watchlist</span>
+                <span>{Object.keys(quotes).length} Instruments</span>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>LTP</th>
+                      <th>Bid / Ask</th>
+                      <th>Volume</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.values(quotes).map((q) => (
+                      <tr key={q.symbol} onClick={() => q.symbol !== "INDIAVIX" && setChartSym(q.symbol)} style={{ cursor: "pointer" }}>
+                        <td><strong>{q.symbol}</strong></td>
+                        <td>₹{q.ltp.toLocaleString("en-IN")}</td>
+                        <td>{q.bid && q.ask ? `${q.bid} / ${q.ask}` : "--"}</td>
+                        <td>{(q.volume || 0).toLocaleString("en-IN")}</td>
+                        <td><span className={`badge badge-${q.status}`}>{q.status}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
 
             <div className="card">
               <div className="card-title">
                 <span>AI Quantitative Scanner</span>
-                <span>{setups.length} Setups</span>
+                <span>{setups.length} Live Setups</span>
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {setups.map((s) => (
-                  <div key={s.symbol} className="kpi-box">
-                    <div className="row">
-                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{s.symbol} · ₹{s.ltp}</strong><span className={`badge badge-${s.data_status}`}>{s.data_status}</span></span>
-                      <span className={s.bias === "BULLISH" ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-                        {s.bias} (RSI {s.rsi_14})
-                      </span>
+              {setups.length === 0 ? (
+                <div className="kpi-label">
+                  No LIVE/DELAYED setups qualified right now. Connect Kotak Neo or Upstox in Control to scan live markets.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {setups.map((s) => (
+                    <div key={s.symbol} className="kpi-box">
+                      <div className="row">
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong>{s.symbol} · ₹{s.ltp}</strong>
+                          <span className={`badge badge-${s.data_status}`}>{s.data_status}</span>
+                        </span>
+                        <span className={s.bias === "BULLISH" ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
+                          {s.bias} (RSI {s.rsi_14})
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
+                        {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
+                      </div>
+                      <div className="row">
+                        <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
+                          Paper Intraday
+                        </button>
+                        <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_SWING")}>
+                          Paper Swing
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                      {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
-                    </div>
-                    <div className="row">
-                      <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
-                        Paper Intraday
-                      </button>
-                      <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_SWING")}>
-                        Paper Swing
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
             </div>
           </>
+        )}
+
+        {tab === "intel" && (
+          <IntelligenceView intel={intel} loading={loadingIntel} onRefresh={loadIntelligence} />
         )}
 
         {tab === "options" && (
           <>
             <div className="card">
               <div className="card-title">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span></span>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span>
+                </span>
                 <div style={{ display: "flex", gap: 6 }}>
                   {(["NIFTY", "BANKNIFTY"] as const).map((sym) => (
                     <button
@@ -526,7 +638,7 @@ export default function App() {
                   ))}
                 </div>
               </div>
-              <div className="grid-2">
+              <div className="grid-4">
                 <div className="kpi-box">
                   <div className="kpi-label">PCR (OI / Vol)</div>
                   <div className="kpi-value">{optAnalytics.pcr_oi ?? "--"} / {optAnalytics.pcr_vol ?? "--"}</div>
@@ -536,12 +648,16 @@ export default function App() {
                   <div className="kpi-value">{optAnalytics.max_pain ?? "--"}</div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">Call Wall / Put Wall</div>
-                  <div style={{ fontWeight: 700 }}>{optAnalytics.call_wall ?? "--"} / {optAnalytics.put_wall ?? "--"}</div>
+                  <div className="kpi-label">Call / Put Wall</div>
+                  <div className="kpi-value" style={{ fontSize: 15 }}>
+                    {optAnalytics.call_wall ?? "--"} / {optAnalytics.put_wall ?? "--"}
+                  </div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">ATM CE Delta / Theta</div>
-                  <div style={{ fontWeight: 700 }}>{optGreeks.delta ?? "--"} / {optGreeks.theta ?? "--"}</div>
+                  <div className="kpi-label">ATM CE Δ / Θ / Vega</div>
+                  <div className="kpi-value" style={{ fontSize: 14 }}>
+                    {optGreeks.delta ?? "--"} / {optGreeks.theta ?? "--"} / {optGreeks.vega ?? "--"}
+                  </div>
                 </div>
               </div>
             </div>
@@ -549,17 +665,16 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-primary btn-sm" disabled>
-                  Options Paper Trading Disabled
+                <button className="btn btn-secondary btn-sm" disabled>
+                  Options Paper Execution Locked
                 </button>
               </div>
               <div className="kpi-label" style={{ marginBottom: 10 }}>
-                Options analytics are available, but paper execution is disabled until per-leg pricing,
-                mark-to-market, and safe exit handling are implemented. No live orders are sent.
+                Options analytics and Greeks are active, while paper spread execution remains locked until leg-level MTM and safe exit valuation are enabled.
               </div>
               <div className="grid-2">
                 <div className="kpi-box">
-                  <div className="kpi-label">Max Loss (Risk)</div>
+                  <div className="kpi-label">Max Loss (Defined Risk)</div>
                   <div className="kpi-value text-red">₹{optPayoff.max_loss ?? "--"}</div>
                 </div>
                 <div className="kpi-box">
@@ -576,19 +691,23 @@ export default function App() {
                   <thead>
                     <tr>
                       <th>CE OI</th>
+                      <th>CE IV%</th>
                       <th>CE LTP</th>
                       <th>Strike</th>
                       <th>PE LTP</th>
+                      <th>PE IV%</th>
                       <th>PE OI</th>
                     </tr>
                   </thead>
                   <tbody>
                     {optChain.map((row) => (
-                      <tr key={row.strike} style={row.is_atm ? { background: "rgba(16,185,129,0.12)" } : undefined}>
+                      <tr key={row.strike} style={row.is_atm ? { background: "var(--green-soft)" } : undefined}>
                         <td>{(row.ce_oi / 100000).toFixed(1)}L</td>
+                        <td>{row.ce_iv}%</td>
                         <td>₹{row.ce_ltp}</td>
                         <td style={{ fontWeight: 700 }}>{row.strike}</td>
                         <td>₹{row.pe_ltp}</td>
+                        <td>{row.pe_iv}%</td>
                         <td>{(row.pe_oi / 100000).toFixed(1)}L</td>
                       </tr>
                     ))}
@@ -599,7 +718,7 @@ export default function App() {
           </>
         )}
 
-        {tab === "trades" && !summary && (
+        {tab === "trades" && !analytics && (
           <div className="card">
             <div className="card-title">Paper Portfolio & Risk Ledger</div>
             <div className="kpi-label" style={{ marginBottom: 10 }}>
@@ -611,13 +730,13 @@ export default function App() {
           </div>
         )}
 
-        {tab === "trades" && summary && (
+        {tab === "trades" && analytics && (
           <>
             <div className="card">
               <div className="card-title">
                 <span>Daily Risk Budget (Intraday + Options)</span>
-                <span className={summary.daily_loss_locked ? "text-red" : "text-green"}>
-                  ₹{summary.daily_risk_used.toFixed(0)} / ₹{summary.daily_risk_budget.toFixed(0)}
+                <span className={analytics.daily_loss_locked ? "text-red" : "text-green"}>
+                  ₹{analytics.daily_risk_used.toFixed(0)} / ₹{analytics.daily_risk_budget.toFixed(0)}
                 </span>
               </div>
               <div className="risk-bar-bg">
@@ -625,48 +744,160 @@ export default function App() {
                   className="risk-bar-fill"
                   style={{
                     width: `${riskPct}%`,
-                    background: summary.daily_loss_locked ? "var(--red)" : summary.daily_risk_used >= 2400 ? "var(--amber)" : "var(--green)",
+                    background: analytics.daily_loss_locked ? "var(--red)" : analytics.daily_risk_used >= 2400 ? "var(--amber)" : "var(--green)",
                   }}
                 />
               </div>
               <div className="row" style={{ marginTop: 8, fontSize: 12, color: "var(--muted)" }}>
-                <span>Warning: ₹2,400 · Lock: ₹3,000</span>
-                <span>Swing Open: ₹{summary.swing_open_risk.toFixed(0)}</span>
+                <span>Warning: ₹2,400 · Hard Lock: ₹3,000</span>
+                <span>Swing Open: ₹{analytics.swing_open_risk.toFixed(0)} / ₹{analytics.swing_max_per_trade.toFixed(0)}</span>
               </div>
               <button className="btn btn-danger" style={{ width: "100%", marginTop: 12 }} onClick={emergencySquareOff}>
                 <ShieldAlert size={16} /> 1-Tap Emergency Square-Off (Intraday/Options)
               </button>
             </div>
 
-            <div className="grid-2">
+            <div className="grid-4">
               <div className="card">
                 <div className="kpi-label">Virtual Equity</div>
-                <div className="kpi-value">₹{summary.current_equity.toLocaleString("en-IN")}</div>
+                <div className="kpi-value">₹{analytics.current_equity.toLocaleString("en-IN")}</div>
               </div>
               <div className="card">
-                <div className="kpi-label">Net P&L (After Charges)</div>
-                <div className={`kpi-value ${summary.realized_net_pnl >= 0 ? "text-green" : "text-red"}`}>
-                  ₹{summary.realized_net_pnl.toFixed(2)}
+                <div className="kpi-label">Total P&L</div>
+                <div className={`kpi-value ${analytics.total_pnl >= 0 ? "text-green" : "text-red"}`}>
+                  ₹{analytics.total_pnl.toFixed(2)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Today's P&L</div>
+                <div className={`kpi-value ${analytics.todays_pnl >= 0 ? "text-green" : "text-red"}`}>
+                  ₹{analytics.todays_pnl.toFixed(2)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Weekly / Monthly</div>
+                <div className="kpi-value" style={{ fontSize: 14 }}>
+                  ₹{analytics.weekly_pnl.toFixed(0)} / ₹{analytics.monthly_pnl.toFixed(0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid-4">
+              <div className="kpi-box">
+                <div className="kpi-label">Win Rate</div>
+                <div className="kpi-value">{analytics.win_rate}%</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Profit Factor</div>
+                <div className="kpi-value">{analytics.profit_factor}</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Avg Win / Avg Loss</div>
+                <div className="kpi-value" style={{ fontSize: 14 }}>
+                  <span className="text-green">₹{analytics.avg_winning_trade.toFixed(0)}</span> /{" "}
+                  <span className="text-red">₹{analytics.avg_losing_trade.toFixed(0)}</span>
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Max Drawdown</div>
+                <div className="kpi-value text-red">
+                  ₹{analytics.max_drawdown.toFixed(0)} ({analytics.max_drawdown_pct.toFixed(1)}%)
                 </div>
               </div>
             </div>
 
             <div className="card">
-              <div className="card-title">Open Paper Positions ({openTrades.length})</div>
+              <div className="card-title">Equity Curve</div>
+              <EquityCurveChart points={analytics.equity_curve} />
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-title">Segment Performance</div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Segment</th>
+                        <th>Trades</th>
+                        <th>Win%</th>
+                        <th>Net P&L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.segment_performance.map((s) => (
+                        <tr key={s.segment}>
+                          <td><strong>{s.segment}</strong></td>
+                          <td>{s.trades}</td>
+                          <td>{s.win_rate}%</td>
+                          <td className={s.net_pnl >= 0 ? "text-green" : "text-red"}>₹{s.net_pnl.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">Strategy Performance</div>
+                {analytics.strategy_performance.length === 0 ? (
+                  <div className="kpi-label">No closed strategy trades yet.</div>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Strategy</th>
+                          <th>Trades</th>
+                          <th>Win%</th>
+                          <th>Net P&L</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {analytics.strategy_performance.map((s) => (
+                          <tr key={s.strategy}>
+                            <td><strong>{s.strategy}</strong></td>
+                            <td>{s.trades}</td>
+                            <td>{s.win_rate}%</td>
+                            <td className={s.net_pnl >= 0 ? "text-green" : "text-red"}>₹{s.net_pnl.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Open Paper Positions ({openTrades.length})</span>
+                <span className="kpi-label">Tap any trade for full AI explanation & timeline</span>
+              </div>
               {openTrades.length === 0 ? (
                 <div className="kpi-label">No open paper positions.</div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {openTrades.map((t) => (
-                    <div key={t.order_id} className="kpi-box">
+                    <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
                       <div className="row">
-                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{t.symbol} ({t.side} · {t.asset_type})</strong>{t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}</span>
-                        <span>Qty {t.quantity}</span>
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong>{t.symbol} ({t.side} · {t.asset_type})</strong>
+                          {t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}
+                        </span>
+                        <span className="tabular">Qty {t.quantity}</span>
                       </div>
-                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · Target ₹{t.target_price}
+                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }} className="tabular">
+                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · T1 ₹{t.target_price}
                       </div>
-                      <button className="btn btn-amber btn-sm" style={{ width: "100%" }} onClick={() => closeTrade(t.order_id)}>
+                      <button
+                        className="btn btn-amber btn-sm"
+                        style={{ width: "100%" }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTrade(t.order_id);
+                        }}
+                      >
                         Close Paper Position
                       </button>
                     </div>
@@ -676,23 +907,28 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">Closed History ({closedTrades.length})</div>
+              <div className="card-title">
+                <span>Closed Trade History ({closedTrades.length})</span>
+                <span className="kpi-label">Tap for audit timeline</span>
+              </div>
               {closedTrades.length === 0 ? (
                 <div className="kpi-label">No closed trades yet.</div>
               ) : (
-                closedTrades.map((t) => (
-                  <div key={t.order_id} className="kpi-box" style={{ marginBottom: 8 }}>
-                    <div className="row">
-                      <strong>{t.symbol} ({t.status})</strong>
-                      <span className={t.net_pnl >= 0 ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-                        ₹{t.net_pnl.toFixed(2)}
-                      </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {closedTrades.map((t) => (
+                    <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
+                      <div className="row">
+                        <strong>{t.symbol} ({t.status})</strong>
+                        <span className={`tabular ${t.net_pnl >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+                          ₹{t.net_pnl.toFixed(2)}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--muted)" }} className="tabular">
+                        Gross ₹{t.gross_pnl.toFixed(2)} · Charges ₹{t.charges.toFixed(2)} · {t.strategy_name}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                      Gross ₹{t.gross_pnl.toFixed(2)} · Charges ₹{t.charges.toFixed(2)}
-                    </div>
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
             </div>
           </>
@@ -714,7 +950,7 @@ export default function App() {
             <div className="card">
               <div className="row" style={{ marginBottom: 8 }}>
                 <div className="card-title" style={{ margin: 0 }}>Central Supervisor (4 Agents)</div>
-                <span className="badge badge-live">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
+                <span className="badge badge-LIVE">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
                 {(supervisorOverview?.agents || []).map((ag: any) => (
@@ -725,7 +961,7 @@ export default function App() {
                         Cycles: {ag.cycles_run} · Signals: {ag.signals_generated} · Open: {ag.open_trades} · Err: {ag.error_count}
                       </div>
                     </div>
-                    <span className="badge">{ag.status}</span>
+                    <span className="badge badge-CACHED">{ag.status}</span>
                   </div>
                 ))}
               </div>
@@ -804,7 +1040,7 @@ export default function App() {
                     <div key={k} className="row kpi-box">
                       <span>{label}</span>
                       <button
-                        className={`btn btn-sm ${autonomy[k] ? "btn-primary" : "btn-secondary"}`}
+                        className={`btn btn-sm ${autonomy[k] ? "btn-green" : "btn-secondary"}`}
                         onClick={() => toggleControl(k, !autonomy[k])}
                       >
                         {autonomy[k] ? "ON" : "OFF"}
@@ -879,7 +1115,7 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">API & System Health</div>
+              <div className="card-title">API, Theme & System Health</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="API Base URL (blank = same origin)" />
                 <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key" />
@@ -897,7 +1133,7 @@ export default function App() {
                   DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
                 </div>
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                  On Android APK, enter your deployed HTTPS or LAN backend URL (e.g. https://your-app.replit.app) above.
+                  On Android APK, enter your deployed HTTPS or LAN backend URL above.
                 </div>
               </div>
             </div>
@@ -905,22 +1141,29 @@ export default function App() {
         )}
       </main>
 
+      <TradeDetailModal
+        detail={selectedTradeDetail}
+        loading={loadingTradeDetail}
+        onClose={() => {
+          setSelectedTradeDetail(null);
+          setLoadingTradeDetail(false);
+        }}
+      />
+
       <nav className="bottom-nav">
-        <button className={`nav-btn ${tab === "radar" ? "active" : ""}`} onClick={() => setTab("radar")}>
-          <Activity size={19} /> Radar
-        </button>
-        <button className={`nav-btn ${tab === "options" ? "active" : ""}`} onClick={() => setTab("options")}>
-          <BarChart3 size={19} /> Options
-        </button>
-        <button className={`nav-btn ${tab === "trades" ? "active" : ""}`} onClick={() => setTab("trades")}>
-          <Briefcase size={19} /> Trades
-        </button>
-        <button className={`nav-btn ${tab === "brain" ? "active" : ""}`} onClick={() => { setTab("brain"); loadBrainAndControl(); }}>
-          <Brain size={19} /> AI Brain
-        </button>
-        <button className={`nav-btn ${tab === "control" ? "active" : ""}`} onClick={() => { setTab("control"); loadBrainAndControl(); }}>
-          <Sliders size={19} /> Control
-        </button>
+        {NAV_ITEMS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            className={`nav-btn ${tab === id ? "active" : ""}`}
+            onClick={() => {
+              setTab(id);
+              if (id === "intel") loadIntelligence();
+              if (id === "brain" || id === "control") loadBrainAndControl();
+            }}
+          >
+            <Icon size={18} /> {label}
+          </button>
+        ))}
       </nav>
     </>
   );

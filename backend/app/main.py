@@ -21,7 +21,8 @@ from app.config import APP_VERSION, RISK_POLICY
 from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
-from app.strategies.indicators import atr, ema, rsi
+from app.intelligence.market_intelligence import MarketIntelligenceEngine
+from app.strategies.indicators import atr, ema, rsi, vwap
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 from app.strategies.options_engine import run_options_safety_suite
@@ -54,6 +55,7 @@ _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
+_intelligence = MarketIntelligenceEngine()
 _last_options_safety: Optional[Dict[str, Any]] = None
 _audit_logs: List[Dict[str, Any]] = []
 
@@ -114,6 +116,13 @@ class JournalRequest(BaseModel):
 
 class SettingsRequest(BaseModel):
     settings: Dict[str, Any]
+
+
+class FiiDiiRequest(BaseModel):
+    fii_net_cr: float
+    dii_net_cr: float
+    trade_date: str
+    source: str = "NSE_FII_DII_INGEST"
 
 
 @app.get("/api/health")
@@ -251,6 +260,7 @@ def market_history(symbol: str, interval: str = "15m", days: int = 10):
             "ema_21": round(ema(closes, 21), 2) if closes else 0.0,
             "rsi_14": round(rsi(closes, 14), 2) if len(closes) >= 15 else 50.0,
             "atr_14": round(atr(highs, lows, closes, 14), 2) if len(closes) >= 15 else 0.0,
+            "vwap": round(vwap(closes[-20:], [int(c.get("volume", 0)) for c in candles[-20:]]), 2) if closes else 0.0,
         },
     }
 
@@ -348,6 +358,16 @@ def execute_paper_trade(req: PaperTradeRequest):
     quote = _failover.get_quote(sym, allow_demo_preview=True)
     entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
 
+    hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+    sym_intel = _intelligence.analyze_symbol_microstructure(
+        sym, quote, hist.get("candles") or [], data_status=hist.get("data_status", quote.status.value), now_ist=now
+    )
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    vix_intel = _intelligence.analyze_india_vix(vix_q, now)
+    fii_intel = _intelligence.analyze_fii_dii(now)
+    risk_unit = max(0.01, abs(entry_px - req.stop_loss))
+    target_2 = round(entry_px + 3.0 * risk_unit if req.side == "BUY" else entry_px - 3.0 * risk_unit, 2)
+
     prop = TradeProposal(
         proposal_id=req.proposal_id or f"PWA-{sym}-{now.strftime('%Y%m%d%H%M%S%f')}",
         symbol=sym,
@@ -357,9 +377,18 @@ def execute_paper_trade(req: PaperTradeRequest):
         entry_price=entry_px,
         stop_loss=req.stop_loss,
         target_price=req.target_price,
+        target_2=target_2,
         proposed_risk=req.proposed_risk,
         market_regime=MarketRegime.STRONG_BULLISH if req.side == "BUY" else MarketRegime.STRONG_BEARISH,
         reasoning=req.reasoning,
+        trade_context={
+            "indicators": sym_intel.get("indicators") or {},
+            "intelligence": {
+                "symbol_microstructure": sym_intel,
+                "india_vix": vix_intel,
+                "fii_dii": fii_intel,
+            },
+        },
     )
     is_trading_day, _ = is_nse_trading_day(now)
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
@@ -410,6 +439,65 @@ def portfolio_summary():
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
     quotes = _failover.get_quotes(syms, allow_demo_preview=True)
     return _orchestrator.get_portfolio_summary(quotes)
+
+
+@app.get("/api/portfolio/analytics", dependencies=[Depends(verify_api_key)])
+def portfolio_analytics():
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
+    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    return _orchestrator.get_portfolio_analytics(quotes, now_ist=datetime.now(IST))
+
+
+@app.get("/api/trades/{order_id}/detail", dependencies=[Depends(verify_api_key)])
+def trade_detail(order_id: str):
+    trade = _ledger.get_trade(order_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=True) if trade["status"] == "OPEN" else None
+    detail = _orchestrator.get_trade_detail(order_id, current_quote=q)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    return detail
+
+
+@app.get("/api/intelligence/overview", dependencies=[Depends(verify_api_key)])
+def intelligence_overview():
+    now = datetime.now(IST)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    candles_map: Dict[str, Dict[str, Any]] = {}
+    for sym in DEFAULT_UNIVERSE:
+        if sym == "INDIAVIX":
+            continue
+        candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
+    nifty_candles = (candles_map.get("NIFTY") or {}).get("candles") or []
+    nifty_chg = 0.0
+    if len(nifty_candles) >= 2 and float(nifty_candles[0].get("close") or 0) > 0:
+        base_px = float(nifty_candles[0]["close"])
+        cur_px = quotes["NIFTY"].ltp if ("NIFTY" in quotes and quotes["NIFTY"].ltp > 0) else float(nifty_candles[-1]["close"])
+        nifty_chg = ((cur_px - base_px) / base_px) * 100.0
+    oc_raw = _failover.get_option_chain("NIFTY")
+    return _intelligence.build_overview(quotes, candles_map, nifty_chg, option_chain_raw=oc_raw, now_ist=now)
+
+
+@app.get("/api/intelligence/symbol/{symbol}", dependencies=[Depends(verify_api_key)])
+def intelligence_symbol(symbol: str):
+    sym = symbol.upper()
+    q = _failover.get_quote(sym, allow_demo_preview=True)
+    hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+    return _intelligence.analyze_symbol_microstructure(
+        sym, q, hist.get("candles") or [], data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
+    )
+
+
+@app.post("/api/intelligence/fii-dii", dependencies=[Depends(verify_api_key)])
+def ingest_fii_dii(req: FiiDiiRequest):
+    return _intelligence.set_fii_dii_snapshot(
+        fii_net_cr=req.fii_net_cr,
+        dii_net_cr=req.dii_net_cr,
+        trade_date=req.trade_date,
+        source=req.source,
+    )
 
 
 @app.get("/api/journal", dependencies=[Depends(verify_api_key)])
