@@ -118,14 +118,30 @@ class AutonomousOrchestrator:
         return True
 
     def check_fail_safes(self) -> Optional[str]:
+        if not self.ledger.check_health():
+            return "Database unavailable."
+        # Sync durable cross-process emergency stop & autonomy control state
+        es_state = self.ledger.load_state("emergency_stop_state")
+        if isinstance(es_state, dict):
+            if es_state.get("active"):
+                self.risk.trigger_emergency_stop(str(es_state.get("reason") or "Emergency stop active"))
+            elif self.risk.emergency_stop_active:
+                self.risk.clear_emergency_stop()
+        saved_ctrl = self.ledger.load_state("autonomy_control")
+        if isinstance(saved_ctrl, dict):
+            if "emergency_pause" in saved_ctrl:
+                self.control.emergency_pause = bool(saved_ctrl["emergency_pause"])
+            if "master_autonomous_mode" in saved_ctrl:
+                self.control.master_autonomous_mode = bool(saved_ctrl["master_autonomous_mode"])
+
+        if self.risk.emergency_stop_active:
+            return f"Emergency stop active: {self.risk.emergency_stop_reason or 'User triggered'}"
         if self.control.emergency_pause or not self.control.master_autonomous_mode:
             return "Autonomy paused or disabled."
         if RISK_POLICY.EXECUTION_MODE != "PAPER_ONLY":
             return "Execution mode cannot be verified as PAPER_ONLY."
         if not self.control.provider_connected:
             return "Market data provider disconnected."
-        if not self.ledger.check_health():
-            return "Database unavailable."
         if not self.control.instrument_master_valid:
             return "Instrument master invalid."
         if not self.control.reconciled_after_restart:
@@ -350,6 +366,7 @@ class AutonomousOrchestrator:
     ) -> Dict:
         self.control.last_scan_at = now_ist.isoformat()
         self.control.current_agent_state = "SCANNING"
+        self.last_specialist_packets = {}
 
         # 1. Monitor open positions & deterministic exits FIRST (independent of AI)
         exits_executed = self._monitor_open_positions(now_ist, quotes)
@@ -724,8 +741,12 @@ class AutonomousOrchestrator:
             "timeline": timeline,
         }
 
-    def get_portfolio_summary(self, quotes: Optional[Dict[str, MarketDataRecord]] = None) -> Dict[str, Any]:
-        trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+    def get_portfolio_summary(
+        self,
+        quotes: Optional[Dict[str, MarketDataRecord]] = None,
+        trades_snapshot: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        trades = trades_snapshot if trades_snapshot is not None else (self.ledger.get_all_trades() if self.ledger.check_health() else [])
         open_trades = [t for t in trades if t["status"] == "OPEN"]
         closed_trades = [t for t in trades if t["status"] != "OPEN"]
 
@@ -774,8 +795,8 @@ class AutonomousOrchestrator:
     ) -> Dict[str, Any]:
         """Computes comprehensive portfolio performance metrics, drawdown, equity curve, and segment/strategy breakdowns."""
         now = (now_ist or datetime.now(IST)).astimezone(IST)
-        base = self.get_portfolio_summary(quotes)
         trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+        base = self.get_portfolio_summary(quotes, trades_snapshot=trades)
         closed_trades = [t for t in trades if t["status"] != "OPEN"]
 
         today_str = now.strftime("%Y-%m-%d")

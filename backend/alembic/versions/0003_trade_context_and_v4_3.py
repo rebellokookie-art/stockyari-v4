@@ -15,8 +15,14 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.add_column("ledger_trades", sa.Column("target_2", sa.Float(), nullable=True))
-    op.add_column("ledger_trades", sa.Column("trade_context_json", sa.Text(), nullable=True, server_default="{}"))
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    if insp.has_table("ledger_trades"):
+        cols = {c["name"] for c in insp.get_columns("ledger_trades")}
+        if "target_2" not in cols:
+            op.add_column("ledger_trades", sa.Column("target_2", sa.Float(), nullable=True))
+        if "trade_context_json" not in cols:
+            op.add_column("ledger_trades", sa.Column("trade_context_json", sa.Text(), nullable=True, server_default="{}"))
 
 
 def downgrade() -> None:

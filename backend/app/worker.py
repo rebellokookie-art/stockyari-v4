@@ -264,12 +264,23 @@ def run_single_worker_tick(
     is_trading_day, cal_reason = is_nse_trading_day(now)
     effective_holiday = is_holiday or (not is_trading_day)
 
-    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()] if orchestrator.ledger.check_health() else []
+    priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
+    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=True, batch_size=50)
+
+    # Run deterministic open-position stop-loss / target monitoring FIRST before full discovery scan
+    priority_exits: List[str] = []
+    if is_nse_market_hours(now) and not effective_holiday and open_syms:
+        priority_exits = orchestrator._monitor_open_positions(now, priority_quotes)
+
     dynamic_syms = failover.get_active_universe(limit=500)
     if not dynamic_syms:
         dynamic_syms = list(DEFAULT_UNIVERSE)
-    scan_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms, *dynamic_syms]))
-    quotes = failover.get_quotes_batch(scan_syms, allow_demo_preview=True, batch_size=50)
+    remaining_scan_syms = [s for s in dynamic_syms if s not in priority_quotes][:60]
+    quotes = dict(priority_quotes)
+    if remaining_scan_syms:
+        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=True, batch_size=50))
+    scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
         orchestrator.control.instrument_master_valid = failover.instrument_master.has_instruments()
     any_live = any(q.status in (DataStatus.LIVE, DataStatus.DELAYED) for q in quotes.values())
@@ -306,6 +317,8 @@ def run_single_worker_tick(
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
         )
         cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
+        if priority_exits:
+            cycle_res["exits"] = list(dict.fromkeys([*priority_exits, *(cycle_res.get("exits") or [])]))
         summary["cycle"] = cycle_res
         summary["specialist_packets_evaluated"] = len(orchestrator.last_specialist_packets)
     else:

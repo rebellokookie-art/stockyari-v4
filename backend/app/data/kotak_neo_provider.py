@@ -295,23 +295,35 @@ class KotakNeoMarketDataProvider:
                 {"instrument_token": meta["instrument_token"], "exchange_segment": meta["exchange_segment"]}
                 for _, meta in chunk
             ]
-            token_to_sym = {meta["instrument_token"]: sym for sym, meta in chunk}
+            seg_tok_to_sym = {(meta["exchange_segment"], meta["instrument_token"]): sym for sym, meta in chunk}
+            tok_counts: Dict[str, int] = {}
+            tok_to_sym: Dict[str, str] = {}
+            for sym, meta in chunk:
+                t = meta["instrument_token"]
+                tok_counts[t] = tok_counts.get(t, 0) + 1
+                tok_to_sym[t] = sym
             try:
                 resp = self.client.quotes(instrument_tokens=tokens_payload, quote_type="all")
+                resp_now = datetime.now(IST)
                 data_list = resp.get("data") if isinstance(resp, dict) else resp
                 if not isinstance(data_list, list):
                     raise ValueError("Invalid batch quote response from Kotak Neo")
                 matched_syms = set()
                 for row_idx, row in enumerate(data_list):
                     tok = str(row.get("instrument_token") or row.get("exchange_token") or row.get("pSymbol") or "")
-                    sym = token_to_sym.get(tok) or (chunk[row_idx][0] if row_idx < len(chunk) and len(data_list) == len(chunk) else None)
+                    seg = str(row.get("exchange_segment") or row.get("eSeg") or "")
+                    sym = seg_tok_to_sym.get((seg, tok)) if (seg and tok) else None
+                    if not sym and tok and tok_counts.get(tok, 0) == 1:
+                        sym = tok_to_sym.get(tok)
+                    if not sym and row_idx < len(chunk) and len(data_list) == len(chunk) and tok_counts.get(tok, 0) <= 1:
+                        sym = chunk[row_idx][0]
                     if not sym:
                         continue
                     try:
-                        results[sym] = self._parse_quote_row(sym, row, now)
+                        results[sym] = self._parse_quote_row(sym, row, resp_now)
                         matched_syms.add(sym)
                     except Exception:
-                        results[sym] = self._cached_or_unavailable(sym, now)
+                        results[sym] = self._cached_or_unavailable(sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
                         results[sym] = self._cached_or_unavailable(sym, now)

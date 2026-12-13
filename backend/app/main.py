@@ -161,8 +161,8 @@ class FiiDiiRequest(BaseModel):
 
 
 @app.get("/api/health/brokers", dependencies=[Depends(verify_api_key)])
-def health_brokers(attempt_login: bool = False):
-    return run_broker_diagnostics(_failover, attempt_kotak_login=attempt_login)
+def health_brokers():
+    return run_broker_diagnostics(_failover, attempt_kotak_login=False)
 
 
 @app.get("/api/health/system", dependencies=[Depends(verify_api_key)])
@@ -230,9 +230,11 @@ def autonomy_status():
 
 @app.post("/api/autonomy/control", dependencies=[Depends(verify_api_key)])
 def update_autonomy_control(payload: ControlUpdate):
+    from dataclasses import asdict
     updates = payload.model_dump(exclude_none=True)
     for field, val in updates.items():
         setattr(_orchestrator.control, field, val)
+    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
     _ledger.append_audit_log("CONTROL_UPDATE", updates)
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "CONTROL_UPDATE", "details": updates})
     return _orchestrator.get_control_center_status()
@@ -240,7 +242,9 @@ def update_autonomy_control(payload: ControlUpdate):
 
 @app.post("/api/autonomy/pause", dependencies=[Depends(verify_api_key)])
 def emergency_pause():
+    from dataclasses import asdict
     _orchestrator.control.emergency_pause = True
+    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
     _ledger.append_audit_log("EMERGENCY_PAUSE", {})
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "EMERGENCY_PAUSE"})
     return _orchestrator.get_control_center_status()
@@ -393,7 +397,11 @@ def run_scanner(
         offset=offset,
     )
     if not universe_syms:
-        universe_syms = list(DEFAULT_UNIVERSE)
+        has_filters = bool(exchange or sector or fo_only or offset > 0)
+        stats = _failover.instrument_master.get_stats() if _failover.instrument_master else {}
+        catalog_populated = int(stats.get("total_active", 0)) > 0
+        if not has_filters and not catalog_populated:
+            universe_syms = list(DEFAULT_UNIVERSE)
     quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=True, batch_size=50)
     setups = []
     for sym, q in quotes.items():
@@ -592,12 +600,16 @@ def intelligence_symbol(symbol: str):
 
 @app.post("/api/intelligence/fii-dii", dependencies=[Depends(verify_api_key)])
 def ingest_fii_dii(req: FiiDiiRequest):
-    _ledger.upsert_fii_dii_history(
+    if not _ledger.check_health():
+        raise HTTPException(status_code=503, detail="Database unavailable; FII/DII record could not be persisted.")
+    persisted = _ledger.upsert_fii_dii_history(
         trade_date=req.trade_date,
         fii_cash_net=req.fii_net_cr,
         dii_cash_net=req.dii_net_cr,
         raw_source=req.source,
     )
+    if not persisted:
+        raise HTTPException(status_code=503, detail="Failed to persist FII/DII record.")
     return _intelligence.set_fii_dii_snapshot(
         fii_net_cr=req.fii_net_cr,
         dii_net_cr=req.dii_net_cr,
@@ -1006,7 +1018,7 @@ class BacktestRequest(BaseModel):
     symbol: str = "NIFTY"
     interval: str = "15m"
     days: int = 30
-    walk_forward_folds: int = 3
+    walk_forward_folds: int = Field(default=3, ge=1, le=10)
 
 
 @app.post("/api/backtest/run", dependencies=[Depends(verify_api_key)])
@@ -1014,11 +1026,19 @@ def run_backtest(req: BacktestRequest):
     sym = req.symbol.strip().upper()
     hist = _failover.get_historical_candles(sym, interval=req.interval, days=req.days)
     candles = hist.get("candles") or []
-    vmode = "REAL_MARKET_DATA" if hist.get("data_status") in ("LIVE", "DELAYED", "CACHED") else "SYNTHETIC_TEST_ONLY"
+    returned_interval = hist.get("interval", req.interval)
+    interval_matches = (returned_interval == req.interval)
+    vmode = (
+        "REAL_MARKET_DATA"
+        if (hist.get("data_status") in ("LIVE", "DELAYED", "CACHED") and interval_matches)
+        else "SYNTHETIC_TEST_ONLY"
+    )
     bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
     wf = _backtest_engine.run_walk_forward(sym, candles, folds=req.walk_forward_folds)
     return {
         "symbol": sym,
+        "requested_interval": req.interval,
+        "returned_interval": returned_interval,
         "data_status": hist.get("data_status", "UNKNOWN"),
         "provider": hist.get("provider", "UNKNOWN"),
         "backtest": bt.to_dict(),
@@ -1035,7 +1055,7 @@ def learning_report(period: str = "weekly"):
 @app.post("/api/risk/emergency-stop", dependencies=[Depends(verify_api_key)])
 def trigger_emergency_stop(reason: str = "User triggered emergency stop"):
     _orchestrator.risk.trigger_emergency_stop(reason)
-    _orchestrator.control.emergency_pause = True
+    _ledger.save_state("emergency_stop_state", {"active": True, "reason": reason})
     _ledger.append_audit_log("EMERGENCY_STOP", {"reason": reason})
     return {"emergency_stop_active": True, "reason": reason}
 
@@ -1043,9 +1063,9 @@ def trigger_emergency_stop(reason: str = "User triggered emergency stop"):
 @app.post("/api/risk/clear-emergency-stop", dependencies=[Depends(verify_api_key)])
 def clear_emergency_stop():
     _orchestrator.risk.clear_emergency_stop()
-    _orchestrator.control.emergency_pause = False
+    _ledger.save_state("emergency_stop_state", {"active": False, "reason": ""})
     _ledger.append_audit_log("EMERGENCY_STOP_CLEARED", {})
-    return {"emergency_stop_active": False}
+    return {"emergency_stop_active": False, "autonomy_paused": bool(_orchestrator.control.emergency_pause)}
 
 
 @app.websocket("/ws/quotes")

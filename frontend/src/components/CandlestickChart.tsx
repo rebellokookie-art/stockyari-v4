@@ -23,8 +23,10 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, o
   const [showEma, setShowEma] = useState(true);
 
   const slice = useMemo(() => candles.slice(-50), [candles]);
-  const ema9 = useMemo(() => calcEmaSeries(slice.map((c) => c.close), 9), [slice]);
-  const ema21 = useMemo(() => calcEmaSeries(slice.map((c) => c.close), 21), [slice]);
+  const fullEma9 = useMemo(() => calcEmaSeries(candles.map((c) => c.close), 9), [candles]);
+  const fullEma21 = useMemo(() => calcEmaSeries(candles.map((c) => c.close), 21), [candles]);
+  const ema9 = useMemo(() => fullEma9.slice(-slice.length), [fullEma9, slice.length]);
+  const ema21 = useMemo(() => fullEma21.slice(-slice.length), [fullEma21, slice.length]);
 
   if (!slice.length) {
     return <div className="kpi-label">No candle data available for {symbol}.</div>;

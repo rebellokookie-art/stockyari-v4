@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -80,6 +80,9 @@ export default function App() {
   const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
   const [selectedTradeDetail, setSelectedTradeDetail] = useState<TradeDetail | null>(null);
   const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
+  const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
+  const chartReqRef = useRef(0);
+  const tradeDetailReqRef = useRef(0);
 
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
   const [brain, setBrain] = useState<any>(null);
@@ -138,11 +141,14 @@ export default function App() {
   }
 
   async function loadChart(sym: string, iv: string = chartInterval) {
+    const reqId = ++chartReqRef.current;
     try {
-      const res = await apiFetch<{ candles: Candle[]; data_status?: DataLabel; indicators: Record<string, number> }>(
+      const res = await apiFetch<{ candles: Candle[]; interval?: string; data_status?: DataLabel; indicators: Record<string, number> }>(
         `/api/market/history/${sym}?interval=${iv}&days=${iv === "1d" ? 60 : 10}`
       );
+      if (reqId !== chartReqRef.current) return;
       setCandles(res.candles);
+      setChartReturnedInterval(res.interval || iv);
       if (res.data_status) setChartDataStatus(res.data_status);
       setIndicators(res.indicators);
     } catch {
@@ -153,16 +159,22 @@ export default function App() {
   async function loadIntelligence() {
     setLoadingIntel(true);
     try {
-      const [res, fii, news] = await Promise.all([
+      const [ovRes, fiiRes, newsRes] = await Promise.allSettled([
         apiFetch<IntelligenceOverview>("/api/intelligence/overview"),
-        apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30").catch(() => null),
-        apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30").catch(() => ({ items: [] })),
+        apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30"),
+        apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30"),
       ]);
-      setIntel(res);
-      if (fii) setFiiHistory(fii);
-      setNewsItems(news.items || []);
-    } catch (e: any) {
-      notify(`Intelligence error: ${e.message}`);
+      if (ovRes.status === "fulfilled") {
+        setIntel(ovRes.value);
+      } else {
+        notify(`Intelligence overview error: ${ovRes.reason?.message || "Failed"}`);
+      }
+      if (fiiRes.status === "fulfilled" && fiiRes.value) {
+        setFiiHistory(fiiRes.value);
+      }
+      if (newsRes.status === "fulfilled") {
+        setNewsItems(newsRes.value.items || []);
+      }
     } finally {
       setLoadingIntel(false);
     }
@@ -225,15 +237,20 @@ export default function App() {
   }
 
   async function openTradeDetail(orderId: string) {
+    const reqId = ++tradeDetailReqRef.current;
     setLoadingTradeDetail(true);
     setSelectedTradeDetail(null);
     try {
       const detail = await apiFetch<TradeDetail>(`/api/trades/${orderId}/detail`);
+      if (reqId !== tradeDetailReqRef.current) return;
       setSelectedTradeDetail(detail);
     } catch (e: any) {
+      if (reqId !== tradeDetailReqRef.current) return;
       notify(`Trade detail error: ${e.message}`);
     } finally {
-      setLoadingTradeDetail(false);
+      if (reqId === tradeDetailReqRef.current) {
+        setLoadingTradeDetail(false);
+      }
     }
   }
 
@@ -556,7 +573,7 @@ export default function App() {
               <CandlestickChart
                 candles={candles}
                 symbol={chartSym}
-                interval={chartInterval}
+                interval={chartReturnedInterval || chartInterval}
                 onIntervalChange={setChartInterval}
               />
               <div className="grid-3" style={{ marginTop: 10 }}>

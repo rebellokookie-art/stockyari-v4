@@ -87,8 +87,9 @@ class UpstoxMarketDataProvider:
             return None, False
         if sym in CORE_INDEX_FALLBACK:
             return CORE_INDEX_FALLBACK[sym], True
-        if self.instrument_master is None and sym == "RELIANCE":
-            return "NSE_EQ|INE002A01018", True
+        if (self.instrument_master is None or not self.instrument_master.has_instruments()) and sym in ("RELIANCE", "TCS"):
+            fallback_eq = {"RELIANCE": "NSE_EQ|INE002A01018", "TCS": "NSE_EQ|INE467B01029"}
+            return fallback_eq[sym], True
         return None, False
 
     def _record_failure(self, reason: str) -> None:
@@ -218,24 +219,28 @@ class UpstoxMarketDataProvider:
                 payload = resp.json()
                 if payload.get("status") != "success":
                     raise ValueError(f"Upstox batch status={payload.get('status')}")
+                resp_now = datetime.now(IST)
                 data_map = payload.get("data", {})
                 matched_syms = set()
                 for resp_key, quote_obj in data_map.items():
                     tok = str(quote_obj.get("instrument_token") or resp_key)
                     sym = key_to_sym.get(tok) or key_to_sym.get(resp_key)
                     if not sym:
-                        # Upstox sometimes returns NSE_EQ:RELIANCE as key while instrument_token is NSE_EQ|ISIN
+                        resp_parts = resp_key.upper().split(":")
+                        resp_exch = resp_parts[0] if len(resp_parts) > 1 else ""
+                        resp_sym = resp_parts[-1]
                         for ikey, sname in key_to_sym.items():
-                            if sname in resp_key.upper() or ikey == tok:
+                            ikey_exch = ikey.split("|")[0].upper() if "|" in ikey else ""
+                            if ikey == tok or (sname == resp_sym and (not resp_exch or not ikey_exch or ikey_exch == resp_exch)):
                                 sym = sname
                                 break
                     if not sym:
                         continue
                     try:
-                        results[sym] = self._parse_quote_obj(sym, quote_obj, now)
+                        results[sym] = self._parse_quote_obj(sym, quote_obj, resp_now)
                         matched_syms.add(sym)
                     except Exception:
-                        results[sym] = self._cached_or_unavailable(sym, now)
+                        results[sym] = self._cached_or_unavailable(sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
                         results[sym] = self._cached_or_unavailable(sym, now)

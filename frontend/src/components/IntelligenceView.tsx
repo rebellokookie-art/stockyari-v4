@@ -24,21 +24,40 @@ export const IntelligenceView: React.FC<Props> = ({
   const [fiiWindow, setFiiWindow] = useState<"7d" | "30d">("7d");
   const [newsSymbolFilter, setNewsSymbolFilter] = useState<string>("");
 
-  if (loading && !intel) {
-    return <div className="card">Loading market intelligence, VIX, breadth, and order-flow...</div>;
-  }
+
 
   if (!intel) {
     return (
-      <div className="card">
-        <div className="card-title">Market Intelligence</div>
-        <div className="kpi-label" style={{ marginBottom: 10 }}>
-          Intelligence data not loaded yet.
+      <>
+        <MultiAgentExplorer />
+        <div className="card">
+          <div className="card-title">Market Intelligence</div>
+          <div className="kpi-label" style={{ marginBottom: 10 }}>
+            {loading ? "Loading market intelligence, VIX, breadth, and order-flow..." : "Intelligence overview unavailable right now."}
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button className="btn btn-primary btn-sm" onClick={onRefresh} disabled={loading}>
+              {loading ? "Loading..." : "Retry Intelligence"}
+            </button>
+            <button className="btn btn-secondary btn-sm" onClick={onCollectFiiDii}>
+              Collect NSE FII/DII
+            </button>
+            <button className="btn btn-secondary btn-sm" onClick={onRefreshNews}>
+              Refresh News
+            </button>
+          </div>
         </div>
-        <button className="btn btn-primary btn-sm" onClick={onRefresh}>
-          Load Intelligence
-        </button>
-      </div>
+        {newsItems.length > 0 && (
+          <div className="card">
+            <div className="card-title">Live Market News ({newsItems.length})</div>
+            {newsItems.slice(0, 8).map((n, idx) => (
+              <div key={n.announcement_id || idx} className="kpi-box" style={{ marginBottom: 6 }}>
+                <strong>{n.symbol}</strong> · {n.headline}
+              </div>
+            ))}
+          </div>
+        )}
+      </>
     );
   }
 
@@ -233,13 +252,13 @@ export const IntelligenceView: React.FC<Props> = ({
                 <span className="kpi-label">Conf {m.confidence}%</span>
               </div>
               <div style={{ fontSize: 12, marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap" }}>
-                <span>Breakout: <strong>{m.breakout.state}</strong></span>
-                <span>RVOL: <strong>{m.volume_analysis.rvol}x</strong></span>
-                <span>Flow: <strong>{m.order_flow.pressure}</strong></span>
-                {(m.order_flow as any).bid_ask_imbalance_ratio != null && (
+                <span>Breakout: <strong>{m.breakout?.state ?? "UNAVAILABLE"}</strong></span>
+                <span>RVOL: <strong>{m.volume_analysis?.rvol ?? "--"}x</strong></span>
+                <span>Flow: <strong>{m.order_flow?.pressure ?? "UNAVAILABLE"}</strong></span>
+                {(m.order_flow as any)?.bid_ask_imbalance_ratio != null && (
                   <span>Bid/Ask: <strong>{(m.order_flow as any).bid_ask_imbalance_ratio}x</strong></span>
                 )}
-                {(m.order_flow as any).vwap_deviation_pct != null && (
+                {(m.order_flow as any)?.vwap_deviation_pct != null && (
                   <span>VWAP Dev: <strong>{(m.order_flow as any).vwap_deviation_pct}%</strong></span>
                 )}
               </div>

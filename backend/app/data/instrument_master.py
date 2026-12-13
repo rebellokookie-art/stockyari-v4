@@ -573,7 +573,26 @@ class InstrumentMasterService:
                 for idx in range(0, len(to_insert), 1000):
                     session.bulk_save_objects(to_insert[idx : idx + 1000])
 
-            if mark_missing_delisted and had_prior_records and seen_uids:
+            if raw_records and not seen_uids:
+                session.rollback()
+                return {
+                    "status": "FAILED",
+                    "provider": provider,
+                    "exchange_segment": seg_l,
+                    "total_parsed": len(raw_records),
+                    "inserted": 0,
+                    "updated": 0,
+                    "newly_listed": 0,
+                    "delisted": 0,
+                    "invalid_skipped": invalid_skipped,
+                    "deduplicated": dedup_count,
+                    "error": "All rows rejected by normalization; existing catalog preserved.",
+                    "synced_at": now_iso,
+                }
+
+            prior_active_count = sum(1 for r in existing_rows.values() if r.is_active)
+            snapshot_complete = (prior_active_count == 0) or (len(seen_uids) >= max(1, int(0.5 * prior_active_count)))
+            if mark_missing_delisted and had_prior_records and seen_uids and snapshot_complete:
                 for uid, row in existing_rows.items():
                     if uid not in seen_uids and row.is_active:
                         row.is_active = False
@@ -617,9 +636,9 @@ class InstrumentMasterService:
         """Dynamically mark has_fno=True ONLY on cash/index instruments with active non-expired F&O contracts."""
         today_str = (now_ist or _now_ist()).astimezone(IST).strftime("%Y-%m-%d")
         with self.SessionLocal() as session:
-            active_fno_underlyings = {
-                row[0]
-                for row in session.query(InstrumentModel.underlying_symbol)
+            active_fno_pairs = {
+                (row[0], row[1])
+                for row in session.query(InstrumentModel.exchange, InstrumentModel.underlying_symbol)
                 .filter(
                     InstrumentModel.is_active == True,  # noqa: E712
                     InstrumentModel.is_valid == True,  # noqa: E712
@@ -630,16 +649,21 @@ class InstrumentMasterService:
                 .all()
             }
             session.query(InstrumentModel).update({InstrumentModel.has_fno: False}, synchronize_session=False)
-            if active_fno_underlyings:
-                underlyings_list = list(active_fno_underlyings)
-                for idx in range(0, len(underlyings_list), 500):
-                    chunk = underlyings_list[idx : idx + 500]
-                    session.query(InstrumentModel).filter(
-                        InstrumentModel.underlying_symbol.in_(chunk),
-                        InstrumentModel.is_active == True,  # noqa: E712
-                    ).update({InstrumentModel.has_fno: True}, synchronize_session=False)
+            if active_fno_pairs:
+                by_exch: Dict[str, List[str]] = {}
+                for exch, u_sym in active_fno_pairs:
+                    by_exch.setdefault(exch, []).append(u_sym)
+                for exch, syms in by_exch.items():
+                    for idx in range(0, len(syms), 500):
+                        chunk = syms[idx : idx + 500]
+                        session.query(InstrumentModel).filter(
+                            InstrumentModel.exchange == exch,
+                            InstrumentModel.underlying_symbol.in_(chunk),
+                            InstrumentModel.instrument_type.in_(["EQ", "EQUITY", "IDX", "INDEX", "ETF"]),
+                            InstrumentModel.is_active == True,  # noqa: E712
+                        ).update({InstrumentModel.has_fno: True}, synchronize_session=False)
             session.commit()
-            return len(active_fno_underlyings)
+            return len(active_fno_pairs)
 
     # ------------------------------------------------------------------
     # Download & Sync from Kotak Neo (Primary) + Upstox (Backup)
@@ -678,7 +702,7 @@ class InstrumentMasterService:
         all_rows: List[Dict[str, Any]] = []
         for url in urls:
             if not self.kotak_limiter.acquire(timeout=5.0):
-                break
+                raise RuntimeError("Kotak Neo rate limit reached during multi-file segment download.")
             resp = self._http.get(url)
             resp.raise_for_status()
             text = resp.text

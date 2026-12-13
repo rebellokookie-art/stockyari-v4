@@ -248,45 +248,52 @@ class MarketDataFailoverManager:
 
     def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30, allow_demo_preview: bool = True) -> Dict[str, Any]:
         sym = symbol.upper()
+        cache_key = f"{sym}:{interval}:{days}"
         now = datetime.now(IST)
         if self.kotak.is_healthy():
             candles = self.kotak.get_historical_candles(sym, interval=interval, days=days)
             if candles:
                 res = {
                     "symbol": sym,
+                    "interval": interval,
                     "data_status": "LIVE",
                     "provider": self.kotak.provider_name(),
                     "last_updated_at": now.isoformat(),
                     "candles": candles,
                 }
-                self._hist_cache[sym] = res
+                self._hist_cache[cache_key] = res
                 return res
 
         if self.upstox.is_healthy():
-            upstox_interval = {"5m": "1minute", "15m": "30minute", "1d": "day"}.get(interval, "30minute")
-            candles = self.upstox.get_historical_candles(sym, interval=upstox_interval, days=days)
-            if candles:
-                res = {
-                    "symbol": sym,
-                    "data_status": "LIVE",
-                    "provider": self.upstox.provider_name(),
-                    "last_updated_at": now.isoformat(),
-                    "candles": candles,
-                }
-                self._hist_cache[sym] = res
-                return res
+            upstox_interval_map = {"1m": "1minute", "5m": "1minute", "15m": "30minute", "30m": "30minute", "1d": "day"}
+            upstox_interval = upstox_interval_map.get(interval)
+            if upstox_interval:
+                candles = self.upstox.get_historical_candles(sym, interval=upstox_interval, days=days)
+                if candles:
+                    returned_iv = interval if (interval == "1d" or (interval == "30m") or (interval == "1m")) else upstox_interval
+                    res = {
+                        "symbol": sym,
+                        "interval": returned_iv,
+                        "data_status": "LIVE",
+                        "provider": self.upstox.provider_name(),
+                        "last_updated_at": now.isoformat(),
+                        "candles": candles,
+                    }
+                    self._hist_cache[f"{sym}:{returned_iv}:{days}"] = res
+                    return res
 
-        if sym in self._hist_cache:
-            cached = dict(self._hist_cache[sym])
+        if cache_key in self._hist_cache:
+            cached = dict(self._hist_cache[cache_key])
             cached["data_status"] = "CACHED"
             return cached
 
         if allow_demo_preview and not self._any_broker_configured_or_healthy():
             base_price = self.demo.DEMO_PRICES.get(sym, 1500.0)
+            step_minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "1d": 1440}.get(interval, 15)
             candles = []
             price = base_price * 0.96
             for i in range(60):
-                ts = (now - timedelta(minutes=(60 - i) * 15)).isoformat()
+                ts = (now - timedelta(minutes=(60 - i) * step_minutes)).isoformat()
                 wave = math.sin(i / 4.5) * (base_price * 0.004) + (base_price * 0.0006)
                 o = round(price, 2)
                 c = round(price + wave, 2)
@@ -297,6 +304,7 @@ class MarketDataFailoverManager:
                 price = c
             return {
                 "symbol": sym,
+                "interval": interval,
                 "data_status": "DEMO_SAMPLE",
                 "provider": "DEMO_MODE_SIMULATOR",
                 "last_updated_at": now.isoformat(),
@@ -305,6 +313,7 @@ class MarketDataFailoverManager:
 
         return {
             "symbol": sym,
+            "interval": interval,
             "data_status": "UNAVAILABLE",
             "provider": "NONE",
             "last_updated_at": None,
@@ -388,6 +397,14 @@ class MarketDataFailoverManager:
 
         return {"symbol": sym, "spot": 0.0, "data_status": "UNAVAILABLE", "provider": "NONE", "chain": []}
 
+    def _safe_instrument_stats(self) -> Optional[Dict[str, Any]]:
+        if self.instrument_master is None:
+            return None
+        try:
+            return self.instrument_master.get_stats()
+        except Exception:
+            return {"error": "unavailable"}
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "active_provider": self.active_provider,
@@ -405,6 +422,6 @@ class MarketDataFailoverManager:
                 "healthy": self.upstox.is_healthy(),
                 "last_error": self.upstox.last_error,
             },
-            "instrument_master": self.instrument_master.get_stats() if self.instrument_master is not None else None,
+            "instrument_master": self._safe_instrument_stats(),
             "failover_events": self.failover_events[-10:],
         }

@@ -122,6 +122,8 @@ class BacktestEngine:
             v = int(float(r.get("volume") or r.get("Volume") or 0))
             if min(o, h, l, c) > 0:
                 out.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
+        if out and all(c["ts"] for c in out):
+            out.sort(key=lambda c: c["ts"])
         return out
 
     def run(
@@ -179,11 +181,16 @@ class BacktestEngine:
             next_bar = candles[i + 1]
             entry_open = float(next_bar["open"])
             side = Side(sel["side"])
+            raw_vol = next_bar.get("volume")
+            if raw_vol is None:
+                bar_vol = 50000 if validation_mode == "SYNTHETIC_TEST_ONLY" else 0
+            else:
+                bar_vol = int(raw_vol)
             sim = PaperExecutionGateway.compute_realistic_fill(
                 side=side,
                 ref_price=entry_open,
                 requested_qty=int(sel["recommended_qty"]),
-                bar_volume=int(next_bar.get("volume") or 50000),
+                bar_volume=bar_vol,
                 atr_pct=atr_v / max(1.0, entry_open),
             )
             if sim["status"] == "REJECTED" or sim["filled_qty"] <= 0:
@@ -309,6 +316,7 @@ class BacktestEngine:
     def run_walk_forward(self, symbol: str, candles: List[Dict[str, Any]], folds: int = 3, warmup_bars: int = 30) -> WalkForwardReport:
         """Evaluates unseen out-of-sample folds sequentially without look-ahead bias."""
         n = len(candles)
+        folds = min(max(1, int(folds)), 10)
         if n < (warmup_bars + 20) or folds < 1:
             return WalkForwardReport(symbol, folds, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
@@ -319,9 +327,9 @@ class BacktestEngine:
 
         for f_idx in range(folds):
             start = max(0, warmup_bars + f_idx * fold_size - warmup_bars)
-            end = min(n, warmup_bars + (f_idx + 1) * fold_size)
+            end = n if f_idx == folds - 1 else min(n, warmup_bars + (f_idx + 1) * fold_size)
             if end - start <= warmup_bars + 2:
-                continue
+                break
             res = self.run(symbol, candles[start:end], warmup_bars=warmup_bars)
             fold_results.append({
                 "fold": f_idx + 1,
