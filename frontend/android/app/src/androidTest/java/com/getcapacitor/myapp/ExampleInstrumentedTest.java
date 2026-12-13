@@ -21,6 +21,9 @@ public class ExampleInstrumentedTest {
         // Context of the app under test.
         Context appContext = InstrumentationRegistry.getInstrumentation().getTargetContext();
 
-        assertEquals("com.getcapacitor.app", appContext.getPackageName());
+        assertEquals("com.stockyari.v4", appContext.getPackageName());
+        try (java.io.InputStream index = appContext.getAssets().open("public/index.html")) {
+            assertTrue("Bundled trading terminal missing", index.read() != -1);
+        }
     }
 }

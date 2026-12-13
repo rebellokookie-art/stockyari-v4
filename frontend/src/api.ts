@@ -1,13 +1,20 @@
+import { backendOrigin } from "./market";
+
 export function getApiConfig() {
-  const envKey = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_STOCKYARI_API_KEY || "";
+  const saved = localStorage.getItem("stockyari_api_url") || "";
+  try {
+    backendOrigin(saved);
+  } catch {
+    return { apiUrl: "", apiKey: "" };
+  }
   return {
     apiUrl: (localStorage.getItem("stockyari_api_url") || "").replace(/\/$/, ""),
-    apiKey: localStorage.getItem("stockyari_api_key") || envKey,
+    apiKey: localStorage.getItem("stockyari_api_key") || "",
   };
 }
 
 export function saveApiConfig(apiUrl: string, apiKey: string) {
-  localStorage.setItem("stockyari_api_url", apiUrl.trim());
+  localStorage.setItem("stockyari_api_url", backendOrigin(apiUrl));
   localStorage.setItem("stockyari_api_key", apiKey.trim());
 }
 
