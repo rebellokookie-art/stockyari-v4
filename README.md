@@ -12,6 +12,13 @@ Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PA
   - Intraday/Options entry cutoff: **14:50 IST**; forced square-off: **15:00 IST** (Swing positions preserved).
   - Entry price validated within **2%** of live market quote.
 
+## Dynamic NSE & BSE Instrument Universe (No Hardcoded Stock Limit)
+- **Primary Source**: Kotak Neo `scrip_master` (`nse_cm`, `bse_cm`, `nse_fo`, `bse_fo`).
+- **Backup Source**: Upstox public/authenticated instrument master (`NSE.json.gz`, `BSE.json.gz`).
+- **Incremental Sync & Discovery**: Runs automatically on worker startup if empty and daily at **08:30 IST**, or manually via `POST /api/instruments/sync`. Tracks newly listed securities (`is_newly_listed`) and delisted/inactive instruments (`is_active=false`).
+- **Universal Search & Dynamic F&O**: `GET /api/instruments/search?q=...`, `GET /api/instruments/stats`, and `GET /api/instruments/fno/{underlying}` dynamically resolve equities, ETFs, indices, expiries, strikes, and lot sizes without assuming every stock has F&O.
+- **Full-Market Scanner**: `GET /api/scanner/run` supports `exchange`, `instrument_type`, `sector`, `min_price`, `max_price`, `min_volume`, `min_rvol`, `market_cap_tier`, `signal_type`, `has_fno_only`, and pagination with two-stage batching and liquidity prioritisation.
+
 ## Database Setup
 - **Local SQLite (default)**: Leave `DATABASE_URL` unset; `SQLITE_PATH=stockyari_v4_ledger.db` is created automatically on startup.
 - **Production PostgreSQL**:

@@ -8,6 +8,8 @@ export interface HealthStatus {
   db_healthy: boolean;
   data_provider: string;
   data_mode: DataLabel;
+  last_successful_update_at?: string | null;
+  instrument_universe?: InstrumentStats | null;
   combined_daily_risk_limit: number;
   daily_warning_threshold: number;
   swing_per_trade_risk_limit: number;
@@ -15,6 +17,36 @@ export interface HealthStatus {
     worker_name: string;
     status: string;
     last_heartbeat: string;
+  } | null;
+}
+
+export interface InstrumentItem {
+  instrument_uid: string;
+  exchange: string;
+  exchange_segment: string;
+  instrument_type: string;
+  trading_symbol: string;
+  underlying_symbol: string;
+  company_name: string;
+  isin?: string | null;
+  sector?: string | null;
+  has_fno: boolean;
+  lot_size: number;
+  is_active: boolean;
+  is_newly_listed?: boolean;
+}
+
+export interface InstrumentStats {
+  total_active: number;
+  delisted_inactive: number;
+  newly_listed: number;
+  fno_enabled_underlyings: number;
+  by_exchange_type: Record<string, Record<string, number>>;
+  last_sync?: {
+    provider: string;
+    exchange_segment: string;
+    status: string;
+    synced_at: string;
   } | null;
 }
 
@@ -27,6 +59,7 @@ export interface QuoteItem {
   ask?: number;
   volume?: number;
   exchange_timestamp: string;
+  last_updated_at?: string;
 }
 
 export interface Candle {
@@ -40,12 +73,17 @@ export interface Candle {
 
 export interface ScannerSetup {
   symbol: string;
+  exchange?: string;
+  instrument_type?: string;
+  sector?: string | null;
+  has_fno?: boolean;
   ltp: number;
   data_status: DataLabel;
   bias: "BULLISH" | "BEARISH";
   ema_9: number;
   ema_21: number;
   rsi_14: number;
+  signals?: string[];
   suggested_strategy: string;
   stop_loss: number;
   target_price: number;

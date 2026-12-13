@@ -3,8 +3,9 @@
 Priority order:
 1. Kotak Neo (Primary) -> LIVE / DELAYED
 2. Upstox (Secondary/Backup) -> LIVE / DELAYED
-3. Real CACHED quote from Kotak/Upstox (never silently replaced with SAMPLE)
-4. Explicit DEMO_SAMPLE (preview/UI only when no real/cached data exists, NEVER tradable) or UNAVAILABLE
+3. Real CACHED quote from Kotak/Upstox (never silently replaced with SAMPLE; preserves last_updated_at)
+4. UNAVAILABLE / INVALID when broker is configured or trading/scanning is requested;
+   explicit DEMO_SAMPLE ONLY when unconfigured and allow_demo_preview=True (NEVER tradable).
 """
 
 from __future__ import annotations
@@ -23,19 +24,7 @@ from app.models.schemas import DataStatus, MarketDataRecord
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.failover")
 
-DEFAULT_UNIVERSE = [
-    "NIFTY",
-    "BANKNIFTY",
-    "INDIAVIX",
-    "RELIANCE",
-    "TCS",
-    "HDFCBANK",
-    "INFY",
-    "ICICIBANK",
-    "SBIN",
-    "TATAMOTORS",
-    "TRENT",
-]
+CORE_BENCHMARK_SYMBOLS = ["NIFTY", "BANKNIFTY", "INDIAVIX"]
 
 
 class MarketDataFailoverManager:
@@ -44,15 +33,57 @@ class MarketDataFailoverManager:
         kotak: Optional[KotakNeoMarketDataProvider] = None,
         upstox: Optional[UpstoxMarketDataProvider] = None,
         demo: Optional[DemoMarketDataProvider] = None,
+        instrument_master: Optional[Any] = None,
     ):
         self.kotak = kotak or KotakNeoMarketDataProvider()
         self.upstox = upstox or UpstoxMarketDataProvider()
         self.demo = demo or DemoMarketDataProvider()
+        self.instrument_master = instrument_master
+        if instrument_master is not None:
+            self.kotak.set_instrument_master(instrument_master)
+            self.upstox.set_instrument_master(instrument_master)
         self.active_provider: str = "DEMO_MODE_SIMULATOR"
         self.active_data_status: str = "DEMO_SAMPLE"
+        self.last_successful_update_at: Optional[str] = None
         self.failover_events: List[Dict[str, str]] = []
         self._hist_cache: Dict[str, Dict[str, Any]] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
+
+    def set_instrument_master(self, instrument_master: Any) -> None:
+        self.instrument_master = instrument_master
+        self.kotak.set_instrument_master(instrument_master)
+        self.upstox.set_instrument_master(instrument_master)
+
+    def _any_broker_configured_or_healthy(self) -> bool:
+        return (
+            self.kotak.is_configured()
+            or self.kotak.is_healthy()
+            or self.upstox.is_configured()
+            or self.upstox.is_healthy()
+        )
+
+    def get_active_universe(
+        self,
+        exchange: Optional[str] = None,
+        instrument_types: Optional[List[str]] = None,
+        sector: Optional[str] = None,
+        market_cap_tier: Optional[str] = None,
+        has_fno_only: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> List[str]:
+        if self.instrument_master is not None and self.instrument_master.has_instruments():
+            rows = self.instrument_master.get_scan_universe(
+                exchange=exchange,
+                instrument_types=instrument_types,
+                sector=sector,
+                market_cap_tier=market_cap_tier,
+                has_fno_only=has_fno_only,
+                limit=limit,
+                offset=offset,
+            )
+            return [r["trading_symbol"] for r in rows]
+        return []
 
     def _record_failover(self, from_provider: str, to_provider: str, reason: str) -> None:
         evt = {
@@ -68,6 +99,7 @@ class MarketDataFailoverManager:
     def get_quote(self, symbol: str, allow_demo_preview: bool = True) -> MarketDataRecord:
         sym = symbol.upper()
         cached_candidates: List[MarketDataRecord] = []
+        invalid_seen = False
 
         # 1. Try Primary: Kotak Neo
         if self.kotak.is_healthy() or sym in self.kotak._cache:
@@ -75,10 +107,13 @@ class MarketDataFailoverManager:
             if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
                 self.active_provider = self.kotak.provider_name()
                 self.active_data_status = rec.status.value
+                self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                 return rec
             if rec.status == DataStatus.CACHED and rec.ltp > 0:
                 cached_candidates.append(rec)
-            if self.kotak.is_healthy():
+            if rec.status == DataStatus.INVALID:
+                invalid_seen = True
+            elif self.kotak.is_healthy():
                 self._record_failover(
                     self.kotak.provider_name(),
                     self.upstox.provider_name(),
@@ -91,47 +126,120 @@ class MarketDataFailoverManager:
             if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
                 self.active_provider = self.upstox.provider_name()
                 self.active_data_status = rec.status.value
+                self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                 return rec
             if rec.status == DataStatus.CACHED and rec.ltp > 0:
                 cached_candidates.append(rec)
-            if self.upstox.is_healthy():
+            if rec.status == DataStatus.INVALID:
+                invalid_seen = True
+            elif self.upstox.is_healthy():
                 self._record_failover(
                     self.upstox.provider_name(),
-                    "CACHED" if cached_candidates else "DEMO_SAMPLE",
+                    "CACHED" if cached_candidates else "UNAVAILABLE",
                     self.upstox.last_error or "Upstox quote unavailable",
                 )
 
         # 3. Preserve real CACHED data rather than silently replacing with sample data
         if cached_candidates:
-            newest = max(cached_candidates, key=lambda r: r.exchange_timestamp)
+            newest = max(cached_candidates, key=lambda r: r.last_updated_at or r.exchange_timestamp)
             self.active_provider = newest.source
             self.active_data_status = DataStatus.CACHED.value
+            if newest.last_updated_at:
+                self.last_successful_update_at = newest.last_updated_at.isoformat()
             return newest
 
-        # 4. Preview fallback (explicitly marked DEMO_SAMPLE / UNAVAILABLE; blocked by RiskEngine)
-        if allow_demo_preview:
+        now = datetime.now(IST)
+        if invalid_seen and self.instrument_master is not None and self.instrument_master.has_instruments():
+            return MarketDataRecord(sym, 0.0, "INSTRUMENT_MASTER", now, now, DataStatus.INVALID)
+
+        # 4. Missing broker data must NEVER silently become sample data when a broker is configured/healthy
+        if allow_demo_preview and not self._any_broker_configured_or_healthy():
             demo_rec = self.demo.get_quote(sym)
-            demo_rec.exchange_timestamp = datetime.now(IST)
-            demo_rec.received_timestamp = datetime.now(IST)
+            demo_rec.exchange_timestamp = now
+            demo_rec.received_timestamp = now
             self.active_provider = self.demo.provider_name()
             self.active_data_status = "DEMO_SAMPLE"
             return demo_rec
 
-        now = datetime.now(IST)
-        self.active_provider = "NONE"
+        self.active_provider = "NONE" if not self._any_broker_configured_or_healthy() else self.active_provider
         self.active_data_status = DataStatus.UNAVAILABLE.value
         return MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, DataStatus.UNAVAILABLE)
 
-    def get_quotes(self, symbols: Optional[List[str]] = None, allow_demo_preview: bool = True) -> Dict[str, MarketDataRecord]:
-        syms = symbols or DEFAULT_UNIVERSE
+    def get_quotes(self, symbols: Optional[List[str]] = None, allow_demo_preview: bool = False) -> Dict[str, MarketDataRecord]:
+        syms = symbols if symbols is not None else self.get_active_universe()
+        if not syms and allow_demo_preview and not self._any_broker_configured_or_healthy():
+            syms = list(CORE_BENCHMARK_SYMBOLS)
         return {s: self.get_quote(s, allow_demo_preview=allow_demo_preview) for s in syms}
 
-    def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30) -> Dict[str, Any]:
+    def get_quotes_batch(
+        self,
+        symbols: List[str],
+        allow_demo_preview: bool = False,
+        batch_size: int = 50,
+    ) -> Dict[str, MarketDataRecord]:
+        """Efficient batch quote retrieval across Kotak Neo -> Upstox -> CACHED -> UNAVAILABLE."""
+        if not symbols:
+            return {}
+        now = datetime.now(IST)
+        norm_syms = [s.strip().upper() for s in symbols if s and s.strip()]
+        results: Dict[str, MarketDataRecord] = {}
+        remaining = list(dict.fromkeys(norm_syms))
+
+        if self.kotak.is_healthy():
+            k_res = self.kotak.get_quotes_batch(remaining, batch_size=batch_size)
+            next_rem: List[str] = []
+            for sym in remaining:
+                rec = k_res.get(sym)
+                if rec and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+                    results[sym] = rec
+                    self.active_provider = self.kotak.provider_name()
+                    self.active_data_status = rec.status.value
+                    self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
+                else:
+                    if rec and rec.status == DataStatus.CACHED and rec.ltp > 0:
+                        results[sym] = rec
+                    next_rem.append(sym)
+            remaining = next_rem
+
+        if remaining and self.upstox.is_healthy():
+            u_res = self.upstox.get_quotes_batch(remaining, batch_size=max(batch_size, 100))
+            next_rem = []
+            for sym in remaining:
+                rec = u_res.get(sym)
+                if rec and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+                    results[sym] = rec
+                    self.active_provider = self.upstox.provider_name()
+                    self.active_data_status = rec.status.value
+                    self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
+                else:
+                    if rec and rec.status == DataStatus.CACHED and rec.ltp > 0 and sym not in results:
+                        results[sym] = rec
+                    next_rem.append(sym)
+            remaining = next_rem
+
+        for sym in remaining:
+            existing = results.get(sym)
+            if existing and existing.status in (DataStatus.LIVE, DataStatus.DELAYED):
+                continue
+            fresh = self.get_quote(sym, allow_demo_preview=allow_demo_preview)
+            if fresh.status in (DataStatus.LIVE, DataStatus.DELAYED) or not existing:
+                results[sym] = fresh
+
+        return results
+
+    def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30, allow_demo_preview: bool = True) -> Dict[str, Any]:
         sym = symbol.upper()
+        now = datetime.now(IST)
         if self.kotak.is_healthy():
             candles = self.kotak.get_historical_candles(sym, interval=interval, days=days)
             if candles:
-                res = {"symbol": sym, "data_status": "LIVE", "provider": self.kotak.provider_name(), "candles": candles}
+                res = {
+                    "symbol": sym,
+                    "data_status": "LIVE",
+                    "provider": self.kotak.provider_name(),
+                    "last_updated_at": now.isoformat(),
+                    "candles": candles,
+                }
                 self._hist_cache[sym] = res
                 return res
 
@@ -139,7 +247,13 @@ class MarketDataFailoverManager:
             upstox_interval = {"5m": "1minute", "15m": "30minute", "1d": "day"}.get(interval, "30minute")
             candles = self.upstox.get_historical_candles(sym, interval=upstox_interval, days=days)
             if candles:
-                res = {"symbol": sym, "data_status": "LIVE", "provider": self.upstox.provider_name(), "candles": candles}
+                res = {
+                    "symbol": sym,
+                    "data_status": "LIVE",
+                    "provider": self.upstox.provider_name(),
+                    "last_updated_at": now.isoformat(),
+                    "candles": candles,
+                }
                 self._hist_cache[sym] = res
                 return res
 
@@ -148,24 +262,38 @@ class MarketDataFailoverManager:
             cached["data_status"] = "CACHED"
             return cached
 
-        # Deterministic synthetic sample series clearly labeled DEMO_SAMPLE for chart UI preview
-        base_price = self.demo.DEMO_PRICES.get(sym, 1500.0)
-        now = datetime.now(IST)
-        candles = []
-        price = base_price * 0.96
-        for i in range(60):
-            ts = (now - timedelta(minutes=(60 - i) * 15)).isoformat()
-            wave = math.sin(i / 4.5) * (base_price * 0.004) + (base_price * 0.0006)
-            o = round(price, 2)
-            c = round(price + wave, 2)
-            h = round(max(o, c) * 1.0025, 2)
-            l = round(min(o, c) * 0.9975, 2)
-            vol = int(12000 + (i % 7) * 4500)
-            candles.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": vol})
-            price = c
-        return {"symbol": sym, "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "candles": candles}
+        if allow_demo_preview and not self._any_broker_configured_or_healthy():
+            base_price = self.demo.DEMO_PRICES.get(sym, 1500.0)
+            candles = []
+            price = base_price * 0.96
+            for i in range(60):
+                ts = (now - timedelta(minutes=(60 - i) * 15)).isoformat()
+                wave = math.sin(i / 4.5) * (base_price * 0.004) + (base_price * 0.0006)
+                o = round(price, 2)
+                c = round(price + wave, 2)
+                h = round(max(o, c) * 1.0025, 2)
+                l = round(min(o, c) * 0.9975, 2)
+                vol = int(12000 + (i % 7) * 4500)
+                candles.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": vol})
+                price = c
+            return {
+                "symbol": sym,
+                "data_status": "DEMO_SAMPLE",
+                "provider": "DEMO_MODE_SIMULATOR",
+                "last_updated_at": now.isoformat(),
+                "candles": candles,
+            }
+
+        return {
+            "symbol": sym,
+            "data_status": "UNAVAILABLE",
+            "provider": "NONE",
+            "last_updated_at": None,
+            "candles": [],
+        }
 
     def _normalize_live_chain(self, sym: str, provider_name: str, raw: Any, expiry: Optional[str]) -> Dict[str, Any]:
+        now = datetime.now(IST)
         chain = raw.get("chain", raw.get("data", [])) if isinstance(raw, dict) else raw
         spot = float(raw.get("spot") or 0.0) if isinstance(raw, dict) else 0.0
         if spot <= 0:
@@ -175,10 +303,13 @@ class MarketDataFailoverManager:
         first = chain[0] if isinstance(chain, list) and chain else {}
         resolved_expiry = (raw.get("expiry") if isinstance(raw, dict) else None) or first.get("expiry") or expiry
         lot_size = (raw.get("lot_size") if isinstance(raw, dict) else None) or first.get("lot_size")
+        if not lot_size and self.instrument_master is not None and self.instrument_master.has_instruments():
+            lot_size = self.instrument_master.get_lot_size(sym)
         res: Dict[str, Any] = {
             "symbol": sym,
             "data_status": "LIVE",
             "provider": provider_name,
+            "last_updated_at": now.isoformat(),
             "chain": chain,
         }
         if spot > 0:
@@ -189,7 +320,7 @@ class MarketDataFailoverManager:
             res["lot_size"] = lot_size
         return res
 
-    def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None) -> Dict[str, Any]:
+    def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = True) -> Dict[str, Any]:
         sym = symbol.upper()
         if self.kotak.is_healthy():
             chain = self.kotak.get_option_chain(sym, expiry=expiry)
@@ -210,35 +341,39 @@ class MarketDataFailoverManager:
             cached["data_status"] = "CACHED"
             return cached
 
-        spot = self.demo.DEMO_PRICES.get(sym, 24520.0 if sym == "NIFTY" else 52180.0)
-        step = 50 if sym == "NIFTY" else 100
-        atm = round(spot / step) * step
-        chain = []
-        for offset in range(-5, 6):
-            strike = atm + offset * step
-            dist = abs(strike - spot)
-            ce_oi = int(1800000 + max(0, 5 - offset) * 240000 + (800000 if offset == 2 else 0))
-            pe_oi = int(1950000 + max(0, 5 + offset) * 260000 + (900000 if offset == -2 else 0))
-            ce_ltp = round(max(12.0, (spot - strike) + 145.0 * math.exp(-dist / (step * 4))), 2)
-            pe_ltp = round(max(12.0, (strike - spot) + 140.0 * math.exp(-dist / (step * 4))), 2)
-            chain.append({
-                "strike": strike,
-                "ce_oi": ce_oi,
-                "pe_oi": pe_oi,
-                "ce_vol": ce_oi // 3,
-                "pe_vol": pe_oi // 3,
-                "ce_ltp": ce_ltp,
-                "pe_ltp": pe_ltp,
-                "ce_iv": round(13.2 + dist / (step * 15), 2),
-                "pe_iv": round(14.1 + dist / (step * 14), 2),
-                "is_atm": strike == atm,
-            })
-        return {"symbol": sym, "spot": spot, "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "chain": chain}
+        if allow_demo_preview and not self._any_broker_configured_or_healthy():
+            spot = self.demo.DEMO_PRICES.get(sym, 24520.0 if sym == "NIFTY" else 52180.0)
+            step = 50 if sym == "NIFTY" else 100
+            atm = round(spot / step) * step
+            chain = []
+            for offset in range(-5, 6):
+                strike = atm + offset * step
+                dist = abs(strike - spot)
+                ce_oi = int(1800000 + max(0, 5 - offset) * 240000 + (800000 if offset == 2 else 0))
+                pe_oi = int(1950000 + max(0, 5 + offset) * 260000 + (900000 if offset == -2 else 0))
+                ce_ltp = round(max(12.0, (spot - strike) + 145.0 * math.exp(-dist / (step * 4))), 2)
+                pe_ltp = round(max(12.0, (strike - spot) + 140.0 * math.exp(-dist / (step * 4))), 2)
+                chain.append({
+                    "strike": strike,
+                    "ce_oi": ce_oi,
+                    "pe_oi": pe_oi,
+                    "ce_vol": ce_oi // 3,
+                    "pe_vol": pe_oi // 3,
+                    "ce_ltp": ce_ltp,
+                    "pe_ltp": pe_ltp,
+                    "ce_iv": round(13.2 + dist / (step * 15), 2),
+                    "pe_iv": round(14.1 + dist / (step * 14), 2),
+                    "is_atm": strike == atm,
+                })
+            return {"symbol": sym, "spot": spot, "data_status": "DEMO_SAMPLE", "provider": "DEMO_MODE_SIMULATOR", "chain": chain}
+
+        return {"symbol": sym, "spot": 0.0, "data_status": "UNAVAILABLE", "provider": "NONE", "chain": []}
 
     def get_status(self) -> Dict[str, Any]:
         return {
             "active_provider": self.active_provider,
             "data_status": self.active_data_status,
+            "last_successful_update_at": self.last_successful_update_at,
             "kotak_neo": {
                 "configured": self.kotak.is_configured(),
                 "session_active": self.kotak.session_active,
@@ -251,5 +386,6 @@ class MarketDataFailoverManager:
                 "healthy": self.upstox.is_healthy(),
                 "last_error": self.upstox.last_error,
             },
+            "instrument_master": self.instrument_master.get_stats() if self.instrument_master is not None else None,
             "failover_events": self.failover_events[-10:],
         }
