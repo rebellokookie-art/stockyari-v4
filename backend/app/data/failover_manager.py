@@ -23,6 +23,18 @@ from app.models.schemas import DataStatus, MarketDataRecord
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.failover")
 
+SECTOR_INDICES = [
+    "NIFTY BANK",
+    "NIFTY IT",
+    "NIFTY AUTO",
+    "NIFTY PHARMA",
+    "NIFTY FMCG",
+    "NIFTY METAL",
+    "NIFTY ENERGY",
+    "NIFTY PSU BANK",
+    "NIFTY REALTY",
+]
+
 DEFAULT_UNIVERSE = [
     "NIFTY",
     "BANKNIFTY",
@@ -35,6 +47,11 @@ DEFAULT_UNIVERSE = [
     "SBIN",
     "TATAMOTORS",
     "TRENT",
+    "SUNPHARMA",
+    "ITC",
+    "TATASTEEL",
+    "NTPC",
+    "DLF",
 ]
 
 

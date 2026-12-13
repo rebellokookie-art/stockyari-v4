@@ -21,8 +21,10 @@ import {
   AutonomyStatus,
   Candle,
   DataLabel,
+  FiiDiiHistoryResponse,
   HealthStatus,
   IntelligenceOverview,
+  MarketNewsItem,
   OptionChainRow,
   PortfolioAnalytics,
   QuoteItem,
@@ -61,6 +63,10 @@ export default function App() {
   const [setups, setSetups] = useState<ScannerSetup[]>([]);
 
   const [intel, setIntel] = useState<IntelligenceOverview | null>(null);
+  const [fiiHistory, setFiiHistory] = useState<FiiDiiHistoryResponse | null>(null);
+  const [newsItems, setNewsItems] = useState<MarketNewsItem[]>([]);
+  const [brokerHealth, setBrokerHealth] = useState<any>(null);
+  const [systemHealth, setSystemHealth] = useState<any>(null);
   const [loadingIntel, setLoadingIntel] = useState<boolean>(false);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
@@ -147,12 +153,38 @@ export default function App() {
   async function loadIntelligence() {
     setLoadingIntel(true);
     try {
-      const res = await apiFetch<IntelligenceOverview>("/api/intelligence/overview");
+      const [res, fii, news] = await Promise.all([
+        apiFetch<IntelligenceOverview>("/api/intelligence/overview"),
+        apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30").catch(() => null),
+        apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30").catch(() => ({ items: [] })),
+      ]);
       setIntel(res);
+      if (fii) setFiiHistory(fii);
+      setNewsItems(news.items || []);
     } catch (e: any) {
       notify(`Intelligence error: ${e.message}`);
     } finally {
       setLoadingIntel(false);
+    }
+  }
+
+  async function handleCollectFiiDii() {
+    try {
+      const res = await apiFetch<any>("/api/market/fii-dii/collect", { method: "POST" });
+      notify(res.ok ? "NSE FII/DII data collected and stored." : `FII/DII unavailable: ${res.error || "NSE feed error"}`);
+      loadIntelligence();
+    } catch (e: any) {
+      notify(`FII/DII collect error: ${e.message}`);
+    }
+  }
+
+  async function handleRefreshNews() {
+    try {
+      const res = await apiFetch<any>("/api/market/news/refresh", { method: "POST" });
+      notify(res.ok ? `News refreshed (${res.inserted || 0} new)` : `News unavailable: ${res.error || "NSE feed error"}`);
+      loadIntelligence();
+    } catch (e: any) {
+      notify(`News refresh error: ${e.message}`);
     }
   }
 
@@ -171,18 +203,22 @@ export default function App() {
 
   async function loadBrainAndControl() {
     try {
-      const [b, j, l, bs, sup] = await Promise.all([
+      const [b, j, l, bs, sup, bh, sh] = await Promise.all([
         apiFetch<any>("/api/ai/brain"),
         apiFetch<{ entries: any[] }>("/api/journal"),
         apiFetch<{ logs: any[] }>("/api/logs"),
         apiFetch<any>("/api/broker/status"),
         apiFetch<any>("/api/supervisor/overview").catch(() => null),
+        apiFetch<any>("/api/health/brokers").catch(() => null),
+        apiFetch<any>("/api/health/system").catch(() => null),
       ]);
       setBrain(b);
       setJournal(j.entries || []);
       setLogs(l.logs || []);
       setBrokerStatus(bs);
       if (sup) setSupervisorOverview(sup);
+      if (bh) setBrokerHealth(bh);
+      if (sh) setSystemHealth(sh);
     } catch {
       // ignore
     }
@@ -596,9 +632,21 @@ export default function App() {
                           {s.bias} (RSI {s.rsi_14})
                         </span>
                       </div>
-                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
+                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 6px" }}>
                         {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
                       </div>
+                      {(s.order_flow || s.volume_analysis) && (
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8, display: "flex", gap: 8, flexWrap: "wrap" }} className="tabular">
+                          {s.volume_analysis?.rvol != null && <span>RVOL: <strong>{s.volume_analysis.rvol}x</strong></span>}
+                          {s.order_flow?.pressure && <span>Flow: <strong>{s.order_flow.pressure}</strong></span>}
+                          {s.order_flow?.bid_ask_imbalance_ratio != null && (
+                            <span>Bid/Ask: <strong>{s.order_flow.bid_ask_imbalance_ratio}x</strong></span>
+                          )}
+                          {s.order_flow?.vwap_deviation_pct != null && (
+                            <span>VWAP Dev: <strong>{s.order_flow.vwap_deviation_pct}%</strong></span>
+                          )}
+                        </div>
+                      )}
                       <div className="row">
                         <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
                           Paper Intraday
@@ -612,11 +660,65 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {intel && (
+              <div className="card">
+                <div className="card-title">
+                  <span>Market Breadth & Sector Heatmap</span>
+                  <span className="badge badge-LIVE">
+                    {intel.breadth_and_sectors.market_regime || intel.regime.label}
+                  </span>
+                </div>
+                <div className="grid-4" style={{ marginBottom: 8 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">A/D Ratio</div>
+                    <div className="kpi-value">{intel.breadth_and_sectors.ad_ratio}</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">&gt; EMA20</div>
+                    <div className="kpi-value">
+                      {intel.breadth_and_sectors.pct_above_ema20 ?? intel.breadth_and_sectors.pct_above_ema21}%
+                    </div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">&gt; EMA50</div>
+                    <div className="kpi-value">{intel.breadth_and_sectors.pct_above_ema50 ?? "--"}%</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">FII / DII</div>
+                    <div className="kpi-value" style={{ fontSize: 13 }}>
+                      {fiiHistory?.latest ? `₹${fiiHistory.latest.fii_cash_net}/${fiiHistory.latest.dii_cash_net}` : intel.fii_dii.status}
+                    </div>
+                  </div>
+                </div>
+                <div className="sector-heatmap">
+                  {intel.breadth_and_sectors.sectors.slice(0, 9).map((sec) => (
+                    <div
+                      key={sec.sector}
+                      className={`sector-tile ${sec.avg_change_pct >= 0.15 ? "pos" : sec.avg_change_pct <= -0.15 ? "neg" : ""}`}
+                    >
+                      <strong style={{ fontSize: 10 }}>{sec.sector}</strong>
+                      <span className={`tabular ${sec.avg_change_pct >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+                        {sec.avg_change_pct >= 0 ? "+" : ""}{sec.avg_change_pct}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </>
         )}
 
         {tab === "intel" && (
-          <IntelligenceView intel={intel} loading={loadingIntel} onRefresh={loadIntelligence} />
+          <IntelligenceView
+            intel={intel}
+            fiiHistory={fiiHistory}
+            newsItems={newsItems}
+            loading={loadingIntel}
+            onRefresh={loadIntelligence}
+            onCollectFiiDii={handleCollectFiiDii}
+            onRefreshNews={handleRefreshNews}
+          />
         )}
 
         {tab === "options" && (
@@ -1112,6 +1214,35 @@ export default function App() {
                   Configure TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, and TELEGRAM_NOTIFICATIONS_ENABLED on the backend.
                 </div>
               </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Broker & System Persistence Diagnostics</span>
+                <button className="btn btn-secondary btn-sm" onClick={loadBrainAndControl}>Verify</button>
+              </div>
+              {brokerHealth && (
+                <div className="grid-2" style={{ marginBottom: 8 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Kotak Neo (Primary)</div>
+                    <div style={{ fontSize: 12 }}>
+                      Configured: <strong>{String(brokerHealth.kotak_neo?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.kotak_neo?.healthy)}</strong>
+                    </div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Upstox (Fallback)</div>
+                    <div style={{ fontSize: 12 }}>
+                      Configured: <strong>{String(brokerHealth.upstox?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.upstox?.healthy)}</strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {systemHealth && (
+                <div className="kpi-box" style={{ fontSize: 12, marginBottom: 8 }}>
+                  DB Backend: <strong>{systemHealth.database?.backend}</strong> (RW OK: {String(systemHealth.database?.ok)}) ·
+                  PAPER_ONLY: <strong>{String(systemHealth.paper_only)}</strong> · TZ: <strong>{systemHealth.timezone}</strong>
+                </div>
+              )}
             </div>
 
             <div className="card">

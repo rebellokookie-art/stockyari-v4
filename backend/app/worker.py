@@ -18,6 +18,9 @@ from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import RISK_POLICY
 from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
 from app.data.nse_calendar import is_nse_trading_day
+from app.intelligence.fii_dii_collector import FiiDiiCollector
+from app.intelligence.market_intelligence import MarketIntelligenceEngine
+from app.intelligence.news_service import MarketNewsService
 from app.models.schemas import AssetType, DataStatus, MarketRegime, Side
 from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.intraday import evaluate_intraday_setup
@@ -142,6 +145,11 @@ def build_scanner_candidates(
                 or_low=or_low,
                 avg_volume=avg_vol,
             )
+            micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
+                sym, q, candles, data_status=hist.get("data_status", q.status.value), now_ist=now
+            )
+            oflow = micro.get("order_flow") or {}
+            vol_meta = micro.get("volume_analysis") or {}
             if intraday_setup:
                 q_score = float(intraday_setup.get("quality_score", 75))
                 candidates.append({
@@ -155,7 +163,13 @@ def build_scanner_candidates(
                     "target_price": intraday_setup["target_price"],
                     "quality_score": q_score,
                     "score": q_score,
-                    "reasoning": f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} RSI={intraday_setup['rsi']}",
+                    "order_flow": oflow,
+                    "volume_analysis": vol_meta,
+                    "indicators": micro.get("indicators") or {},
+                    "reasoning": (
+                        f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} "
+                        f"RSI={intraday_setup['rsi']} Flow={oflow.get('pressure', 'BALANCED')}"
+                    ),
                 })
             else:
                 ema_fast = sum(closes[-5:]) / 5.0
@@ -176,7 +190,10 @@ def build_scanner_candidates(
                         "target_price": tgt,
                         "quality_score": q_score,
                         "score": q_score,
-                        "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%",
+                        "order_flow": oflow,
+                        "volume_analysis": vol_meta,
+                        "indicators": micro.get("indicators") or {},
+                        "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%, Flow={oflow.get('pressure', 'BALANCED')}",
                     })
     
         swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
@@ -209,6 +226,9 @@ def build_scanner_candidates(
             )
             if sw_setup:
                 sw_score = float(sw_setup.get("quality_score", 80))
+                sw_micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
+                    sym, q, sw_candles, data_status=swing_hist.get("data_status", q.status.value), now_ist=now
+                )
                 candidates.append({
                     "proposal_id": f"AUTO-SWG-{sym}-{now_tag}",
                     "symbol": sym,
@@ -220,6 +240,9 @@ def build_scanner_candidates(
                     "target_price": sw_setup["target_price"],
                     "quality_score": sw_score,
                     "score": sw_score,
+                    "order_flow": sw_micro.get("order_flow") or {},
+                    "volume_analysis": sw_micro.get("volume_analysis") or {},
+                    "indicators": sw_micro.get("indicators") or {},
                     "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
                 })
     return candidates
@@ -364,7 +387,39 @@ def run_worker_forever(poll_seconds: int = 30):
         id="eod_1545_learning",
     )
 
-    logger.info("StockYari V4.1 APScheduler Worker started (PAPER_ONLY=%s).", RISK_POLICY.EXECUTION_MODE)
+    fii_collector = FiiDiiCollector()
+    news_service = MarketNewsService()
+    tracked_news_syms = {s for s in DEFAULT_UNIVERSE if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")}
+
+    def _job_fii_dii():
+        now = datetime.now(IST)
+        trading_day, _ = is_nse_trading_day(now)
+        if trading_day:
+            res = fii_collector.collect_and_store(ledger)
+            logger.info("18:30 IST FII/DII collection result: ok=%s status=%s", res.get("ok"), res.get("status"))
+
+    def _job_news_poll():
+        now = datetime.now(IST)
+        trading_day, _ = is_nse_trading_day(now)
+        if trading_day and is_nse_market_hours(now):
+            res = news_service.poll_and_store(ledger, tracked_symbols=tracked_news_syms)
+            logger.info("Market news poll: ok=%s fetched=%s inserted=%s", res.get("ok"), res.get("fetched"), res.get("inserted"))
+
+    scheduler.add_job(
+        _job_fii_dii,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=18, minute=30, timezone=IST),
+        id="fii_dii_1830_collection",
+        max_instances=1,
+    )
+    scheduler.add_job(
+        _job_news_poll,
+        trigger=IntervalTrigger(minutes=7),
+        id="market_news_poll",
+        max_instances=1,
+        coalesce=True,
+    )
+
+    logger.info("StockYari V4.3 APScheduler Worker started (PAPER_ONLY=%s).", RISK_POLICY.EXECUTION_MODE)
     ledger.record_worker_heartbeat("stockyari-worker", "STARTED", {"mode": RISK_POLICY.EXECUTION_MODE})
     scheduler.start()
 

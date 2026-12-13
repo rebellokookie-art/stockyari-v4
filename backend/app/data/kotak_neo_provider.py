@@ -32,6 +32,21 @@ KOTAK_SYMBOL_MAP: Dict[str, Dict[str, str]] = {
     "TRENT": {"exchange_segment": "nse_cm", "instrument_token": "1964", "fo_segment": "nse_fo"},
     "BHARTIARTL": {"exchange_segment": "nse_cm", "instrument_token": "10604", "fo_segment": "nse_fo"},
     "ITC": {"exchange_segment": "nse_cm", "instrument_token": "1660", "fo_segment": "nse_fo"},
+    "SUNPHARMA": {"exchange_segment": "nse_cm", "instrument_token": "3351", "fo_segment": "nse_fo"},
+    "TATASTEEL": {"exchange_segment": "nse_cm", "instrument_token": "3499", "fo_segment": "nse_fo"},
+    "NTPC": {"exchange_segment": "nse_cm", "instrument_token": "11630", "fo_segment": "nse_fo"},
+    "MARUTI": {"exchange_segment": "nse_cm", "instrument_token": "10999", "fo_segment": "nse_fo"},
+    "DLF": {"exchange_segment": "nse_cm", "instrument_token": "14732", "fo_segment": "nse_fo"},
+    "INDIAVIX": {"exchange_segment": "nse_cm", "instrument_token": "India VIX", "fo_segment": "nse_cm"},
+    "NIFTY BANK": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Bank", "fo_segment": "nse_fo"},
+    "NIFTY IT": {"exchange_segment": "nse_cm", "instrument_token": "Nifty IT", "fo_segment": "nse_cm"},
+    "NIFTY AUTO": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Auto", "fo_segment": "nse_cm"},
+    "NIFTY PHARMA": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Pharma", "fo_segment": "nse_cm"},
+    "NIFTY FMCG": {"exchange_segment": "nse_cm", "instrument_token": "Nifty FMCG", "fo_segment": "nse_cm"},
+    "NIFTY METAL": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Metal", "fo_segment": "nse_cm"},
+    "NIFTY ENERGY": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Energy", "fo_segment": "nse_cm"},
+    "NIFTY PSU BANK": {"exchange_segment": "nse_cm", "instrument_token": "Nifty PSU Bank", "fo_segment": "nse_cm"},
+    "NIFTY REALTY": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Realty", "fo_segment": "nse_cm"},
 }
 
 
@@ -184,8 +199,23 @@ class KotakNeoMarketDataProvider:
             ltp = float(row.get("ltp") or row.get("last_traded_price") or 0.0)
             if ltp <= 0:
                 raise ValueError(f"Invalid LTP ({ltp}) for {sym}")
-            bid = float(row.get("best_bid_price") or row.get("bid") or ltp)
-            ask = float(row.get("best_ask_price") or row.get("ask") or ltp)
+            depth_obj = row.get("depth") if isinstance(row.get("depth"), dict) else {}
+            raw_buys = depth_obj.get("buy") or row.get("buy_depth") or []
+            raw_sells = depth_obj.get("sell") or row.get("sell_depth") or []
+            depth_bids = [
+                {"price": float(b.get("price") or 0.0), "qty": int(b.get("quantity") or b.get("qty") or 0)}
+                for b in (raw_buys[:5] if isinstance(raw_buys, list) else [])
+                if float(b.get("price") or 0.0) > 0
+            ]
+            depth_asks = [
+                {"price": float(a.get("price") or 0.0), "qty": int(a.get("quantity") or a.get("qty") or 0)}
+                for a in (raw_sells[:5] if isinstance(raw_sells, list) else [])
+                if float(a.get("price") or 0.0) > 0
+            ]
+            bid = float(row.get("best_bid_price") or row.get("bid") or (depth_bids[0]["price"] if depth_bids else ltp))
+            ask = float(row.get("best_ask_price") or row.get("ask") or (depth_asks[0]["price"] if depth_asks else ltp))
+            bid_qty = int(row.get("best_bid_size") or row.get("total_buy_quantity") or sum(d["qty"] for d in depth_bids) or 0)
+            ask_qty = int(row.get("best_ask_size") or row.get("total_sell_quantity") or sum(d["qty"] for d in depth_asks) or 0)
             vol = int(row.get("volume") or row.get("last_traded_quantity") or 0)
             exch_ts = _parse_exchange_ts(
                 row.get("exchange_timestamp") or row.get("ltt") or row.get("last_traded_time") or row.get("timestamp"),
@@ -203,6 +233,10 @@ class KotakNeoMarketDataProvider:
                 bid=bid,
                 ask=ask,
                 volume=vol,
+                bid_qty=bid_qty,
+                ask_qty=ask_qty,
+                depth_bids=depth_bids,
+                depth_asks=depth_asks,
             )
             self._cache[sym] = rec
             self._failure_count = 0

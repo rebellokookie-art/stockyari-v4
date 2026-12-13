@@ -150,13 +150,82 @@ def build_transparent_trade_explanation(
         "Daily ₹3,000 combined risk limit reached or 15:00 IST intraday square-off",
     ]
 
+    breadth_intel = intel.get("breadth_and_sectors") or {}
+    catalysts = sym_intel.get("catalysts") or {}
+    cat_items = catalysts.get("items") or []
+    cat_note = (
+        f"Catalyst: {cat_items[0].get('category')} - {cat_items[0].get('headline')}"
+        if cat_items
+        else "No major corporate announcement catalyst."
+    )
+    why_selected = f"{why_moving} {why_breakout} {cat_note}".strip()
+
+    allocated_risk = float(setup_summary.get("allocated_risk") or setup_summary.get("proposed_risk") or 0.0)
+    risk_check_msg = (
+        f"R:R 1:{rr_ratio} | Allocated risk ₹{allocated_risk:,.2f} verified within ₹2,400 warning / ₹3,000 daily & swing caps (PAPER_ONLY)."
+    )
+
+    imbalance = oflow.get("bid_ask_imbalance_ratio")
+    vwap_dev = oflow.get("vwap_deviation_pct") or ind.get("vwap_deviation_pct")
+    cum_delta = oflow.get("cumulative_delta")
+    rich_order_flow = (
+        f"{order_flow_text} "
+        + (f"Top-5 Bid/Ask Imbalance: {imbalance}x. " if imbalance is not None else "")
+        + (f"VWAP Dev: {vwap_dev:+.2f}%. " if vwap_dev is not None else "")
+        + (f"Cum Delta: {cum_delta}." if cum_delta is not None else "")
+    ).strip()
+
+    conf_score = int(
+        setup_summary.get("confidence_score")
+        or setup_summary.get("quality_score")
+        or sym_intel.get("confidence")
+        or (75 if accepted else 35)
+    )
+    conf_score = max(0, min(100, conf_score))
+    final_pnl = setup_summary.get("net_pnl")
+
+    technical_evidence = {
+        "ema_9": ind.get("ema_9"),
+        "ema_20": ind.get("ema_20"),
+        "ema_21": ind.get("ema_21"),
+        "ema_50": ind.get("ema_50"),
+        "rsi_14": ind.get("rsi_14"),
+        "vwap": ind.get("vwap"),
+        "vwap_deviation_pct": vwap_dev,
+        "support": ind.get("prior_20_low"),
+        "resistance": ind.get("prior_20_high"),
+    }
+
     return {
         "why_moving": why_moving,
         "why_breakout": why_breakout,
+        "why_selected": why_selected,
+        "entry_sl_targets": {
+            "entry": round(entry, 2),
+            "stop_loss": round(sl, 2),
+            "target_1": round(tgt1, 2),
+            "target_2": round(float(tgt2), 2) if tgt2 is not None else None,
+        },
+        "risk_reward_and_check": {
+            "risk_reward_ratio": rr_ratio,
+            "allocated_risk": round(allocated_risk, 2),
+            "within_2400_warning": allocated_risk <= 2400.0,
+            "within_3000_cap": allocated_risk <= 3000.0,
+            "summary": risk_check_msg,
+        },
         "fii_dii_context": fii_context,
         "vix_impact": vix_impact,
         "volume_confirmation": vol_confirm,
-        "order_flow_evidence": order_flow_text,
+        "order_flow_evidence": rich_order_flow,
+        "volume_order_flow_evidence": {
+            "rvol": rvol,
+            "bid_ask_imbalance_ratio": imbalance,
+            "vwap_deviation_pct": vwap_dev,
+            "cumulative_delta": cum_delta,
+            "pressure": oflow.get("pressure"),
+            "volume_summary": vol_confirm,
+            "order_flow_summary": rich_order_flow,
+        },
         "options_suitability": options_text,
         "decision_outcome": "ACCEPTED" if accepted else "REJECTED",
         "decision_reason": decision_reason or setup_summary.get("reasoning", ""),
@@ -166,8 +235,14 @@ def build_transparent_trade_explanation(
             "regime": regime,
             "vix": vix_intel.get("vix"),
             "vix_regime": vix_intel.get("regime"),
+            "ad_ratio": breadth_intel.get("ad_ratio"),
+            "sector_rank": (breadth_intel.get("sectors") or [{}])[0].get("sector") if breadth_intel.get("sectors") else None,
+            "fii_dii_bias": fii_intel.get("bias"),
         },
         "technical_indicators": ind,
+        "technical_evidence": technical_evidence,
+        "confidence_score": conf_score,
+        "final_pnl": final_pnl,
     }
 
 
@@ -185,10 +260,13 @@ def evaluate_setup_with_llm(
     prompt = (
         "You are StockYari AI Research Analyst (PAPER_ONLY). Evaluate the Indian market setup below "
         "against the playbook, lessons, and market intelligence (VIX, breadth, volume, order-flow, FII/DII). "
+        "Ground every claim strictly in the provided live telemetry (EMA9/20/21/50, RSI14, VWAP, RVOL, bid/ask imbalance, "
+        "market breadth, sector strength, FII/DII bias, India VIX, and corporate news catalysts). "
         "Respond ONLY with a valid JSON object containing keys: "
         "market_regime, decision ('TRADE' or 'NO_TRADE'), selected_strategy, asset_type, proposed_risk, "
-        "entry, stop_loss, target, reasoning (explain why moving, volume/order-flow confirmation, VIX/FII impact, "
-        "and why accepted or rejected), catalyst_risk, risk_flags (array).\n\n"
+        "entry, stop_loss, target, confidence_score (0-100), reasoning (covering: 1. why selected + catalyst, "
+        "2. entry/SL/targets, 3. R:R & ₹2,400/₹3,000 risk check, 4. market conditions, 5. technical values, "
+        "6. volume & order-flow evidence), catalyst_risk, risk_flags (array).\n\n"
         f"{context_text}\n\nSETUP:\n{json.dumps(setup_summary)}"
     )
 

@@ -51,6 +51,16 @@ export interface ScannerSetup {
   suggested_strategy: string;
   stop_loss: number;
   target_price: number;
+  order_flow?: {
+    bid_ask_imbalance_ratio?: number | null;
+    vwap_deviation_pct?: number;
+    cumulative_delta?: number;
+    pressure?: string;
+  };
+  volume_analysis?: {
+    rvol?: number;
+    confirmation?: string;
+  };
 }
 
 export interface OptionChainRow {
@@ -130,7 +140,27 @@ export interface TradeDetail {
   };
   fii_dii_context: string;
   why_entered: string;
+  why_selected?: string;
   why_sl_and_targets: string;
+  risk_reward_and_check?: {
+    risk_reward_ratio: number;
+    allocated_risk: number;
+    within_2400_warning: boolean;
+    within_3000_cap: boolean;
+    summary: string;
+  };
+  technical_evidence?: Record<string, any>;
+  volume_order_flow_evidence?: {
+    rvol?: number | null;
+    bid_ask_imbalance_ratio?: number | null;
+    vwap_deviation_pct?: number | null;
+    cumulative_delta?: number | null;
+    pressure?: string | null;
+    volume_summary?: string;
+    order_flow_summary?: string;
+  };
+  confidence_score?: number;
+  final_pnl?: number | null;
   invalidation_conditions: string[];
   timeline: TradeTimelineStage[];
 }
@@ -227,7 +257,16 @@ export interface IntelligenceOverview {
     unchanged: number;
     evaluated: number;
     ad_ratio: number;
+    pct_above_ema20?: number;
     pct_above_ema21: number;
+    pct_above_ema50?: number;
+    market_regime?: string;
+    sector_indices?: Array<{
+      sector: string;
+      ltp: number;
+      change_pct: number;
+      status: string;
+    }>;
     sectors: Array<{
       sector: string;
       avg_change_pct: number;
@@ -293,4 +332,38 @@ export interface AutonomyStatus {
   daily_loss_locked: boolean;
   daily_warning_triggered: boolean;
   active_positions_count: number;
+}
+
+
+export interface FiiDiiHistoryRecord {
+  date: string;
+  fii_cash_net: number;
+  fii_fno_net: number;
+  dii_cash_net: number;
+  total_net: number;
+  raw_source: string;
+  fetched_at: string;
+}
+
+export interface FiiDiiHistoryResponse {
+  status: string;
+  days_requested: number;
+  count: number;
+  latest: FiiDiiHistoryRecord | null;
+  summary_7d: { fii_cash_net: number; dii_cash_net: number; total_net: number };
+  summary_30d: { fii_cash_net: number; dii_cash_net: number; total_net: number };
+  history: FiiDiiHistoryRecord[];
+}
+
+export interface MarketNewsItem {
+  announcement_id: string;
+  symbol: string;
+  category: string;
+  headline: string;
+  summary: string;
+  impact_level: string;
+  source: string;
+  published_at: string;
+  fetched_at: string;
+  url: string;
 }

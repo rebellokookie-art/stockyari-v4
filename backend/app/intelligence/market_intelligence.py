@@ -29,15 +29,33 @@ from app.strategies.options import analyze_option_chain, black_scholes_greeks, c
 
 IST = ZoneInfo("Asia/Kolkata")
 
+SECTOR_INDEX_MAP: Dict[str, str] = {
+    "NIFTY BANK": "NIFTY BANK",
+    "NIFTY IT": "NIFTY IT",
+    "NIFTY AUTO": "NIFTY AUTO",
+    "NIFTY PHARMA": "NIFTY PHARMA",
+    "NIFTY FMCG": "NIFTY FMCG",
+    "NIFTY METAL": "NIFTY METAL",
+    "NIFTY ENERGY": "NIFTY ENERGY",
+    "NIFTY PSU BANK": "NIFTY PSU BANK",
+    "NIFTY REALTY": "NIFTY REALTY",
+}
+
 SECTOR_MAP: Dict[str, str] = {
-    "HDFCBANK": "Banking & Finance",
-    "ICICIBANK": "Banking & Finance",
-    "SBIN": "Banking & Finance",
-    "TCS": "IT Services",
-    "INFY": "IT Services",
-    "RELIANCE": "Energy & Conglomerates",
-    "TATAMOTORS": "Auto & EV",
-    "TRENT": "Consumer & Retail",
+    "HDFCBANK": "NIFTY BANK",
+    "ICICIBANK": "NIFTY BANK",
+    "SBIN": "NIFTY PSU BANK",
+    "TCS": "NIFTY IT",
+    "INFY": "NIFTY IT",
+    "RELIANCE": "NIFTY ENERGY",
+    "NTPC": "NIFTY ENERGY",
+    "TATAMOTORS": "NIFTY AUTO",
+    "MARUTI": "NIFTY AUTO",
+    "TRENT": "NIFTY FMCG",
+    "ITC": "NIFTY FMCG",
+    "SUNPHARMA": "NIFTY PHARMA",
+    "TATASTEEL": "NIFTY METAL",
+    "DLF": "NIFTY REALTY",
 }
 
 
@@ -181,9 +199,12 @@ class MarketIntelligenceEngine:
         advances = 0
         declines = 0
         unchanged = 0
+        above_ema20 = 0
         above_ema21 = 0
+        above_ema50 = 0
         evaluated = 0
         sector_buckets: Dict[str, List[float]] = {}
+        sector_indices_data: Dict[str, Dict[str, Any]] = {}
         sources_seen: set[str] = set()
         live_count = 0
 
@@ -194,13 +215,31 @@ class MarketIntelligenceEngine:
             hist = candles_map.get(u) or {}
             candles = hist.get("candles") or []
             if len(candles) < 2:
+                if u in SECTOR_INDEX_MAP:
+                    sector_indices_data[u] = {
+                        "sector": u,
+                        "ltp": round(q.ltp, 2),
+                        "change_pct": 0.0,
+                        "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+                    }
                 continue
+            ref_open = float(candles[0].get("open") or candles[0].get("close") or q.ltp)
+            chg_pct = ((q.ltp - ref_open) / ref_open * 100.0) if ref_open > 0 else 0.0
+
+            if u in SECTOR_INDEX_MAP:
+                sector_indices_data[u] = {
+                    "sector": u,
+                    "ltp": round(q.ltp, 2),
+                    "change_pct": round(chg_pct, 2),
+                    "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+                }
+                sector_buckets.setdefault(u, []).append(chg_pct)
+                continue
+
             evaluated += 1
             sources_seen.add(q.source)
             if q.status in (DataStatus.LIVE, DataStatus.DELAYED):
                 live_count += 1
-            ref_open = float(candles[0].get("open") or candles[0].get("close") or q.ltp)
-            chg_pct = ((q.ltp - ref_open) / ref_open * 100.0) if ref_open > 0 else 0.0
             if chg_pct > 0.1:
                 advances += 1
             elif chg_pct < -0.1:
@@ -209,14 +248,20 @@ class MarketIntelligenceEngine:
                 unchanged += 1
 
             closes = [float(c["close"]) for c in candles]
+            if len(closes) >= 20 and q.ltp >= ema(closes, 20):
+                above_ema20 += 1
             if len(closes) >= 21 and q.ltp >= ema(closes, 21):
                 above_ema21 += 1
+            if len(closes) >= 50 and q.ltp >= ema(closes, 50):
+                above_ema50 += 1
 
             sec = SECTOR_MAP.get(u, "Broad Market")
             sector_buckets.setdefault(sec, []).append(chg_pct)
 
         ad_ratio = round(advances / max(1, declines), 2) if evaluated > 0 else 0.0
+        pct_above_ema20 = round((above_ema20 / evaluated) * 100.0, 1) if evaluated > 0 else 0.0
         pct_above_ema21 = round((above_ema21 / evaluated) * 100.0, 1) if evaluated > 0 else 0.0
+        pct_above_ema50 = round((above_ema50 / evaluated) * 100.0, 1) if evaluated > 0 else 0.0
         sectors = [
             {
                 "sector": sec,
@@ -234,6 +279,17 @@ class MarketIntelligenceEngine:
             data_status = "UNAVAILABLE"
             conf = 0
 
+        vix_q = quotes.get("INDIAVIX")
+        vix_val = vix_q.ltp if (vix_q and vix_q.ltp > 0) else None
+        if vix_val and vix_val > 22.0:
+            broad_regime = "HIGH_VOLATILITY"
+        elif ad_ratio >= 1.3 and pct_above_ema20 >= 60.0:
+            broad_regime = "TRENDING_BULLISH"
+        elif ad_ratio <= 0.75 and pct_above_ema20 <= 40.0:
+            broad_regime = "TRENDING_BEARISH"
+        else:
+            broad_regime = "RANGE_BOUND"
+
         return {
             "status": data_status,
             "advances": advances,
@@ -241,14 +297,18 @@ class MarketIntelligenceEngine:
             "unchanged": unchanged,
             "evaluated": evaluated,
             "ad_ratio": ad_ratio,
+            "pct_above_ema20": pct_above_ema20,
             "pct_above_ema21": pct_above_ema21,
+            "pct_above_ema50": pct_above_ema50,
+            "market_regime": broad_regime,
             "sectors": sectors,
+            "sector_indices": list(sector_indices_data.values()),
             "confidence": conf,
             "source": ", ".join(sorted(sources_seen)) if sources_seen else "NONE",
             "timestamp": now.isoformat(),
             "evidence": [
                 f"Universe Breadth: {advances} Advances / {declines} Declines / {unchanged} Flat (A/D {ad_ratio})",
-                f"Trend Participation: {pct_above_ema21}% of tracked equities above EMA21",
+                f"Trend Participation: {pct_above_ema20}% above EMA20 · {pct_above_ema50}% above EMA50 ({broad_regime})",
             ],
         }
 
@@ -279,22 +339,56 @@ class MarketIntelligenceEngine:
         vols = [max(0.0, float(c.get("volume") or 0.0)) for c in candles]
         ltp = float(quote.ltp)
 
-        # 1. Order-flow & Market Depth
+        # 1. Level-2 Order-flow & Market Depth
         has_depth = quote.bid is not None and quote.ask is not None and quote.bid > 0 and quote.ask > 0
         spread_pct = round(((quote.ask - quote.bid) / ltp) * 100.0, 4) if has_depth else None
         mid_px = (quote.bid + quote.ask) / 2.0 if has_depth else None
         last_high, last_low, last_close = highs[-1], lows[-1], closes[-1]
         bar_range = max(0.01, last_high - last_low)
         clv = round(((last_close - last_low) - (last_high - last_close)) / bar_range, 3)  # -1..+1
-        if has_depth and mid_px:
-            if ltp >= quote.ask:
-                book_pressure = "BUYER_AGGRESSION"
-            elif ltp <= quote.bid:
-                book_pressure = "SELLER_AGGRESSION"
+
+        depth_bids = getattr(quote, "depth_bids", []) or []
+        depth_asks = getattr(quote, "depth_asks", []) or []
+        top5_bid_qty = sum(int(b.get("qty") or 0) for b in depth_bids[:5]) or int(getattr(quote, "bid_qty", 0) or 0)
+        top5_ask_qty = sum(int(a.get("qty") or 0) for a in depth_asks[:5]) or int(getattr(quote, "ask_qty", 0) or 0)
+        bid_ask_imbalance_ratio = (
+            round(top5_bid_qty / max(1, top5_ask_qty), 2)
+            if (top5_bid_qty > 0 or top5_ask_qty > 0)
+            else None
+        )
+
+        # Cumulative delta approximation over last 10 candles
+        cum_delta = 0.0
+        for c in candles[-10:]:
+            ch = float(c.get("high") or c["close"])
+            cl = float(c.get("low") or c["close"])
+            cc = float(c["close"])
+            cv = float(c.get("volume") or 0.0)
+            rng = max(0.01, ch - cl)
+            c_clv = ((cc - cl) - (ch - cc)) / rng
+            cum_delta += c_clv * cv
+        cum_delta = round(cum_delta, 1)
+
+        if bid_ask_imbalance_ratio is not None:
+            if bid_ask_imbalance_ratio >= 1.4 and clv > 0.15:
+                book_pressure = "AGGRESSIVE_BUYING"
+            elif bid_ask_imbalance_ratio <= 0.7 and clv < -0.15:
+                book_pressure = "AGGRESSIVE_SELLING"
+            elif bid_ask_imbalance_ratio >= 1.3:
+                book_pressure = "BUYER_ABSORPTION"
+            elif bid_ask_imbalance_ratio <= 0.75:
+                book_pressure = "SELLER_ABSORPTION"
             else:
-                book_pressure = "BALANCED_SPREAD"
+                book_pressure = "BALANCED"
+        elif has_depth and mid_px:
+            if ltp >= quote.ask:
+                book_pressure = "AGGRESSIVE_BUYING"
+            elif ltp <= quote.bid:
+                book_pressure = "AGGRESSIVE_SELLING"
+            else:
+                book_pressure = "BALANCED"
         else:
-            book_pressure = "BUYING_CANDLE_PRESSURE" if clv > 0.25 else ("SELLING_CANDLE_PRESSURE" if clv < -0.25 else "NEUTRAL_CLV")
+            book_pressure = "AGGRESSIVE_BUYING" if clv > 0.35 else ("AGGRESSIVE_SELLING" if clv < -0.35 else "BALANCED")
 
         # 2. Volume Expansion & Unusual Activity
         lookback = vols[-21:-1] if len(vols) >= 21 else vols[:-1]
@@ -316,10 +410,13 @@ class MarketIntelligenceEngine:
 
         # 3. Breakout / Breakdown Confirmation
         e9 = round(ema(closes, 9), 2)
+        e20 = round(ema(closes, 20), 2)
         e21 = round(ema(closes, 21), 2)
+        e50 = round(ema(closes, 50), 2)
         r14 = round(rsi(closes, 14), 2) if len(closes) >= 15 else 50.0
         a14 = round(atr(highs, lows, closes, 14), 2) if len(closes) >= 15 else round(ltp * 0.005, 2)
         vwap_val = round(vwap(closes[-20:], [int(v) for v in vols[-20:]]), 2)
+        vwap_dev_pct = round(((ltp - vwap_val) / vwap_val) * 100.0, 2) if vwap_val > 0 else 0.0
         prior_high = max(highs[-21:-1]) if len(highs) >= 21 else max(highs[:-1] or [ltp])
         prior_low = min(lows[-21:-1]) if len(lows) >= 21 else min(lows[:-1] or [ltp])
 
@@ -371,10 +468,13 @@ class MarketIntelligenceEngine:
             "price_change_pct": price_chg_pct,
             "indicators": {
                 "ema_9": e9,
+                "ema_20": e20,
                 "ema_21": e21,
+                "ema_50": e50,
                 "rsi_14": r14,
                 "atr_14": a14,
                 "vwap": vwap_val,
+                "vwap_deviation_pct": vwap_dev_pct,
                 "prior_20_high": round(prior_high, 2),
                 "prior_20_low": round(prior_low, 2),
             },
@@ -382,6 +482,12 @@ class MarketIntelligenceEngine:
                 "depth_available": has_depth,
                 "bid": quote.bid,
                 "ask": quote.ask,
+                "top5_bid_qty": top5_bid_qty,
+                "top5_ask_qty": top5_ask_qty,
+                "bid_ask_imbalance_ratio": bid_ask_imbalance_ratio,
+                "vwap": vwap_val,
+                "vwap_deviation_pct": vwap_dev_pct,
+                "cumulative_delta": cum_delta,
                 "spread_pct": spread_pct,
                 "candle_clv": clv,
                 "pressure": book_pressure,

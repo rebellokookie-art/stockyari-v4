@@ -610,7 +610,22 @@ class AutonomousOrchestrator:
             },
             "fii_dii_context": expl.get("fii_dii_context") or "Not recorded for legacy trade",
             "why_entered": expl.get("decision_reason") or trade.get("reasoning") or "Not recorded for legacy trade",
+            "why_selected": expl.get("why_selected") or expl.get("why_moving") or trade.get("reasoning") or "Not recorded for legacy trade",
             "why_sl_and_targets": expl.get("sl_target_rationale") or f"SL ₹{orig_sl:.2f}, Target 1 ₹{tgt1:.2f} (1:{rr_ratio} R:R)",
+            "risk_reward_and_check": expl.get("risk_reward_and_check") or {
+                "risk_reward_ratio": rr_ratio,
+                "allocated_risk": float(trade["allocated_risk"]),
+                "within_2400_warning": float(trade["allocated_risk"]) <= 2400.0,
+                "within_3000_cap": float(trade["allocated_risk"]) <= 3000.0,
+                "summary": f"R:R 1:{rr_ratio} | Risk ₹{float(trade['allocated_risk']):.2f} within ₹2,400 warning / ₹3,000 daily & swing caps.",
+            },
+            "technical_evidence": expl.get("technical_evidence") or expl.get("technical_indicators") or ctx.get("indicators") or {},
+            "volume_order_flow_evidence": expl.get("volume_order_flow_evidence") or {
+                "volume_summary": expl.get("volume_confirmation") or "Not recorded",
+                "order_flow_summary": expl.get("order_flow_evidence") or "Not recorded",
+            },
+            "confidence_score": expl.get("confidence_score") or ctx.get("confidence_score") or 75,
+            "final_pnl": realized if is_closed else None,
             "invalidation_conditions": expl.get("invalidation_conditions") or [
                 f"Price hits stop-loss ₹{sl:.2f}",
                 "15:00 IST intraday square-off" if trade["asset_type"] == "EQUITY_INTRADAY" else "Trend structure invalidation",

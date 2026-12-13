@@ -118,3 +118,32 @@ class TelegramDeliveryLogModel(Base):
     attempts = Column(Integer, default=1)
     error = Column(Text, default="")
     created_at = Column(String(64), nullable=False)
+
+
+class FiiDiiHistoryModel(Base):
+    __tablename__ = "fii_dii_history"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    date = Column(String(16), unique=True, nullable=False, index=True)
+    fii_cash_net = Column(Float, nullable=False, default=0.0)
+    fii_fno_net = Column(Float, nullable=True, default=0.0)
+    dii_cash_net = Column(Float, nullable=False, default=0.0)
+    total_net = Column(Float, nullable=False, default=0.0)
+    raw_source = Column(String(128), default="NSE_FII_DII")
+    fetched_at = Column(String(64), nullable=False)
+
+
+class MarketNewsModel(Base):
+    __tablename__ = "market_news"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    announcement_id = Column(String(128), unique=True, nullable=False, index=True)
+    symbol = Column(String(64), nullable=False, index=True)
+    category = Column(String(64), default="CORPORATE_ACTION")
+    headline = Column(Text, nullable=False)
+    summary = Column(Text, default="")
+    impact_level = Column(String(16), default="MEDIUM")
+    source = Column(String(64), default="NSE_ANNOUNCEMENTS")
+    published_at = Column(String(64), nullable=False, index=True)
+    fetched_at = Column(String(64), nullable=False)
+    url = Column(Text, default="")

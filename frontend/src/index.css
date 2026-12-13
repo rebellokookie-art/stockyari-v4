@@ -426,3 +426,49 @@ th:first-child, td:first-child { text-align: left; }
 .timeline-dot.COMPLETED { background: var(--green); }
 .timeline-dot.ACTIVE { background: var(--blue); box-shadow: 0 0 0 4px var(--blue-soft); }
 .timeline-dot.PENDING { background: var(--muted); opacity: 0.5; }
+
+html,
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.sector-heatmap {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+  gap: 8px;
+}
+
+.sector-tile {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sector-tile.pos {
+  background: var(--green-soft);
+  border-color: rgba(16, 185, 129, 0.35);
+}
+
+.sector-tile.neg {
+  background: var(--red-soft);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+@media (max-width: 480px) {
+  .btn,
+  .nav-item {
+    min-height: 44px;
+  }
+  .grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  .grid-2 {
+    grid-template-columns: 1fr !important;
+  }
+}

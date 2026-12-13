@@ -36,6 +36,20 @@ UPSTOX_INSTRUMENT_MAP: Dict[str, str] = {
     "TRENT": "NSE_EQ|INE849A01020",
     "BHARTIARTL": "NSE_EQ|INE397D01024",
     "ITC": "NSE_EQ|INE154A01025",
+    "SUNPHARMA": "NSE_EQ|INE044A01036",
+    "TATASTEEL": "NSE_EQ|INE081A01020",
+    "NTPC": "NSE_EQ|INE733E01010",
+    "MARUTI": "NSE_EQ|INE585B01010",
+    "DLF": "NSE_EQ|INE271C01023",
+    "NIFTY BANK": "NSE_INDEX|Nifty Bank",
+    "NIFTY IT": "NSE_INDEX|Nifty IT",
+    "NIFTY AUTO": "NSE_INDEX|Nifty Auto",
+    "NIFTY PHARMA": "NSE_INDEX|Nifty Pharma",
+    "NIFTY FMCG": "NSE_INDEX|Nifty FMCG",
+    "NIFTY METAL": "NSE_INDEX|Nifty Metal",
+    "NIFTY ENERGY": "NSE_INDEX|Nifty Energy",
+    "NIFTY PSU BANK": "NSE_INDEX|Nifty PSU Bank",
+    "NIFTY REALTY": "NSE_INDEX|Nifty Realty",
 }
 
 
@@ -119,10 +133,22 @@ class UpstoxMarketDataProvider:
             if ltp <= 0:
                 raise ValueError(f"Invalid Upstox LTP {ltp} for {sym}")
             depth = quote_obj.get("depth", {})
-            buy_depth = depth.get("buy", [{}])
-            sell_depth = depth.get("sell", [{}])
-            bid = float(buy_depth[0].get("price", ltp)) if buy_depth else ltp
-            ask = float(sell_depth[0].get("price", ltp)) if sell_depth else ltp
+            buy_depth = depth.get("buy", []) if isinstance(depth, dict) else []
+            sell_depth = depth.get("sell", []) if isinstance(depth, dict) else []
+            depth_bids = [
+                {"price": float(b.get("price") or 0.0), "qty": int(b.get("quantity") or b.get("qty") or 0)}
+                for b in buy_depth[:5]
+                if float(b.get("price") or 0.0) > 0
+            ]
+            depth_asks = [
+                {"price": float(a.get("price") or 0.0), "qty": int(a.get("quantity") or a.get("qty") or 0)}
+                for a in sell_depth[:5]
+                if float(a.get("price") or 0.0) > 0
+            ]
+            bid = float(depth_bids[0]["price"]) if depth_bids else ltp
+            ask = float(depth_asks[0]["price"]) if depth_asks else ltp
+            bid_qty = int(quote_obj.get("total_buy_quantity") or sum(d["qty"] for d in depth_bids) or 0)
+            ask_qty = int(quote_obj.get("total_sell_quantity") or sum(d["qty"] for d in depth_asks) or 0)
             vol = int(quote_obj.get("volume") or 0)
             exch_ts = _parse_exchange_ts(
                 quote_obj.get("timestamp") or quote_obj.get("last_trade_time"),
@@ -140,6 +166,10 @@ class UpstoxMarketDataProvider:
                 bid=bid,
                 ask=ask,
                 volume=vol,
+                bid_qty=bid_qty,
+                ask_qty=ask_qty,
+                depth_bids=depth_bids,
+                depth_asks=depth_asks,
             )
             self._cache[sym] = rec
             self._failure_count = 0

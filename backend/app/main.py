@@ -18,10 +18,13 @@ from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.autonomy.supervisor import CentralSupervisor
 from app.config import APP_VERSION, RISK_POLICY
-from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.broker_diagnostics import run_broker_diagnostics
+from app.data.failover_manager import DEFAULT_UNIVERSE, SECTOR_INDICES, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
+from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
+from app.intelligence.news_service import MarketNewsService
 from app.strategies.indicators import atr, ema, rsi, vwap
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
@@ -56,7 +59,27 @@ _failover = MarketDataFailoverManager()
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
 _intelligence = MarketIntelligenceEngine()
+_fii_collector = FiiDiiCollector()
+_news_service = MarketNewsService()
 _last_options_safety: Optional[Dict[str, Any]] = None
+
+# Hydrate latest FII/DII & News from persistent DB on startup
+try:
+    _latest_fii = _ledger.get_fii_dii_history(days=1)
+    if _latest_fii:
+        _r0 = _latest_fii[0]
+        _intelligence.set_fii_dii_snapshot(
+            fii_net_cr=_r0["fii_cash_net"],
+            dii_net_cr=_r0["dii_cash_net"],
+            trade_date=_r0["date"],
+            source=_r0.get("raw_source") or "DB_HISTORY",
+            timestamp=_r0.get("fetched_at"),
+        )
+    _recent_news = _ledger.get_market_news(limit=30)
+    if _recent_news:
+        _news_service._sync_to_intelligence(_recent_news, _intelligence)
+except Exception:
+    pass
 _audit_logs: List[Dict[str, Any]] = []
 
 
@@ -123,6 +146,50 @@ class FiiDiiRequest(BaseModel):
     dii_net_cr: float
     trade_date: str
     source: str = "NSE_FII_DII_INGEST"
+
+
+@app.get("/api/health/brokers", dependencies=[Depends(verify_api_key)])
+def health_brokers(attempt_login: bool = False):
+    return run_broker_diagnostics(_failover, attempt_kotak_login=attempt_login)
+
+
+@app.get("/api/health/system", dependencies=[Depends(verify_api_key)])
+def health_system():
+    now = datetime.now(IST)
+    persistence = _ledger.check_read_write_persistence()
+    heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    broker_status = _failover.get_status()
+    return {
+        "status": "ok" if persistence.get("ok") else "degraded",
+        "version": APP_VERSION,
+        "timestamp_ist": now.isoformat(),
+        "timezone": "Asia/Kolkata",
+        "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
+        "execution_mode": RISK_POLICY.EXECUTION_MODE,
+        "database": persistence,
+        "scheduler": {
+            "worker_heartbeat": heartbeat,
+            "jobs": [
+                "kotak_session_refresh (09:00, 13:00 IST Mon-Fri)",
+                "market_scan_heartbeat (30s interval)",
+                "market_news_poll (7m interval during market hours)",
+                "eod_1500_squareoff (15:00 IST Mon-Fri)",
+                "eod_1530_report (15:30 IST Mon-Fri)",
+                "eod_1545_learning (15:45 IST Mon-Fri)",
+                "fii_dii_1830_collection (18:30 IST Mon-Fri)",
+            ],
+        },
+        "risk_limits": {
+            "combined_daily_intraday_options_limit": RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK,
+            "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
+            "swing_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
+            "virtual_capital": RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL,
+            "intraday_entry_cutoff": RISK_POLICY.INTRADAY_ENTRY_CUTOFF.strftime("%H:%M"),
+            "intraday_force_squareoff": RISK_POLICY.INTRADAY_FORCE_SQUAREOFF.strftime("%H:%M"),
+        },
+        "active_provider": broker_status["active_provider"],
+        "data_status": broker_status["data_status"],
+    }
 
 
 @app.get("/api/health")
@@ -319,6 +386,9 @@ def run_scanner():
         bias = "BULLISH" if e9 > e21 else "BEARISH"
         sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
         tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
+        micro = _intelligence.analyze_symbol_microstructure(
+            sym, q, hist.get("candles", []), data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
+        )
         setups.append({
             "symbol": sym,
             "ltp": q.ltp,
@@ -330,6 +400,8 @@ def run_scanner():
             "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
             "stop_loss": sl,
             "target_price": tgt,
+            "order_flow": micro.get("order_flow") or {},
+            "volume_analysis": micro.get("volume_analysis") or {},
         })
     candles_map: Dict[str, Dict[str, Any]] = {}
     for sym, q in quotes.items():
@@ -464,9 +536,10 @@ def trade_detail(order_id: str):
 @app.get("/api/intelligence/overview", dependencies=[Depends(verify_api_key)])
 def intelligence_overview():
     now = datetime.now(IST)
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    all_syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *SECTOR_INDICES]))
+    quotes = _failover.get_quotes(all_syms, allow_demo_preview=True)
     candles_map: Dict[str, Dict[str, Any]] = {}
-    for sym in DEFAULT_UNIVERSE:
+    for sym in all_syms:
         if sym == "INDIAVIX":
             continue
         candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
@@ -492,12 +565,70 @@ def intelligence_symbol(symbol: str):
 
 @app.post("/api/intelligence/fii-dii", dependencies=[Depends(verify_api_key)])
 def ingest_fii_dii(req: FiiDiiRequest):
+    _ledger.upsert_fii_dii_history(
+        trade_date=req.trade_date,
+        fii_cash_net=req.fii_net_cr,
+        dii_cash_net=req.dii_net_cr,
+        raw_source=req.source,
+    )
     return _intelligence.set_fii_dii_snapshot(
         fii_net_cr=req.fii_net_cr,
         dii_net_cr=req.dii_net_cr,
         trade_date=req.trade_date,
         source=req.source,
     )
+
+
+@app.get("/api/market/fii-dii", dependencies=[Depends(verify_api_key)])
+def get_market_fii_dii(days: int = 30):
+    history = _ledger.get_fii_dii_history(days=days)
+    latest = history[0] if history else None
+    last_7 = history[:7]
+    last_30 = history[:30]
+    return {
+        "status": "LIVE" if history else "UNAVAILABLE",
+        "days_requested": days,
+        "count": len(history),
+        "latest": latest,
+        "summary_7d": {
+            "fii_cash_net": round(sum(r["fii_cash_net"] for r in last_7), 2),
+            "dii_cash_net": round(sum(r["dii_cash_net"] for r in last_7), 2),
+            "total_net": round(sum(r["total_net"] for r in last_7), 2),
+        },
+        "summary_30d": {
+            "fii_cash_net": round(sum(r["fii_cash_net"] for r in last_30), 2),
+            "dii_cash_net": round(sum(r["dii_cash_net"] for r in last_30), 2),
+            "total_net": round(sum(r["total_net"] for r in last_30), 2),
+        },
+        "history": history,
+    }
+
+
+@app.post("/api/market/fii-dii/collect", dependencies=[Depends(verify_api_key)])
+def trigger_fii_dii_collect():
+    res = _fii_collector.collect_and_store(_ledger, intelligence=_intelligence)
+    _ledger.append_audit_log("FII_DII_MANUAL_COLLECT", {"ok": res.get("ok"), "status": res.get("status")})
+    return res
+
+
+@app.get("/api/market/news", dependencies=[Depends(verify_api_key)])
+def get_market_news(symbol: Optional[str] = None, limit: int = 50):
+    items = _ledger.get_market_news(symbol=symbol, limit=limit)
+    return {
+        "status": "LIVE" if items else "UNAVAILABLE",
+        "count": len(items),
+        "symbol": symbol.upper() if symbol else None,
+        "items": items,
+        "last_polled_at": _news_service.last_polled_at,
+    }
+
+
+@app.post("/api/market/news/refresh", dependencies=[Depends(verify_api_key)])
+async def refresh_market_news():
+    tracked = {s for s in DEFAULT_UNIVERSE if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")}
+    res = await _news_service.poll_announcements_async(_ledger, intelligence=_intelligence, tracked_symbols=tracked)
+    _ledger.append_audit_log("MARKET_NEWS_REFRESH", {"ok": res.get("ok"), "inserted": res.get("inserted", 0)})
+    return res
 
 
 @app.get("/api/journal", dependencies=[Depends(verify_api_key)])

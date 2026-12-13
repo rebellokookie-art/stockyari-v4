@@ -77,7 +77,9 @@ class CapitalAllocationAgent:
         daily_setups = [s for s in ranked_setups if s["asset_type"] in (AssetType.EQUITY_INTRADAY, AssetType.OPTIONS)]
         swing_setups = [s for s in ranked_setups if s["asset_type"] == AssetType.EQUITY_SWING]
 
-        # Dynamic proportional allocation across top daily setups
+        # Dynamic proportional allocation across top daily setups (cap count so each receives >= ₹250)
+        max_slots = max(1, min(5, int(daily_left // 300.0) or 1))
+        daily_setups = daily_setups[:max_slots]
         if daily_setups and daily_left > 0:
             total_score = sum(s["quality_score"] for s in daily_setups)
             for s in daily_setups:

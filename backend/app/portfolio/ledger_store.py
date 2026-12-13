@@ -13,7 +13,9 @@ from app.db.models import (
     AppSettingModel,
     AuditLogModel,
     Base,
+    FiiDiiHistoryModel,
     JournalEntryModel,
+    MarketNewsModel,
     RiskStateModel,
     TelegramDeliveryLogModel,
     TradeModel,
@@ -442,3 +444,156 @@ class PersistentLedgerStore:
                 }
                 for r in rows
             ]
+
+    # --- V4.3 FII/DII History & Market News Persistence ---
+    def upsert_fii_dii_history(
+        self,
+        trade_date: str,
+        fii_cash_net: float,
+        dii_cash_net: float,
+        fii_fno_net: float = 0.0,
+        total_net: Optional[float] = None,
+        raw_source: str = "NSE_FII_DII",
+        fetched_at: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        tot = round(float(total_net if total_net is not None else (fii_cash_net + dii_cash_net)), 2)
+        ts = fetched_at or datetime.utcnow().isoformat()
+        if not self.db_available:
+            return {
+                "date": trade_date,
+                "fii_cash_net": round(float(fii_cash_net), 2),
+                "fii_fno_net": round(float(fii_fno_net), 2),
+                "dii_cash_net": round(float(dii_cash_net), 2),
+                "total_net": tot,
+                "raw_source": raw_source,
+                "fetched_at": ts,
+            }
+        with self._lock:
+            with self.SessionLocal() as session:
+                row = session.query(FiiDiiHistoryModel).filter(FiiDiiHistoryModel.date == trade_date).first()
+                if row is None:
+                    row = FiiDiiHistoryModel(
+                        date=trade_date,
+                        fii_cash_net=round(float(fii_cash_net), 2),
+                        fii_fno_net=round(float(fii_fno_net), 2),
+                        dii_cash_net=round(float(dii_cash_net), 2),
+                        total_net=tot,
+                        raw_source=raw_source,
+                        fetched_at=ts,
+                    )
+                    session.add(row)
+                else:
+                    row.fii_cash_net = round(float(fii_cash_net), 2)
+                    row.fii_fno_net = round(float(fii_fno_net), 2)
+                    row.dii_cash_net = round(float(dii_cash_net), 2)
+                    row.total_net = tot
+                    row.raw_source = raw_source
+                    row.fetched_at = ts
+                session.commit()
+                return {
+                    "date": row.date,
+                    "fii_cash_net": row.fii_cash_net,
+                    "fii_fno_net": row.fii_fno_net,
+                    "dii_cash_net": row.dii_cash_net,
+                    "total_net": row.total_net,
+                    "raw_source": row.raw_source,
+                    "fetched_at": row.fetched_at,
+                }
+
+    def get_fii_dii_history(self, days: int = 30) -> List[Dict[str, Any]]:
+        if not self.db_available:
+            return []
+        limit = max(1, min(int(days), 365))
+        with self.SessionLocal() as session:
+            rows = (
+                session.query(FiiDiiHistoryModel)
+                .order_by(FiiDiiHistoryModel.date.desc())
+                .limit(limit)
+                .all()
+            )
+            return [
+                {
+                    "date": r.date,
+                    "fii_cash_net": r.fii_cash_net,
+                    "fii_fno_net": r.fii_fno_net or 0.0,
+                    "dii_cash_net": r.dii_cash_net,
+                    "total_net": r.total_net,
+                    "raw_source": r.raw_source,
+                    "fetched_at": r.fetched_at,
+                }
+                for r in rows
+            ]
+
+    def upsert_market_news(self, items: List[Dict[str, Any]]) -> int:
+        if not self.db_available or not items:
+            return 0
+        inserted = 0
+        now_ts = datetime.utcnow().isoformat()
+        with self._lock:
+            with self.SessionLocal() as session:
+                for item in items:
+                    ann_id = str(item.get("announcement_id") or "").strip()
+                    if not ann_id:
+                        continue
+                    existing = (
+                        session.query(MarketNewsModel)
+                        .filter(MarketNewsModel.announcement_id == ann_id)
+                        .first()
+                    )
+                    if existing is None:
+                        session.add(
+                            MarketNewsModel(
+                                announcement_id=ann_id,
+                                symbol=str(item.get("symbol") or "MARKET").upper(),
+                                category=str(item.get("category") or "CORPORATE_ACTION"),
+                                headline=str(item.get("headline") or ""),
+                                summary=str(item.get("summary") or ""),
+                                impact_level=str(item.get("impact_level") or "MEDIUM").upper(),
+                                source=str(item.get("source") or "NSE_ANNOUNCEMENTS"),
+                                published_at=str(item.get("published_at") or now_ts),
+                                fetched_at=str(item.get("fetched_at") or now_ts),
+                                url=str(item.get("url") or ""),
+                            )
+                        )
+                        inserted += 1
+                session.commit()
+        return inserted
+
+    def get_market_news(self, symbol: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        if not self.db_available:
+            return []
+        cap = max(1, min(int(limit), 200))
+        with self.SessionLocal() as session:
+            q = session.query(MarketNewsModel)
+            if symbol:
+                q = q.filter(MarketNewsModel.symbol == symbol.strip().upper())
+            rows = q.order_by(MarketNewsModel.published_at.desc(), MarketNewsModel.id.desc()).limit(cap).all()
+            return [
+                {
+                    "announcement_id": r.announcement_id,
+                    "symbol": r.symbol,
+                    "category": r.category,
+                    "headline": r.headline,
+                    "summary": r.summary,
+                    "impact_level": r.impact_level,
+                    "source": r.source,
+                    "published_at": r.published_at,
+                    "fetched_at": r.fetched_at,
+                    "url": r.url,
+                }
+                for r in rows
+            ]
+
+    def check_read_write_persistence(self) -> Dict[str, Any]:
+        if not self.db_available:
+            return {"ok": False, "backend": "unavailable", "error": "db_available is False"}
+        probe_key = "__health_persistence_probe__"
+        probe_val = {"ts": datetime.utcnow().isoformat()}
+        try:
+            self.save_setting(probe_key, probe_val)
+            loaded = self.get_settings().get(probe_key)
+            ok = isinstance(loaded, dict) and loaded.get("ts") == probe_val["ts"]
+            backend = "postgresql" if self.db_url.startswith("postgresql") else "sqlite"
+            return {"ok": ok, "backend": backend}
+        except Exception as exc:
+            return {"ok": False, "backend": "error", "error": str(exc)}

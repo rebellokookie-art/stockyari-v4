@@ -42,6 +42,10 @@ class MarketDataRecord:
     bid: Optional[float] = None
     ask: Optional[float] = None
     volume: int = 0
+    bid_qty: int = 0
+    ask_qty: int = 0
+    depth_bids: List[Dict[str, Any]] = field(default_factory=list)
+    depth_asks: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def delay_seconds(self) -> float:

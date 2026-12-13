@@ -1,13 +1,28 @@
-import React from "react";
-import { IntelligenceOverview } from "../types";
+import React, { useState } from "react";
+import { FiiDiiHistoryResponse, IntelligenceOverview, MarketNewsItem } from "../types";
 
 interface Props {
   intel: IntelligenceOverview | null;
+  fiiHistory: FiiDiiHistoryResponse | null;
+  newsItems: MarketNewsItem[];
   loading: boolean;
   onRefresh: () => void;
+  onCollectFiiDii?: () => void;
+  onRefreshNews?: () => void;
 }
 
-export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh }) => {
+export const IntelligenceView: React.FC<Props> = ({
+  intel,
+  fiiHistory,
+  newsItems,
+  loading,
+  onRefresh,
+  onCollectFiiDii,
+  onRefreshNews,
+}) => {
+  const [fiiWindow, setFiiWindow] = useState<"7d" | "30d">("7d");
+  const [newsSymbolFilter, setNewsSymbolFilter] = useState<string>("");
+
   if (loading && !intel) {
     return <div className="card">Loading market intelligence, VIX, breadth, and order-flow...</div>;
   }
@@ -27,6 +42,11 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
   }
 
   const { regime, india_vix, fii_dii, breadth_and_sectors, symbol_microstructure } = intel;
+  const fiiSummary = fiiWindow === "7d" ? fiiHistory?.summary_7d : fiiHistory?.summary_30d;
+  const fiiRows = (fiiHistory?.history || []).slice(0, fiiWindow === "7d" ? 7 : 30);
+  const filteredNews = newsSymbolFilter.trim()
+    ? newsItems.filter((n) => n.symbol.includes(newsSymbolFilter.trim().toUpperCase()))
+    : newsItems;
 
   return (
     <>
@@ -56,7 +76,9 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
             <span>India VIX & Volatility</span>
             <span className={`badge badge-${india_vix.status}`}>{india_vix.status}</span>
           </div>
-          <div className="kpi-value">{india_vix.vix ?? "--"} · {india_vix.regime.replace(/_/g, " ")}</div>
+          <div className="kpi-value">
+            {india_vix.vix ?? "--"} · {india_vix.regime.replace(/_/g, " ")}
+          </div>
           <div style={{ fontSize: 12, marginTop: 6 }}>{india_vix.impact}</div>
           <div className="kpi-label" style={{ marginTop: 6 }}>
             Source: {india_vix.source} · Conf {india_vix.confidence}%
@@ -66,9 +88,58 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
         <div className="card">
           <div className="card-title">
             <span>FII / DII Institutional Flow</span>
-            <span className={`badge badge-${fii_dii.status}`}>{fii_dii.status}</span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <button
+                className={`btn btn-sm ${fiiWindow === "7d" ? "btn-primary" : "btn-secondary"}`}
+                onClick={() => setFiiWindow("7d")}
+              >
+                7D
+              </button>
+              <button
+                className={`btn btn-sm ${fiiWindow === "30d" ? "btn-primary" : "btn-secondary"}`}
+                onClick={() => setFiiWindow("30d")}
+              >
+                30D
+              </button>
+              {onCollectFiiDii && (
+                <button className="btn btn-secondary btn-sm" onClick={onCollectFiiDii}>
+                  Collect
+                </button>
+              )}
+              <span className={`badge badge-${fii_dii.status}`}>{fii_dii.status}</span>
+            </div>
           </div>
-          {fii_dii.status === "LIVE" ? (
+          {fiiSummary && fiiRows.length > 0 ? (
+            <>
+              <div className="grid-2" style={{ marginBottom: 6 }}>
+                <div className="kpi-box">
+                  <div className="kpi-label">{fiiWindow.toUpperCase()} FII Cash Net</div>
+                  <div className={`kpi-value ${fiiSummary.fii_cash_net >= 0 ? "text-green" : "text-red"}`}>
+                    ₹{fiiSummary.fii_cash_net.toFixed(1)} Cr
+                  </div>
+                </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">{fiiWindow.toUpperCase()} DII Cash Net</div>
+                  <div className={`kpi-value ${fiiSummary.dii_cash_net >= 0 ? "text-green" : "text-red"}`}>
+                    ₹{fiiSummary.dii_cash_net.toFixed(1)} Cr
+                  </div>
+                </div>
+              </div>
+              <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 140, overflowY: "auto" }}>
+                {fiiRows.slice(0, 7).map((r) => (
+                  <div key={r.date} className="row" style={{ fontSize: 11 }}>
+                    <span className="tabular">{r.date}</span>
+                    <span className={`tabular ${r.fii_cash_net >= 0 ? "text-green" : "text-red"}`}>
+                      FII ₹{r.fii_cash_net >= 0 ? "+" : ""}{r.fii_cash_net}
+                    </span>
+                    <span className={`tabular ${r.dii_cash_net >= 0 ? "text-green" : "text-red"}`}>
+                      DII ₹{r.dii_cash_net >= 0 ? "+" : ""}{r.dii_cash_net}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : fii_dii.status === "LIVE" ? (
             <>
               <div className="grid-2" style={{ marginBottom: 6 }}>
                 <div className="kpi-box">
@@ -97,37 +168,47 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
 
       <div className="card">
         <div className="card-title">
-          <span>Market Breadth & Sector Strength</span>
-          <span className={`badge badge-${breadth_and_sectors.status}`}>{breadth_and_sectors.status}</span>
+          <span>Market Breadth & Sector Heatmap</span>
+          <span className={`badge badge-${breadth_and_sectors.status}`}>
+            {breadth_and_sectors.market_regime || breadth_and_sectors.status}
+          </span>
         </div>
         <div className="grid-4" style={{ marginBottom: 10 }}>
           <div className="kpi-box">
-            <div className="kpi-label">Advances</div>
-            <div className="kpi-value text-green">{breadth_and_sectors.advances}</div>
-          </div>
-          <div className="kpi-box">
-            <div className="kpi-label">Declines</div>
-            <div className="kpi-value text-red">{breadth_and_sectors.declines}</div>
+            <div className="kpi-label">Advances / Declines</div>
+            <div className="kpi-value">
+              <span className="text-green">{breadth_and_sectors.advances}</span> /{" "}
+              <span className="text-red">{breadth_and_sectors.declines}</span>
+            </div>
           </div>
           <div className="kpi-box">
             <div className="kpi-label">A/D Ratio</div>
             <div className="kpi-value">{breadth_and_sectors.ad_ratio}</div>
           </div>
           <div className="kpi-box">
-            <div className="kpi-label">Above EMA21</div>
-            <div className="kpi-value">{breadth_and_sectors.pct_above_ema21}%</div>
+            <div className="kpi-label">Above EMA20</div>
+            <div className="kpi-value">{breadth_and_sectors.pct_above_ema20 ?? breadth_and_sectors.pct_above_ema21}%</div>
+          </div>
+          <div className="kpi-box">
+            <div className="kpi-label">Above EMA50</div>
+            <div className="kpi-value">{breadth_and_sectors.pct_above_ema50 ?? "--"}%</div>
           </div>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        <div className="sector-heatmap">
           {breadth_and_sectors.sectors.map((sec) => (
-            <div key={sec.sector} className="row kpi-box" style={{ fontSize: 12 }}>
-              <span>
-                <strong>{sec.sector}</strong> ({sec.constituents})
-              </span>
-              <span className={`tabular ${sec.avg_change_pct >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+            <div
+              key={sec.sector}
+              className={`sector-tile ${sec.avg_change_pct >= 0.15 ? "pos" : sec.avg_change_pct <= -0.15 ? "neg" : ""}`}
+            >
+              <strong style={{ fontSize: 11 }}>{sec.sector}</strong>
+              <span
+                className={`tabular ${sec.avg_change_pct >= 0 ? "text-green" : "text-red"}`}
+                style={{ fontWeight: 700, fontSize: 13 }}
+              >
                 {sec.avg_change_pct >= 0 ? "+" : ""}
-                {sec.avg_change_pct}% · {sec.strength}
+                {sec.avg_change_pct}%
               </span>
+              <span className="kpi-label">{sec.strength}</span>
             </div>
           ))}
         </div>
@@ -135,7 +216,7 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
 
       <div className="card">
         <div className="card-title">
-          <span>Order-Flow, Volume Expansion & Breakout Confirmation</span>
+          <span>Order-Flow, Market Depth & Breakout Confirmation</span>
           <span className="kpi-label">Top {symbol_microstructure.length} Equities</span>
         </div>
         <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -151,9 +232,14 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
               </div>
               <div style={{ fontSize: 12, marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap" }}>
                 <span>Breakout: <strong>{m.breakout.state}</strong></span>
-                <span>RVOL: <strong>{m.volume_analysis.rvol}x</strong> ({m.volume_analysis.confirmation})</span>
-                <span>Order-Flow: <strong>{m.order_flow.pressure}</strong></span>
-                <span>Catalysts: <strong>{m.catalysts.status}</strong></span>
+                <span>RVOL: <strong>{m.volume_analysis.rvol}x</strong></span>
+                <span>Flow: <strong>{m.order_flow.pressure}</strong></span>
+                {(m.order_flow as any).bid_ask_imbalance_ratio != null && (
+                  <span>Bid/Ask: <strong>{(m.order_flow as any).bid_ask_imbalance_ratio}x</strong></span>
+                )}
+                {(m.order_flow as any).vwap_deviation_pct != null && (
+                  <span>VWAP Dev: <strong>{(m.order_flow as any).vwap_deviation_pct}%</strong></span>
+                )}
               </div>
               <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
                 {m.evidence[0]} · Source: {m.source}
@@ -161,6 +247,48 @@ export const IntelligenceView: React.FC<Props> = ({ intel, loading, onRefresh })
             </div>
           ))}
         </div>
+      </div>
+
+      <div className="card">
+        <div className="card-title">
+          <span>Corporate Announcements & News Catalysts</span>
+          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <input
+              className="input"
+              style={{ width: 110, padding: "4px 8px", fontSize: 12 }}
+              placeholder="Symbol..."
+              value={newsSymbolFilter}
+              onChange={(e) => setNewsSymbolFilter(e.target.value)}
+            />
+            {onRefreshNews && (
+              <button className="btn btn-secondary btn-sm" onClick={onRefreshNews}>
+                Refresh
+              </button>
+            )}
+          </div>
+        </div>
+        {filteredNews.length === 0 ? (
+          <div className="kpi-label">No corporate announcements ingested yet for this filter.</div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {filteredNews.slice(0, 12).map((n) => (
+              <div key={n.announcement_id} className="kpi-box" style={{ fontSize: 12 }}>
+                <div className="row">
+                  <span>
+                    <strong>{n.symbol}</strong> · {n.category}
+                  </span>
+                  <span className={`badge ${n.impact_level === "HIGH" ? "badge-LIVE" : "badge-DELAYED"}`}>
+                    {n.impact_level}
+                  </span>
+                </div>
+                <div style={{ marginTop: 3 }}>{n.headline}</div>
+                <div className="kpi-label" style={{ marginTop: 2 }}>
+                  {n.published_at} · {n.source}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </>
   );
