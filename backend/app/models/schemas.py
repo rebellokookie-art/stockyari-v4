@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -47,6 +48,15 @@ class MarketDataRecord:
     depth_bids: List[Dict[str, Any]] = field(default_factory=list)
     depth_asks: List[Dict[str, Any]] = field(default_factory=list)
     last_updated_at: Optional[datetime] = None
+
+    def executable_at(self, symbol: str, now: datetime, max_age: float) -> bool:
+        try:
+            age = (now - self.exchange_timestamp).total_seconds()
+            return (self.symbol.upper() == symbol.upper() and math.isfinite(self.ltp)
+                    and self.ltp > 0 and self.status in (DataStatus.LIVE, DataStatus.DELAYED)
+                    and 0 <= age <= max_age and self.delay_seconds <= max_age)
+        except (TypeError, ValueError, AttributeError):
+            return False
 
     @property
     def delay_seconds(self) -> float:

@@ -89,6 +89,8 @@ class BaseStrategyModule:
         return max(0, math.floor(min(budget, self.max_risk_inr) / rps))
 
     def evaluate(self, symbol: str, features: Dict[str, Any], regime: MarketRegime) -> StrategyEvaluation:
+        if features.get("data_status", "LIVE") not in ("LIVE", "DELAYED"):
+            return self._wait(symbol, "Reliable market data unavailable.")
         if self.suitable_regimes and regime not in self.suitable_regimes:
             return self._wait(symbol, f"Regime {regime.value} unsuitable for {self.strategy_name}.")
         rvol = float(features.get("rvol") or 0.0)

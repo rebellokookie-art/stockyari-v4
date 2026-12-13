@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import asyncio
@@ -125,8 +125,8 @@ class UpstoxTokenRequest(BaseModel):
 class PaperTradeRequest(BaseModel):
     proposal_id: Optional[str] = None
     symbol: str = Field(min_length=1, max_length=24)
-    asset_type: str = "EQUITY_INTRADAY"
-    side: str = "BUY"
+    asset_type: AssetType = AssetType.EQUITY_INTRADAY
+    side: Side = Side.BUY
     strategy_name: str = "MANUAL_PAPER"
     entry_price: Optional[float] = Field(default=None, gt=0)
     stop_loss: float = Field(gt=0)
@@ -137,7 +137,7 @@ class PaperTradeRequest(BaseModel):
 
 class CloseTradeRequest(BaseModel):
     exit_price: Optional[float] = None
-    reason: str = "MANUAL_EXIT"
+    reason: Literal["MANUAL_EXIT"] = "MANUAL_EXIT"
 
 
 class JournalRequest(BaseModel):
@@ -512,17 +512,12 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
     q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
-    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0 and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-    if req.exit_price and req.exit_price > 0:
-        exit_px = req.exit_price
-    elif valid_q:
-        exit_px = q.ltp
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="No live or cached market quote available for exit; provide an explicit exit_price.",
-        )
-    closed = _orchestrator.close_trade_by_id(order_id, exit_px, reason=req.reason)
+    now = datetime.now(IST)
+    if not q.executable_at(trade["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+        raise HTTPException(400, "Fresh LIVE or DELAYED market quote required for exit.")
+    if req.exit_price is not None and req.exit_price != q.ltp:
+        raise HTTPException(400, "Exit price must match the current quote.")
+    closed = _orchestrator.close_trade_by_id(order_id, q.ltp, reason=req.reason, now_ist=now)
     if not closed:
         raise HTTPException(status_code=400, detail="Trade is already closed")
     return {"trade": closed}
@@ -914,7 +909,7 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     closes = [float(c["close"]) for c in candles] if candles else []
     highs = [float(c["high"]) for c in candles] if candles else []
     lows = [float(c["low"]) for c in candles] if candles else []
-    vols = [int(c.get("volume") or 1000) for c in candles] if candles else []
+    vols = [int(c.get("volume") or 0) for c in candles] if candles else []
 
     indicators: Dict[str, Any] = {}
     if len(closes) >= 20:
@@ -984,12 +979,15 @@ def evaluate_strategies(symbol: str, timeframe: str = "15m"):
     q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
-    if len(candles) < 20:
-        return {"symbol": sym, "decision": "NO_TRADE", "reason": "Insufficient historical candles."}
+    if (len(candles) < 20 or hist.get("data_status") not in ("LIVE", "DELAYED")
+            or hist.get("interval", timeframe) != timeframe
+            or not q.executable_at(sym, datetime.now(IST), RISK_POLICY.MAX_DATA_STALENESS_SECONDS)):
+        result = run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+        return {**result, "data_status": "UNAVAILABLE", "reason": "Fresh quote and matching history required."}
     closes = [float(c["close"]) for c in candles]
     highs = [float(c["high"]) for c in candles]
     lows = [float(c["low"]) for c in candles]
-    vols = [int(c.get("volume") or 1000) for c in candles]
+    vols = [int(c.get("volume") or 0) for c in candles]
     st = supertrend(highs, lows, closes)
     m = macd(closes)
     bb = bollinger_bands(closes)

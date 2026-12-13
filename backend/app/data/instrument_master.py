@@ -457,6 +457,9 @@ class InstrumentMasterService:
     ) -> Dict[str, Any]:
         now = (now_ist or _now_ist()).astimezone(IST)
         now_iso = now.isoformat()
+        # Older multi-agent callers used (records, provider, segment).
+        if exchange_segment in ("KOTAK_NEO_API", "UPSTOX_API"):
+            provider, exchange_segment = exchange_segment, provider
         seg_l = exchange_segment.strip().lower()
 
         deduped: Dict[str, Dict[str, Any]] = {}

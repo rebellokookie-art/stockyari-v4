@@ -188,6 +188,9 @@ class TestStockYariV4Integration(unittest.TestCase):
 
             # 15:00 IST square-off closes Intraday but preserves Swing
             eod = datetime(2026, 12, 11, 15, 1, tzinfo=IST)
+            self.assertEqual(orch2.force_square_off_intraday({"RELIANCE": moved_q}, now_ist=eod), [])
+            moved_q = MarketDataRecord("RELIANCE", 1315.0, "KOTAK_NEO_API", eod, eod, DataStatus.LIVE)
+            live_tcs = MarketDataRecord("TCS", 4000.0, "KOTAK_NEO_API", eod, eod, DataStatus.LIVE)
             closed_ids = orch2.force_square_off_intraday({"RELIANCE": moved_q, "TCS": live_tcs}, now_ist=eod)
             self.assertEqual(len(closed_ids), 1)
             remaining_open = ledger2.get_open_trades()

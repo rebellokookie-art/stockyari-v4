@@ -1,4 +1,6 @@
 import logging
+import math
+import threading
 import os
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
@@ -20,7 +22,7 @@ from app.models.schemas import (
 )
 from app.risk.engine import DeterministicRiskEngine
 from app.execution.paper_gateway import PaperExecutionGateway
-from app.portfolio.ledger_store import PersistentLedgerStore
+from app.portfolio.ledger_store import PersistentLedgerStore, TradeConflict
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator, TradeReviewAgent
 from app.autonomy.agents import (
@@ -72,6 +74,8 @@ class AutonomousOrchestrator:
         self.trade_reviewer = TradeReviewAgent()
         self.last_specialist_packets: Dict[str, Dict[str, Any]] = {}
         self.control = AutonomyControlState()
+        self._entry_lock = threading.RLock()
+        self._risk_day = None
         self._logger = logging.getLogger("stockyari.orchestrator")
 
     def recover_and_reconcile_on_restart(self) -> bool:
@@ -80,6 +84,25 @@ class AutonomousOrchestrator:
             self.control.reconciled_after_restart = False
             return False
 
+        self._refresh_risk_day(datetime.now(IST), force=True)
+
+        saved_ctrl = self.ledger.load_state("autonomy_control")
+        if isinstance(saved_ctrl, dict):
+            for k, v in saved_ctrl.items():
+                if hasattr(self.control, k) and k != "reconciled_after_restart":
+                    setattr(self.control, k, v)
+
+        self.control.reconciled_after_restart = True
+        self.control.current_agent_state = "RECONCILED_READY"
+        return True
+
+    def _refresh_risk_day(self, now, force=False):
+        today_ist = now.strftime("%Y-%m-%d")
+        if self._risk_day == today_ist and not force:
+            return
+        if self._risk_day and self._risk_day != today_ist:
+            self.risk.daily_loss_locked = False
+            self.risk.warning_2400_triggered = False
         open_trades = self.ledger.get_open_trades()
         all_trades = self.ledger.get_all_trades()
 
@@ -91,7 +114,6 @@ class AutonomousOrchestrator:
         for t in all_trades:
             self.gateway.seen_proposal_ids.add(t["proposal_id"])
 
-        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
         realized_today = sum(
             t["net_pnl"]
             for t in all_trades
@@ -106,16 +128,9 @@ class AutonomousOrchestrator:
             and (t["status"] == "OPEN" or (t.get("closed_at") or "").startswith(today_ist))
         )
         self.risk.update_intraday_options_mtm(realized_today, 0.0)
-
-        saved_ctrl = self.ledger.load_state("autonomy_control")
-        if isinstance(saved_ctrl, dict):
-            for k, v in saved_ctrl.items():
-                if hasattr(self.control, k) and k != "reconciled_after_restart":
-                    setattr(self.control, k, v)
-
-        self.control.reconciled_after_restart = True
-        self.control.current_agent_state = "RECONCILED_READY"
-        return True
+        if self.ledger.load_state(f"loss_lock:{today_ist}"):
+            self.risk.daily_loss_locked = True
+        self._risk_day = today_ist
 
     def check_fail_safes(self) -> Optional[str]:
         if not self.ledger.check_health():
@@ -188,11 +203,20 @@ class AutonomousOrchestrator:
         is_holiday: bool = False,
     ) -> Dict[str, Any]:
         """Single authoritative path for both autonomous and manual paper trade execution."""
+        with self._entry_lock:
+            self._refresh_risk_day(now_ist)
+            return self._execute_entry(proposal, quote, now_ist, is_holiday)
+
+    def _execute_entry(self, proposal, quote, now_ist, is_holiday):
         if proposal.asset_type == AssetType.OPTIONS:
             reason = "Options paper execution is disabled until leg-level mark-to-market and safe exit valuation are implemented."
             self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
             return {"approved": False, "reason": reason}
 
+        if proposal.proposal_id in self.gateway.seen_proposal_ids:
+            return {"approved": False, "reason": "Duplicate proposal."}
+        if not quote.executable_at(proposal.symbol, now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+            return {"approved": False, "reason": f"Invalid, stale or mismatched {quote.status.value} quote."}
         val: RiskValidationResult = self.risk.validate_proposal(
             proposal, quote, now_ist, is_market_holiday=is_holiday
         )
@@ -200,11 +224,17 @@ class AutonomousOrchestrator:
             self.ledger.append_audit_log("RISK_REJECTED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": val.reason})
             return {"approved": False, "reason": val.reason}
 
-        order = self.gateway.execute_paper_order(proposal, val.approved_quantity, now_ist)
-        if order.status != "FILLED" or order.quantity <= 0:
+        available = quote.ask_qty if proposal.side == Side.BUY else quote.bid_qty
+        order = self.gateway.execute_paper_order(proposal, val.approved_quantity, now_ist, displayed_qty=available)
+        bucket = "open_swing_risk" if proposal.asset_type == AssetType.EQUITY_SWING else "intraday_options_allocated_risk"
+        filled_risk = abs(order.fill_price - order.stop_loss) * order.quantity
+        if order.status not in ("FILLED", "PARTIAL_FILL") or order.quantity <= 0:
+            setattr(self.risk, bucket, max(0, getattr(self.risk, bucket) - val.allocated_risk))
             self.ledger.append_audit_log("PAPER_RECOVERED_FLAT", {"order_id": order.order_id, "symbol": order.symbol, "status": order.status})
             return {"approved": False, "reason": f"Order recovered flat ({order.status}); no position opened."}
 
+        setattr(self.risk, bucket, getattr(self.risk, bucket) - val.allocated_risk + filled_risk)
+        val.allocated_risk = filled_risk
         agent_name = "Manual Paper Trade" if proposal.strategy_name == "MANUAL_PAPER" else "Strategy Agent"
         risk_unit = max(0.01, abs(order.fill_price - order.stop_loss))
         target_1 = order.target_price
@@ -216,6 +246,8 @@ class AutonomousOrchestrator:
             )
 
         ctx = dict(proposal.trade_context or {})
+        ctx["execution"] = {"status": order.status, "requested": order.requested_quantity,
+                            "filled": order.quantity, "cancelled": order.requested_quantity - order.quantity}
         if "explanation" not in ctx:
             ctx["explanation"] = build_transparent_trade_explanation(
                 {
@@ -264,7 +296,15 @@ class AutonomousOrchestrator:
             "data_status": quote.status.value,
             "data_provider": quote.source,
         }
-        self.ledger.save_trade(trade_dict)
+        try:
+            self.ledger.save_trade(trade_dict, opening=True)
+        except Exception as exc:
+            setattr(self.risk, bucket, max(0, getattr(self.risk, bucket) - filled_risk))
+            self.gateway.open_positions.pop(order.order_id, None)
+            order.status = "REJECTED"
+            if isinstance(exc, TradeConflict):
+                return {"approved": False, "reason": str(exc)}
+            raise
         self.ledger.append_audit_log("RISK_VALIDATED", {
             "order_id": order.order_id,
             "proposal_id": order.proposal_id,
@@ -287,6 +327,8 @@ class AutonomousOrchestrator:
 
     def close_trade_by_id(self, order_id: str, exit_price: float, reason: str = "MANUAL_EXIT", now_ist: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
+        if not math.isfinite(exit_price) or exit_price <= 0 or reason.upper() == "OPEN":
+            return None
         trade = self.ledger.get_trade(order_id)
         if not trade or trade["status"] != "OPEN":
             return None
@@ -307,7 +349,10 @@ class AutonomousOrchestrator:
             self.ledger.append_audit_log("TRADE_REVIEW_COMPLETED", {"order_id": order_id, "symbol": trade["symbol"], "findings": rev_rep.supporting_evidence})
         except Exception as exc:
             self._logger.warning("Post-trade review failed for %s: %s", order_id, exc)
-        self.ledger.save_trade(trade)
+        try:
+            self.ledger.save_trade(trade)
+        except TradeConflict:
+            return None
         if order_id in self.gateway.open_positions:
             self.gateway.open_positions[order_id].status = reason
             del self.gateway.open_positions[order_id]
@@ -322,6 +367,8 @@ class AutonomousOrchestrator:
                 and (t.get("closed_at") or "").startswith(today_ist)
             )
             self.risk.update_intraday_options_mtm(realized_intraday, 0.0)
+            if self.risk.daily_loss_locked:
+                self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
         else:
             self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - float(trade["allocated_risk"]))
 
@@ -335,12 +382,7 @@ class AutonomousOrchestrator:
         for t in self.ledger.get_open_trades():
             if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 q = quotes.get(t["symbol"])
-                if (
-                    q
-                    and q.ltp > 0
-                    and q.status in (DataStatus.LIVE, DataStatus.DELAYED)
-                    and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-                ):
+                if q and q.executable_at(t["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                     res = self.close_trade_by_id(t["order_id"], q.ltp, reason="EOD_1500_SQUAREOFF", now_ist=now)
                     if res:
                         closed.append(t["order_id"])
@@ -365,6 +407,7 @@ class AutonomousOrchestrator:
         is_holiday: bool = False,
     ) -> Dict:
         self.control.last_scan_at = now_ist.isoformat()
+        self._refresh_risk_day(now_ist)
         self.control.current_agent_state = "SCANNING"
         self.last_specialist_packets = {}
 
@@ -540,17 +583,15 @@ class AutonomousOrchestrator:
 
         for t in open_trades:
             q = quotes.get(t["symbol"])
-            if (
-                not q
-                or q.ltp <= 0
-                or q.status not in (DataStatus.LIVE, DataStatus.DELAYED)
-                or q.delay_seconds > RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-            ):
+            if not q or not q.executable_at(t["symbol"], now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                 continue
 
             old_sl = float(t["stop_loss"])
             if self._apply_trailing_sl(t, q.ltp):
-                self.ledger.save_trade(t)
+                try:
+                    self.ledger.save_trade(t)
+                except TradeConflict:
+                    continue
                 self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "old_sl": old_sl, "new_sl": t["stop_loss"]})
                 self.notifier.send_trailing_sl_update(t, old_sl, float(t["stop_loss"]))
 
@@ -575,6 +616,8 @@ class AutonomousOrchestrator:
                     unrealized_intraday += mtm
 
         alerts = self.risk.update_intraday_options_mtm(realized_intraday, unrealized_intraday)
+        if self.risk.daily_loss_locked:
+            self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
         for a in alerts:
             if "RISK_WARNING_2400" in a:
                 self.notifier.send_daily_risk_warning(self.risk.intraday_options_daily_loss, today_ist)
