@@ -25,7 +25,7 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
-from app.strategies.indicators import adx, atr, bollinger_bands, detect_false_breakout, ema, macd, relative_volume, rsi, support_resistance, supertrend, vwap
+from app.strategies.indicators import atr, ema, market_features, rsi, vwap
 from app.data.instrument_master import InstrumentMasterService
 from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator
 from app.strategies.strategy_suite import run_strategy_suite
@@ -286,7 +286,7 @@ def kotak_login(req: KotakLoginRequest):
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
     _failover.active_provider = _failover.kotak.provider_name()
-    _failover.active_data_status = "LIVE"
+    _failover.active_data_status = "UNAVAILABLE"
     return res
 
 
@@ -499,7 +499,10 @@ def execute_paper_trade(req: PaperTradeRequest):
             },
         },
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
+    if is_trading_day and _orchestrator.risk.check_session_window(now):
+        raise HTTPException(400, "Outside regular market session.")
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
@@ -539,6 +542,7 @@ def list_trades():
 
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
+    _orchestrator.refresh_risk(datetime.now(IST))
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
     quotes = _failover.get_quotes(syms, allow_demo_preview=False)
@@ -547,6 +551,7 @@ def portfolio_summary():
 
 @app.get("/api/portfolio/analytics", dependencies=[Depends(verify_api_key)])
 def portfolio_analytics():
+    _orchestrator.refresh_risk(datetime.now(IST))
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
     quotes = _failover.get_quotes(syms, allow_demo_preview=False)
@@ -782,6 +787,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
         max_theoretical_loss=max_loss,
         lot_size=lot_sz,
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
@@ -906,35 +912,9 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
-    closes = [float(c["close"]) for c in candles] if candles else []
-    highs = [float(c["high"]) for c in candles] if candles else []
-    lows = [float(c["low"]) for c in candles] if candles else []
-    vols = [int(c.get("volume") or 0) for c in candles] if candles else []
-
-    indicators: Dict[str, Any] = {}
-    if len(closes) >= 20:
-        st = supertrend(highs, lows, closes)
-        m = macd(closes)
-        bb = bollinger_bands(closes)
-        sr = support_resistance(highs, lows)
-        indicators = {
-            "ltp": q.ltp if q.ltp > 0 else closes[-1],
-            "ema20": ema(closes, 20),
-            "ema50": ema(closes, min(50, len(closes))),
-            "rsi14": rsi(closes),
-            "atr14": atr(highs, lows, closes),
-            "adx14": adx(highs, lows, closes),
-            "vwap": vwap(closes[-20:], vols[-20:]),
-            "rvol": relative_volume(vols),
-            "macd_hist": m["hist"],
-            "supertrend_direction": st["direction"],
-            "bb_upper": bb["upper"],
-            "bb_lower": bb["lower"],
-            "support": sr["support"],
-            "resistance": sr["resistance"],
-            "false_breakout": detect_false_breakout(highs, lows, closes),
-            "data_status": hist.get("data_status", q.status.value),
-        }
+    indicators = market_features(candles, q.ltp, hist.get("data_status"), timeframe) if (
+        hist.get("interval", timeframe) == timeframe and q.executable_at(sym, datetime.now(IST), 15)
+    ) else {}
 
     inst_meta = _instrument_master.get_instrument(sym)
     is_fo = bool(inst_meta and inst_meta.get('has_fno', False))
@@ -984,32 +964,10 @@ def evaluate_strategies(symbol: str, timeframe: str = "15m"):
             or not q.executable_at(sym, datetime.now(IST), RISK_POLICY.MAX_DATA_STALENESS_SECONDS)):
         result = run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
         return {**result, "data_status": "UNAVAILABLE", "reason": "Fresh quote and matching history required."}
-    closes = [float(c["close"]) for c in candles]
-    highs = [float(c["high"]) for c in candles]
-    lows = [float(c["low"]) for c in candles]
-    vols = [int(c.get("volume") or 0) for c in candles]
-    st = supertrend(highs, lows, closes)
-    m = macd(closes)
-    bb = bollinger_bands(closes)
-    sr = support_resistance(highs, lows)
-    features = {
-        "ltp": q.ltp if q.ltp > 0 else closes[-1],
-        "ema20": ema(closes, 20),
-        "ema50": ema(closes, min(50, len(closes))),
-        "rsi14": rsi(closes),
-        "atr14": atr(highs, lows, closes),
-        "adx14": adx(highs, lows, closes),
-        "vwap": vwap(closes[-20:], vols[-20:]),
-        "rvol": relative_volume(vols),
-        "macd_hist": m["hist"],
-        "supertrend_direction": st["direction"],
-        "bb_upper": bb["upper"],
-        "bb_lower": bb["lower"],
-        "support": sr["support"],
-        "resistance": sr["resistance"],
-        "false_breakout": detect_false_breakout(highs, lows, closes),
-        "is_fo_eligible": bool((_instrument_master.get_instrument(sym) or {}).get("has_fno", False)),
-    }
+    features = market_features(candles, q.ltp, hist["data_status"], timeframe)
+    if not features:
+        return run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+    closes, highs, lows = ([float(c[k]) for c in candles] for k in ("close", "high", "low"))
     regime = _backtest_engine._classify_causal_regime(closes, highs, lows)
     return run_strategy_suite(sym, features, regime)
 
@@ -1112,7 +1070,7 @@ if _FRONTEND_DIST.exists():
     def serve_pwa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found")
-        target = _FRONTEND_DIST / full_path
-        if full_path and target.is_file():
+        target = (_FRONTEND_DIST / full_path).resolve()
+        if full_path and target.is_relative_to(_FRONTEND_DIST) and target.is_file():
             return FileResponse(str(target))
         return FileResponse(str(_FRONTEND_DIST / "index.html"))

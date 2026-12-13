@@ -24,6 +24,8 @@ from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
 from app.models.schemas import AssetType, DataStatus, MarketRegime, Side
 from app.portfolio.ledger_store import PersistentLedgerStore
+from app.strategies.indicators import market_features
+from app.strategies.strategy_suite import run_strategy_suite
 from app.strategies.intraday import evaluate_intraday_setup
 from app.strategies.options_engine import generate_options_candidates
 from app.strategies.swing import evaluate_swing_setup
@@ -75,16 +77,26 @@ def is_nse_market_hours(now_ist: datetime) -> bool:
     return time(9, 15) <= t <= time(15, 30)
 
 
-def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailoverManager) -> float:
+def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailoverManager) -> Optional[float]:
+    benchmark = quotes.get("NIFTY")
+    if not benchmark or benchmark.status not in (DataStatus.LIVE, DataStatus.DELAYED) or benchmark.ltp <= 0:
+        return None
+    if benchmark.change_pct is not None:
+        return benchmark.change_pct
     hist = failover.get_historical_candles("NIFTY", interval="15m", days=2)
     if hist.get("data_status") not in ("LIVE", "DELAYED"):
-        return 0.0
+        return None
     candles = hist.get("candles", [])
     if len(candles) >= 2 and candles[0]["close"] > 0:
-        prev_close = candles[0]["close"]
+        today = benchmark.received_timestamp.date().isoformat()
+        prior = [c for c in candles if str(c.get("ts", ""))[:10] < today]
+        # Intraday-only history: compare against the session opening bar.
+        prev_close = (prior[-1] if prior else candles[0])["close"]
+        if prev_close <= 0:
+            return None
         cur_close = quotes["NIFTY"].ltp if ("NIFTY" in quotes and quotes["NIFTY"].ltp > 0) else candles[-1]["close"]
         return round(((cur_close - prev_close) / prev_close) * 100.0, 2)
-    return 0.0
+    return None
 
 
 def build_scanner_candidates(
@@ -127,12 +139,18 @@ def build_scanner_candidates(
             inst = inst_master.get_instrument(sym)
             if inst is None or not inst.get("is_active", True) or not inst.get("is_valid", True):
                 continue
-        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
+        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.delay_seconds > 15:
             continue
         hist = failover.get_historical_candles(sym, interval="15m", days=10)
         candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
 
+        if hist.get("interval", "15m") != "15m":
+            candles = []
         if len(candles) >= 5:
+            features = market_features(candles, q.ltp, hist["data_status"], "15m")
+            if len(candles) >= 20 and not features:
+                continue
+            selected = run_strategy_suite(sym, features, regime)["selected"] if features else None
             closes = [c["close"] for c in candles]
             highs = [c["high"] for c in candles]
             lows = [c["low"] for c in candles]
@@ -156,7 +174,15 @@ def build_scanner_candidates(
             )
             oflow = micro.get("order_flow") or {}
             vol_meta = micro.get("volume_analysis") or {}
-            if intraday_setup:
+            if selected and selected["asset_type"] == AssetType.EQUITY_INTRADAY.value:
+                candidates.append({
+                    **selected, "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
+                    "side": Side(selected["side"]), "asset_type": AssetType.EQUITY_INTRADAY,
+                    "indicators": features, "order_flow": oflow, "volume_analysis": vol_meta,
+                    "score": selected["quality_score"], "reasoning": selected["reason"],
+                    "proposed_risk": min(remaining_daily_budget, selected["max_risk_inr"]),
+                })
+            elif intraday_setup:
                 q_score = float(intraday_setup.get("quality_score", 75))
                 candidates.append({
                     "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
@@ -171,7 +197,7 @@ def build_scanner_candidates(
                     "score": q_score,
                     "order_flow": oflow,
                     "volume_analysis": vol_meta,
-                    "indicators": micro.get("indicators") or {},
+                    "indicators": features or micro.get("indicators") or {},
                     "reasoning": (
                         f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} "
                         f"RSI={intraday_setup['rsi']} Flow={oflow.get('pressure', 'BALANCED')}"
@@ -198,7 +224,7 @@ def build_scanner_candidates(
                         "score": q_score,
                         "order_flow": oflow,
                         "volume_analysis": vol_meta,
-                        "indicators": micro.get("indicators") or {},
+                        "indicators": features or micro.get("indicators") or {},
                         "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%, Flow={oflow.get('pressure', 'BALANCED')}",
                     })
     
@@ -248,7 +274,7 @@ def build_scanner_candidates(
                     "score": sw_score,
                     "order_flow": sw_micro.get("order_flow") or {},
                     "volume_analysis": sw_micro.get("volume_analysis") or {},
-                    "indicators": sw_micro.get("indicators") or {},
+                    "indicators": market_features(sw_candles, q.ltp, swing_hist["data_status"], "1d"),
                     "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
                 })
     return candidates
@@ -264,22 +290,33 @@ def run_single_worker_tick(
     is_trading_day, cal_reason = is_nse_trading_day(now)
     effective_holiday = is_holiday or (not is_trading_day)
 
-    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()] if orchestrator.ledger.check_health() else []
+    if not orchestrator.ledger.check_health():
+        return {"cycle": {"status": "BLOCKED", "reason": "Database unavailable.", "exits": [], "new_orders": []}}
+    orchestrator.refresh_risk(now)
+    open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
-    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=True, batch_size=50)
+    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=False, batch_size=50)
 
     # Run deterministic open-position stop-loss / target monitoring FIRST before full discovery scan
     priority_exits: List[str] = []
     if is_nse_market_hours(now) and not effective_holiday and open_syms:
-        priority_exits = orchestrator._monitor_open_positions(now, priority_quotes)
+        priority_exits = orchestrator._monitor_open_positions(now_ist or datetime.now(IST), priority_quotes)
 
-    dynamic_syms = failover.get_active_universe(limit=500)
+    # Rotate bounded pages instead of repeatedly scanning the first 60 symbols.
+    cursor = orchestrator.ledger.load_state("scan_cursor") or {}
+    offset = int(cursor.get("offset", 0))
+    dynamic_syms = failover.get_active_universe(limit=60, offset=offset)
+    if not dynamic_syms and offset:
+        offset = 0
+        dynamic_syms = failover.get_active_universe(limit=60)
+    if dynamic_syms and is_nse_market_hours(now) and not effective_holiday:
+        orchestrator.ledger.save_state("scan_cursor", {"offset": offset + 60 if len(dynamic_syms) == 60 else 0})
     if not dynamic_syms:
         dynamic_syms = list(DEFAULT_UNIVERSE)
     remaining_scan_syms = [s for s in dynamic_syms if s not in priority_quotes][:60]
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
-        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=True, batch_size=50))
+        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50))
     scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
         orchestrator.control.instrument_master_valid = failover.instrument_master.has_instruments()
@@ -316,6 +353,13 @@ def run_single_worker_tick(
             regime=regime,
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
         )
+        if now_ist is None:
+            # The network scan can outlast the 15-second execution window.
+            symbols = list(dict.fromkeys([*priority_syms, *(c["symbol"] for c in candidates)]))
+            quotes = failover.get_quotes_batch(symbols, allow_demo_preview=False, batch_size=50)
+            now = datetime.now(IST)
+            vix_quote = quotes.get("INDIAVIX")
+            vix = vix_quote.ltp if vix_quote and vix_quote.executable_at("INDIAVIX", now, 15) else None
         cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
         if priority_exits:
             cycle_res["exits"] = list(dict.fromkeys([*priority_exits, *(cycle_res.get("exits") or [])]))
@@ -333,7 +377,7 @@ def run_eod_squareoff(orchestrator: AutonomousOrchestrator, failover: MarketData
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     quotes = failover.get_quotes_batch(list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms])), allow_demo_preview=False)
-    closed = orchestrator.force_square_off_intraday(quotes, now_ist=now)
+    closed = orchestrator.force_square_off_intraday(quotes, now_ist=now_ist or datetime.now(IST))
     open_swing = sum(1 for t in orchestrator.ledger.get_open_trades() if t["asset_type"] == "EQUITY_SWING")
     summary = orchestrator.get_portfolio_summary(quotes)
     orchestrator.notifier.send_eod_squareoff_summary(
@@ -380,7 +424,7 @@ def run_post_market_learning(orchestrator: AutonomousOrchestrator) -> Dict[str, 
 
 def run_worker_forever(poll_seconds: int = 30):
     """Persistent APScheduler autonomous worker (Asia/Kolkata)."""
-    ledger = PersistentLedgerStore("stockyari_v4_ledger.db")
+    ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
     notifier = TelegramNotifier(ledger=ledger)
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()

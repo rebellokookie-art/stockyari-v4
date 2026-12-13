@@ -91,6 +91,8 @@ class BaseStrategyModule:
     def evaluate(self, symbol: str, features: Dict[str, Any], regime: MarketRegime) -> StrategyEvaluation:
         if features.get("data_status", "LIVE") not in ("LIVE", "DELAYED"):
             return self._wait(symbol, "Reliable market data unavailable.")
+        if features.get("timeframe", self.timeframe) != self.timeframe:
+            return self._wait(symbol, f"Requires {self.timeframe} candles.")
         if self.suitable_regimes and regime not in self.suitable_regimes:
             return self._wait(symbol, f"Regime {regime.value} unsuitable for {self.strategy_name}.")
         rvol = float(features.get("rvol") or 0.0)

@@ -96,6 +96,10 @@ class AutonomousOrchestrator:
         self.control.current_agent_state = "RECONCILED_READY"
         return True
 
+    def refresh_risk(self, now):
+        with self._entry_lock:
+            self._refresh_risk_day(now, force=True)
+
     def _refresh_risk_day(self, now, force=False):
         today_ist = now.strftime("%Y-%m-%d")
         if self._risk_day == today_ist and not force:
@@ -127,7 +131,8 @@ class AutonomousOrchestrator:
             if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
             and (t["status"] == "OPEN" or (t.get("closed_at") or "").startswith(today_ist))
         )
-        self.risk.update_intraday_options_mtm(realized_today, 0.0)
+        unrealized = self.risk.intraday_options_unrealized_pnl if today_ist == self._risk_day else 0.0
+        self.risk.update_intraday_options_mtm(realized_today, unrealized)
         if self.ledger.load_state(f"loss_lock:{today_ist}"):
             self.risk.daily_loss_locked = True
         self._risk_day = today_ist
@@ -144,6 +149,9 @@ class AutonomousOrchestrator:
                 self.risk.clear_emergency_stop()
         saved_ctrl = self.ledger.load_state("autonomy_control")
         if isinstance(saved_ctrl, dict):
+            for field in ("intraday_enabled", "swing_enabled", "options_enabled", "learning_enabled"):
+                if field in saved_ctrl:
+                    setattr(self.control, field, bool(saved_ctrl[field]))
             if "emergency_pause" in saved_ctrl:
                 self.control.emergency_pause = bool(saved_ctrl["emergency_pause"])
             if "master_autonomous_mode" in saved_ctrl:
@@ -439,9 +447,12 @@ class AutonomousOrchestrator:
         if ranked:
             fii_hist = self.ledger.get_fii_dii_history(days=1)
             fii_latest = fii_hist[0] if fii_hist else None
-            pos_cnt = sum(1 for q in quotes.values() if q.ltp > 0 and getattr(q, "change_pct", 0.0) >= 0)
-            neg_cnt = sum(1 for q in quotes.values() if q.ltp > 0 and getattr(q, "change_pct", 0.0) < 0)
-            ad_ratio = round(pos_cnt / max(1, neg_cnt), 2) if (pos_cnt + neg_cnt) > 0 else None
+            changes = [q.change_pct for symbol, q in quotes.items()
+                       if symbol not in ("NIFTY", "BANKNIFTY", "INDIAVIX")
+                       and q.change_pct is not None and q.executable_at(symbol, now_ist, 15)]
+            advances = sum(change > 0 for change in changes)
+            declines = sum(change < 0 for change in changes)
+            ad_ratio = round(advances / declines, 2) if declines else None
             specialist_passed: List[Dict] = []
             for cand in ranked:
                 sym = str(cand.get("symbol") or "").upper()
@@ -452,6 +463,8 @@ class AutonomousOrchestrator:
                     "ask": q_obj.ask,
                     "bid_qty": q_obj.bid_qty,
                     "ask_qty": q_obj.ask_qty,
+                    "depth_bids": q_obj.depth_bids,
+                    "depth_asks": q_obj.depth_asks,
                     "source": q_obj.source,
                     "status": q_obj.status.value,
                 } if q_obj else None
@@ -473,7 +486,7 @@ class AutonomousOrchestrator:
                         "india_vix": vix,
                         "nifty_change_pct": nifty_change_pct,
                         "advance_decline_ratio": cand.get("advance_decline_ratio", ad_ratio),
-                        "data_status": "LIVE" if vix else "UNAVAILABLE",
+                        "data_status": quotes["INDIAVIX"].status.value if vix and "INDIAVIX" in quotes else "UNAVAILABLE",
                     },
                     proposal={
                         "side": side_val,
@@ -544,7 +557,8 @@ class AutonomousOrchestrator:
         # 5. Capital Allocation Agent
         remaining_swing = max(0.0, self.risk.max_aggregate_swing_risk - self.risk.open_swing_risk)
         proposals = self.allocation_agent.allocate(
-            ranked, self.risk.remaining_intraday_options_risk, remaining_swing, regime
+            [c for c in ranked if c["asset_type"] != AssetType.OPTIONS],
+            self.risk.remaining_intraday_options_risk, remaining_swing, regime
         )
 
         # 6. Deterministic Risk Validation + Autonomous Paper Execution
@@ -794,9 +808,13 @@ class AutonomousOrchestrator:
         closed_trades = [t for t in trades if t["status"] != "OPEN"]
 
         unrealized_pnl = 0.0
+        unpriced = []
         for t in open_trades:
             q = quotes.get(t["symbol"]) if quotes else None
-            ltp = q.ltp if (q and q.ltp > 0) else t["entry_price"]
+            if not q or q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.ltp <= 0 or q.delay_seconds > 15:
+                unpriced.append(t["symbol"])
+                continue
+            ltp = q.ltp
             mtm = (ltp - t["entry_price"]) * t["quantity"] if t["side"] == "BUY" else (t["entry_price"] - ltp) * t["quantity"]
             unrealized_pnl += mtm
 
@@ -817,6 +835,7 @@ class AutonomousOrchestrator:
             "realized_gross_pnl": round(realized_gross, 2),
             "total_charges": round(total_charges, 2),
             "realized_net_pnl": round(realized_net, 2),
+            "unpriced_symbols": unpriced,
             "unrealized_pnl": round(unrealized_pnl, 2),
             "open_count": len(open_trades),
             "closed_count": len(closed_trades),

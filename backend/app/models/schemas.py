@@ -48,6 +48,7 @@ class MarketDataRecord:
     depth_bids: List[Dict[str, Any]] = field(default_factory=list)
     depth_asks: List[Dict[str, Any]] = field(default_factory=list)
     last_updated_at: Optional[datetime] = None
+    change_pct: Optional[float] = None
 
     def executable_at(self, symbol: str, now: datetime, max_age: float) -> bool:
         try:

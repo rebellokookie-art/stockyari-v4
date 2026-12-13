@@ -123,7 +123,7 @@ class MarketDataFailoverManager:
         # 1. Try Primary: Kotak Neo
         if self.kotak.is_healthy() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
-            if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+            if rec.executable_at(sym, rec.received_timestamp, 15):
                 self.active_provider = self.kotak.provider_name()
                 self.active_data_status = rec.status.value
                 self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
@@ -142,7 +142,7 @@ class MarketDataFailoverManager:
         # 2. Try Secondary: Upstox
         if self.upstox.is_healthy() or sym in self.upstox._cache:
             rec = self.upstox.get_quote(sym)
-            if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+            if rec.executable_at(sym, rec.received_timestamp, 15):
                 self.active_provider = self.upstox.provider_name()
                 self.active_data_status = rec.status.value
                 self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
@@ -209,7 +209,7 @@ class MarketDataFailoverManager:
             next_rem: List[str] = []
             for sym in remaining:
                 rec = k_res.get(sym)
-                if rec and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+                if rec and rec.executable_at(sym, rec.received_timestamp, 15):
                     results[sym] = rec
                     self.active_provider = self.kotak.provider_name()
                     self.active_data_status = rec.status.value
@@ -225,7 +225,7 @@ class MarketDataFailoverManager:
             next_rem = []
             for sym in remaining:
                 rec = u_res.get(sym)
-                if rec and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+                if rec and rec.executable_at(sym, rec.received_timestamp, 15):
                     results[sym] = rec
                     self.active_provider = self.upstox.provider_name()
                     self.active_data_status = rec.status.value
@@ -265,12 +265,12 @@ class MarketDataFailoverManager:
                 return res
 
         if self.upstox.is_healthy():
-            upstox_interval_map = {"1m": "1minute", "5m": "1minute", "15m": "30minute", "30m": "30minute", "1d": "day"}
+            upstox_interval_map = {"1m": "1minute", "5m": "5minute", "15m": "15minute", "30m": "30minute", "1d": "day"}
             upstox_interval = upstox_interval_map.get(interval)
             if upstox_interval:
                 candles = self.upstox.get_historical_candles(sym, interval=upstox_interval, days=days)
                 if candles:
-                    returned_iv = interval if (interval == "1d" or (interval == "30m") or (interval == "1m")) else upstox_interval
+                    returned_iv = interval
                     res = {
                         "symbol": sym,
                         "interval": returned_iv,
@@ -324,9 +324,12 @@ class MarketDataFailoverManager:
         now = datetime.now(IST)
         chain = raw.get("chain", raw.get("data", [])) if isinstance(raw, dict) else raw
         spot = float(raw.get("spot") or 0.0) if isinstance(raw, dict) else 0.0
+        if not isinstance(chain, list) or not chain:
+            raise ValueError("Empty option chain")
+        spot = spot or float(chain[0].get("spot") or 0)
         if spot <= 0:
             q = self.get_quote(sym, allow_demo_preview=False)
-            if q.ltp > 0:
+            if q.executable_at(sym, datetime.now(IST), 15):
                 spot = q.ltp
         first = chain[0] if isinstance(chain, list) and chain else {}
         resolved_expiry = (raw.get("expiry") if isinstance(raw, dict) else None) or first.get("expiry") or expiry
