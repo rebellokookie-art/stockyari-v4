@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-import requests
+import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -366,7 +366,7 @@ class InstrumentMasterService:
             "User-Agent": "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
         }
         try:
-            resp = requests.get(url, headers=headers, timeout=timeout_sec)
+            resp = httpx.get(url, headers=headers, timeout=timeout_sec, follow_redirects=True)
             resp.raise_for_status()
             if "SYMBOL" not in resp.text[:200]:
                 return {"status": "FAILED", "reason": "Unexpected CSV format from NSE archives"}
