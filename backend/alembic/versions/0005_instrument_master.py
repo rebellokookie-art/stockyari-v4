@@ -21,7 +21,7 @@ def upgrade() -> None:
     if insp.has_table("instruments"):
         cols = {c["name"] for c in insp.get_columns("instruments")}
         if "instrument_uid" not in cols:
-            op.drop_table("instruments")
+            raise RuntimeError("Legacy instruments table lacks instrument_uid; preserve and map it before upgrade")
 
     if not insp.has_table("instruments"):
         op.create_table(
@@ -94,4 +94,4 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("instrument_sync_logs")
-    op.drop_table("instruments")
+    raise RuntimeError("Legacy instruments table lacks instrument_uid; preserve and map it before upgrade")

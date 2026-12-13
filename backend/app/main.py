@@ -308,7 +308,7 @@ def broker_status():
 @app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
 def market_quotes(symbols: Optional[str] = None):
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
-    quotes = _failover.get_quotes(sym_list, allow_demo_preview=True)
+    quotes = _failover.get_quotes(sym_list, allow_demo_preview=False)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
@@ -353,7 +353,7 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
     sym = symbol.upper()
     raw = _failover.get_option_chain(sym, expiry=expiry)
     chain = raw.get("chain", [])
-    analytics = analyze_option_chain(chain) if chain else {}
+    analytics = analyze_option_chain(chain) if chain else {"pcr_oi": None}
     spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 0.0)
     atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if (chain and spot > 0) else None
     atm_iv = (float(atm.get("ce_iv") or 14.0) / 100.0) if atm else 0.14
@@ -402,7 +402,7 @@ def run_scanner(
         catalog_populated = int(stats.get("total_active", 0)) > 0
         if not has_filters and not catalog_populated:
             universe_syms = list(DEFAULT_UNIVERSE)
-    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=True, batch_size=50)
+    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=False, batch_size=50)
     setups = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
@@ -462,14 +462,16 @@ def run_scanner(
 def execute_paper_trade(req: PaperTradeRequest):
     now = datetime.now(IST)
     sym = req.symbol.upper()
-    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    quote = _failover.get_quote(sym, allow_demo_preview=False)
+    if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED):
+        raise HTTPException(400, f"{quote.status.value}: fresh market quote required; SAMPLE and cached prices cannot execute.")
     entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
 
     hist = _failover.get_historical_candles(sym, interval="15m", days=10)
     sym_intel = _intelligence.analyze_symbol_microstructure(
         sym, quote, hist.get("candles") or [], data_status=hist.get("data_status", quote.status.value), now_ist=now
     )
-    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
     vix_intel = _intelligence.analyze_india_vix(vix_q, now)
     fii_intel = _intelligence.analyze_fii_dii(now)
     risk_unit = max(0.01, abs(entry_px - req.stop_loss))
@@ -544,7 +546,7 @@ def list_trades():
 def portfolio_summary():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     return _orchestrator.get_portfolio_summary(quotes)
 
 
@@ -552,7 +554,7 @@ def portfolio_summary():
 def portfolio_analytics():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     return _orchestrator.get_portfolio_analytics(quotes, now_ist=datetime.now(IST))
 
 
@@ -561,7 +563,7 @@ def trade_detail(order_id: str):
     trade = _ledger.get_trade(order_id)
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
-    q = _failover.get_quote(trade["symbol"], allow_demo_preview=True) if trade["status"] == "OPEN" else None
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=False) if trade["status"] == "OPEN" else None
     detail = _orchestrator.get_trade_detail(order_id, current_quote=q)
     if not detail:
         raise HTTPException(status_code=404, detail="Trade not found")
@@ -572,7 +574,7 @@ def trade_detail(order_id: str):
 def intelligence_overview():
     now = datetime.now(IST)
     all_syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *SECTOR_INDICES]))
-    quotes = _failover.get_quotes(all_syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(all_syms, allow_demo_preview=False)
     candles_map: Dict[str, Dict[str, Any]] = {}
     for sym in all_syms:
         if sym == "INDIAVIX":
@@ -591,7 +593,7 @@ def intelligence_overview():
 @app.get("/api/intelligence/symbol/{symbol}", dependencies=[Depends(verify_api_key)])
 def intelligence_symbol(symbol: str):
     sym = symbol.upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval="15m", days=10)
     return _intelligence.analyze_symbol_microstructure(
         sym, q, hist.get("candles") or [], data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
@@ -794,7 +796,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
 
 @app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
 def supervisor_overview():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     return _supervisor.build_overview(
         all_trades=_ledger.get_all_trades(),
@@ -826,7 +828,7 @@ def options_safety_check():
 @app.post("/api/alerts/telegram/daily-report", dependencies=[Depends(verify_api_key)])
 def telegram_daily_report():
     now = datetime.now(IST)
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
@@ -906,7 +908,7 @@ def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Option
 @app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
 def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     sym = symbol.strip().upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
     closes = [float(c["close"]) for c in candles] if candles else []
@@ -944,7 +946,7 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     oc = _failover.get_option_chain(sym) if is_fo else None
     fii_hist = _ledger.get_fii_dii_history(days=1)
     news_items = _ledger.get_market_news(symbol=sym, limit=10)
-    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
     macro = {
         "india_vix": vix_q.ltp if vix_q.status in (DataStatus.LIVE, DataStatus.DELAYED) and vix_q.ltp > 0 else None,
         "data_status": vix_q.status.value,
@@ -979,7 +981,7 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
 @app.get("/api/strategies/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
 def evaluate_strategies(symbol: str, timeframe: str = "15m"):
     sym = symbol.strip().upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
     if len(candles) < 20:
@@ -1090,7 +1092,7 @@ async def ws_quotes(websocket: WebSocket):
             return
     try:
         while True:
-            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,

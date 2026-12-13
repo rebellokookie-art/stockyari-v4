@@ -57,8 +57,8 @@ class MarketDataFailoverManager:
         if instrument_master is not None:
             self.kotak.set_instrument_master(instrument_master)
             self.upstox.set_instrument_master(instrument_master)
-        self.active_provider: str = "DEMO_MODE_SIMULATOR"
-        self.active_data_status: str = "DEMO_SAMPLE"
+        self.active_provider: str = "NONE"
+        self.active_data_status: str = "UNAVAILABLE"
         self.last_successful_update_at: Optional[str] = None
         self.failover_events: List[Dict[str, str]] = []
         self._hist_cache: Dict[str, Dict[str, Any]] = {}
@@ -115,7 +115,7 @@ class MarketDataFailoverManager:
         self.failover_events = self.failover_events[-25:]
         log.warning("Market data failover %s -> %s: %s", from_provider, to_provider, reason)
 
-    def get_quote(self, symbol: str, allow_demo_preview: bool = True) -> MarketDataRecord:
+    def get_quote(self, symbol: str, allow_demo_preview: bool = False) -> MarketDataRecord:
         sym = symbol.upper()
         cached_candidates: List[MarketDataRecord] = []
         invalid_seen = False
@@ -246,7 +246,7 @@ class MarketDataFailoverManager:
 
         return results
 
-    def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30, allow_demo_preview: bool = True) -> Dict[str, Any]:
+    def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30, allow_demo_preview: bool = False) -> Dict[str, Any]:
         sym = symbol.upper()
         cache_key = f"{sym}:{interval}:{days}"
         now = datetime.now(IST)
@@ -348,24 +348,30 @@ class MarketDataFailoverManager:
             res["lot_size"] = lot_size
         return res
 
-    def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = True) -> Dict[str, Any]:
+    def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = False) -> Dict[str, Any]:
         sym = symbol.upper()
-        if self.kotak.is_healthy():
-            chain = self.kotak.get_option_chain(sym, expiry=expiry)
-            if chain:
-                res = self._normalize_live_chain(sym, self.kotak.provider_name(), chain, expiry)
-                self._oc_cache[sym] = res
+        key = f"{sym}:{expiry or 'nearest'}"
+        for provider, expiry_arg in ((self.kotak, "expiry"), (self.upstox, "expiry_date")):
+            if not provider.is_healthy():
+                continue
+            try:
+                raw = provider.get_option_chain(sym, **{expiry_arg: expiry})
+                if not raw:
+                    continue
+                if isinstance(raw, dict) and raw.get("data_status", "LIVE") not in ("LIVE", "DELAYED"):
+                    continue
+                res = self._normalize_live_chain(sym, provider.provider_name(), raw, expiry)
+                if not res["chain"] or (expiry and res.get("expiry") != expiry):
+                    continue
+                if isinstance(raw, dict):
+                    res["data_status"] = raw.get("data_status", "LIVE")
+                self._oc_cache[key] = res
                 return res
+            except Exception as exc:
+                self._record_failover(provider.provider_name(), "NEXT", type(exc).__name__)
 
-        if self.upstox.is_healthy():
-            chain = self.upstox.get_option_chain(sym, expiry_date=expiry)
-            if chain:
-                res = self._normalize_live_chain(sym, self.upstox.provider_name(), chain, expiry)
-                self._oc_cache[sym] = res
-                return res
-
-        if sym in self._oc_cache:
-            cached = dict(self._oc_cache[sym])
+        if key in self._oc_cache:
+            cached = dict(self._oc_cache[key])
             cached["data_status"] = "CACHED"
             return cached
 
