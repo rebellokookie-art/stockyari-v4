@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from app.data.kotak_neo_provider import KotakNeoMarketDataProvider
 from app.data.providers import DemoMarketDataProvider
+from app.data.data_validator import MarketDataValidator, RateLimiter
 from app.data.upstox_provider import UpstoxMarketDataProvider
 from app.models.schemas import DataStatus, MarketDataRecord
 
@@ -70,6 +71,9 @@ class MarketDataFailoverManager:
         self.failover_events: List[Dict[str, str]] = []
         self._hist_cache: Dict[str, Dict[str, Any]] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
+        self.validator = MarketDataValidator()
+        self.rate_limiter = RateLimiter(max_calls=60, period_seconds=1.0)
+        self.instrument_master: Optional[Any] = None
 
     def _record_failover(self, from_provider: str, to_provider: str, reason: str) -> None:
         evt = {
@@ -89,7 +93,8 @@ class MarketDataFailoverManager:
         # 1. Try Primary: Kotak Neo
         if self.kotak.is_healthy() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
-            if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+            vrep = self.validator.validate_quote(rec, check_duplicate=False)
+            if vrep.valid and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
                 self.active_provider = self.kotak.provider_name()
                 self.active_data_status = rec.status.value
                 return rec
@@ -105,7 +110,8 @@ class MarketDataFailoverManager:
         # 2. Try Secondary: Upstox
         if self.upstox.is_healthy() or sym in self.upstox._cache:
             rec = self.upstox.get_quote(sym)
-            if rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
+            vrep = self.validator.validate_quote(rec, check_duplicate=False)
+            if vrep.valid and rec.status in (DataStatus.LIVE, DataStatus.DELAYED) and rec.ltp > 0:
                 self.active_provider = self.upstox.provider_name()
                 self.active_data_status = rec.status.value
                 return rec
@@ -139,8 +145,33 @@ class MarketDataFailoverManager:
         self.active_data_status = DataStatus.UNAVAILABLE.value
         return MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, DataStatus.UNAVAILABLE)
 
+    def attach_instrument_master(self, instrument_master: Any) -> None:
+        self.instrument_master = instrument_master
+
+    def get_universe_symbols(
+        self,
+        exchange: Optional[str] = None,
+        segment: str = "EQ",
+        sector: Optional[str] = None,
+        fo_only: bool = False,
+        min_turnover: float = 0.0,
+        limit: int = 250,
+    ) -> List[str]:
+        if self.instrument_master is not None:
+            syms = self.instrument_master.get_scan_universe(
+                exchange=exchange,
+                segment=segment,
+                sector=sector,
+                fo_only=fo_only,
+                min_turnover=min_turnover,
+                limit=limit,
+            )
+            if syms:
+                return ["NIFTY", "BANKNIFTY", "INDIAVIX"] + [s for s in syms if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")]
+        return list(DEFAULT_UNIVERSE)
+
     def get_quotes(self, symbols: Optional[List[str]] = None, allow_demo_preview: bool = True) -> Dict[str, MarketDataRecord]:
-        syms = symbols or DEFAULT_UNIVERSE
+        syms = symbols or self.get_universe_symbols(limit=60)
         return {s: self.get_quote(s, allow_demo_preview=allow_demo_preview) for s in syms}
 
     def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30) -> Dict[str, Any]:

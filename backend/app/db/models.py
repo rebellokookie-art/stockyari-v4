@@ -147,3 +147,28 @@ class MarketNewsModel(Base):
     published_at = Column(String(64), nullable=False, index=True)
     fetched_at = Column(String(64), nullable=False)
     url = Column(Text, default="")
+
+
+class InstrumentModel(Base):
+    __tablename__ = "instruments"
+
+    instrument_id = Column(String(128), primary_key=True)  # e.g. NSE:EQ:RELIANCE or NFO:OPT:NIFTY:2026-12-31:24500:CE
+    symbol = Column(String(64), nullable=False, index=True)
+    company_name = Column(String(256), default="", index=True)
+    exchange = Column(String(16), nullable=False, index=True)  # NSE, BSE, NFO, BFO
+    segment = Column(String(16), nullable=False, index=True)   # EQ, IDX, ETF, FUT, OPT
+    isin = Column(String(32), default="", index=True)
+    kotak_token = Column(String(64), default="", index=True)
+    upstox_key = Column(String(128), default="", index=True)
+    underlying = Column(String(64), default="", index=True)
+    expiry = Column(String(16), default="", index=True)
+    strike = Column(Float, nullable=True)
+    option_type = Column(String(8), default="")  # CE, PE, or ""
+    tick_size = Column(Float, default=0.05)
+    lot_size = Column(Integer, default=1)
+    is_fo_eligible = Column(Boolean, default=False, index=True)
+    is_active = Column(Boolean, default=True, index=True)
+    sector = Column(String(64), default="UNKNOWN", index=True)
+    avg_daily_turnover = Column(Float, default=0.0)
+    source = Column(String(64), default="EXCHANGE_REF")
+    updated_at = Column(String(64), nullable=False)

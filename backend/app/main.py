@@ -25,7 +25,11 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
-from app.strategies.indicators import atr, ema, rsi, vwap
+from app.strategies.indicators import adx, atr, bollinger_bands, detect_false_breakout, ema, macd, relative_volume, rsi, support_resistance, supertrend, vwap
+from app.data.instrument_master import InstrumentMasterService
+from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator
+from app.strategies.strategy_suite import run_strategy_suite
+from app.backtest.engine import BacktestEngine
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 from app.strategies.options_engine import run_options_safety_suite
@@ -62,6 +66,11 @@ _intelligence = MarketIntelligenceEngine()
 _fii_collector = FiiDiiCollector()
 _news_service = MarketNewsService()
 _last_options_safety: Optional[Dict[str, Any]] = None
+_instrument_master = InstrumentMasterService(_ledger.SessionLocal)
+_instrument_master.ensure_seeded()
+_failover.attach_instrument_master(_instrument_master)
+_multi_agent = StockYariAIOrchestrator()
+_backtest_engine = BacktestEngine()
 
 # Hydrate latest FII/DII & News from persistent DB on startup
 try:
@@ -366,8 +375,14 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
 
 
 @app.get("/api/scanner/run", dependencies=[Depends(verify_api_key)])
-def run_scanner():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+def run_scanner(
+    exchange: Optional[str] = None,
+    sector: Optional[str] = None,
+    fo_only: bool = False,
+    limit: int = 100,
+):
+    universe_syms = _failover.get_universe_symbols(exchange=exchange, sector=sector, fo_only=fo_only, limit=limit)
+    quotes = _failover.get_quotes(universe_syms, allow_demo_preview=True)
     setups = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
@@ -792,6 +807,205 @@ def telegram_daily_report():
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
     return {"ok": ok, "trade_date": now.strftime("%Y-%m-%d"), "agents_reported": len(overview["agents"])}
+
+
+
+@app.get("/api/instruments/search", dependencies=[Depends(verify_api_key)])
+def search_instruments(
+    q: str = "",
+    exchange: Optional[str] = None,
+    segment: Optional[str] = None,
+    fo_only: bool = False,
+    sector: Optional[str] = None,
+    min_turnover: float = 0.0,
+    limit: int = 50,
+):
+    items = _instrument_master.search(
+        query=q,
+        exchange=exchange,
+        segment=segment,
+        fo_only=fo_only,
+        sector=sector,
+        min_turnover=min_turnover,
+        limit=limit,
+    )
+    return {"count": len(items), "instruments": items}
+
+
+@app.get("/api/instruments/counts", dependencies=[Depends(verify_api_key)])
+def instrument_counts():
+    _instrument_master.ensure_seeded()
+    return _instrument_master.report_counts()
+
+
+@app.post("/api/instruments/sync", dependencies=[Depends(verify_api_key)])
+def sync_instruments(fetch_nse_public: bool = False):
+    base_res = _instrument_master.seed_baseline_universe()
+    nse_res = _instrument_master.refresh_from_nse_public() if fetch_nse_public else {"status": "SKIPPED"}
+    return {"baseline": base_res, "nse_public": nse_res, "counts": _instrument_master.report_counts()}
+
+
+@app.get("/api/instruments/fo-contracts/{underlying}", dependencies=[Depends(verify_api_key)])
+def fo_contracts(underlying: str, segment: Optional[str] = None, expiry: Optional[str] = None):
+    sym = underlying.strip().upper()
+    eligible = _instrument_master.is_fo_eligible(sym)
+    contracts = _instrument_master.get_fo_contracts(sym, segment=segment, expiry=expiry) if eligible else []
+    return {"underlying": sym, "is_fo_eligible": eligible, "count": len(contracts), "contracts": contracts}
+
+
+@app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
+def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
+    sym = symbol.strip().upper()
+    q = _failover.get_quote(sym, allow_demo_preview=True)
+    hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
+    candles = hist.get("candles") or []
+    closes = [float(c["close"]) for c in candles] if candles else []
+    highs = [float(c["high"]) for c in candles] if candles else []
+    lows = [float(c["low"]) for c in candles] if candles else []
+    vols = [int(c.get("volume") or 1000) for c in candles] if candles else []
+
+    indicators: Dict[str, Any] = {}
+    if len(closes) >= 20:
+        st = supertrend(highs, lows, closes)
+        m = macd(closes)
+        bb = bollinger_bands(closes)
+        sr = support_resistance(highs, lows)
+        indicators = {
+            "ltp": q.ltp if q.ltp > 0 else closes[-1],
+            "ema20": ema(closes, 20),
+            "ema50": ema(closes, min(50, len(closes))),
+            "rsi14": rsi(closes),
+            "atr14": atr(highs, lows, closes),
+            "adx14": adx(highs, lows, closes),
+            "vwap": vwap(closes[-20:], vols[-20:]),
+            "rvol": relative_volume(vols),
+            "macd_hist": m["hist"],
+            "supertrend_direction": st["direction"],
+            "bb_upper": bb["upper"],
+            "bb_lower": bb["lower"],
+            "support": sr["support"],
+            "resistance": sr["resistance"],
+            "false_breakout": detect_false_breakout(highs, lows, closes),
+            "data_status": hist.get("data_status", q.status.value),
+        }
+
+    is_fo = _instrument_master.is_fo_eligible(sym)
+    oc = _failover.get_option_chain(sym) if is_fo else None
+    fii_hist = _ledger.get_fii_dii_history(days=1)
+    news_items = _ledger.get_market_news(symbol=sym, limit=10)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    macro = {
+        "india_vix": vix_q.ltp if vix_q.status in (DataStatus.LIVE, DataStatus.DELAYED) and vix_q.ltp > 0 else None,
+        "data_status": vix_q.status.value,
+    }
+    inp = AgentInput(
+        symbol=sym,
+        timeframe=timeframe,
+        quote={
+            "ltp": q.ltp,
+            "bid": q.bid,
+            "ask": q.ask,
+            "bid_qty": q.bid_qty,
+            "ask_qty": q.ask_qty,
+            "source": q.source,
+            "status": q.status.value,
+        },
+        candles=candles,
+        indicators=indicators,
+        option_chain=oc,
+        fii_dii=fii_hist[0] if fii_hist else None,
+        news=news_items,
+        macro=macro,
+        risk_state={
+            "daily_loss_locked": _orchestrator.risk.daily_loss_locked,
+            "remaining_intraday_options_risk": _orchestrator.risk.remaining_intraday_options_risk,
+        },
+        now_ist=datetime.now(IST),
+    )
+    return _multi_agent.evaluate(inp)
+
+
+@app.get("/api/strategies/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
+def evaluate_strategies(symbol: str, timeframe: str = "15m"):
+    sym = symbol.strip().upper()
+    q = _failover.get_quote(sym, allow_demo_preview=True)
+    hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
+    candles = hist.get("candles") or []
+    if len(candles) < 20:
+        return {"symbol": sym, "decision": "NO_TRADE", "reason": "Insufficient historical candles."}
+    closes = [float(c["close"]) for c in candles]
+    highs = [float(c["high"]) for c in candles]
+    lows = [float(c["low"]) for c in candles]
+    vols = [int(c.get("volume") or 1000) for c in candles]
+    st = supertrend(highs, lows, closes)
+    m = macd(closes)
+    bb = bollinger_bands(closes)
+    sr = support_resistance(highs, lows)
+    features = {
+        "ltp": q.ltp if q.ltp > 0 else closes[-1],
+        "ema20": ema(closes, 20),
+        "ema50": ema(closes, min(50, len(closes))),
+        "rsi14": rsi(closes),
+        "atr14": atr(highs, lows, closes),
+        "adx14": adx(highs, lows, closes),
+        "vwap": vwap(closes[-20:], vols[-20:]),
+        "rvol": relative_volume(vols),
+        "macd_hist": m["hist"],
+        "supertrend_direction": st["direction"],
+        "bb_upper": bb["upper"],
+        "bb_lower": bb["lower"],
+        "support": sr["support"],
+        "resistance": sr["resistance"],
+        "false_breakout": detect_false_breakout(highs, lows, closes),
+        "is_fo_eligible": _instrument_master.is_fo_eligible(sym),
+    }
+    regime = _backtest_engine._classify_causal_regime(closes, highs, lows)
+    return run_strategy_suite(sym, features, regime)
+
+
+class BacktestRequest(BaseModel):
+    symbol: str = "NIFTY"
+    interval: str = "15m"
+    days: int = 30
+    walk_forward_folds: int = 3
+
+
+@app.post("/api/backtest/run", dependencies=[Depends(verify_api_key)])
+def run_backtest(req: BacktestRequest):
+    sym = req.symbol.strip().upper()
+    hist = _failover.get_historical_candles(sym, interval=req.interval, days=req.days)
+    candles = hist.get("candles") or []
+    bt = _backtest_engine.run(sym, candles)
+    wf = _backtest_engine.run_walk_forward(sym, candles, folds=req.walk_forward_folds)
+    return {
+        "symbol": sym,
+        "data_status": hist.get("data_status", "UNKNOWN"),
+        "provider": hist.get("provider", "UNKNOWN"),
+        "backtest": bt.to_dict(),
+        "walk_forward": wf.to_dict(),
+    }
+
+
+@app.get("/api/learning/report", dependencies=[Depends(verify_api_key)])
+def learning_report(period: str = "weekly"):
+    trades = _ledger.get_all_trades()
+    return _orchestrator.learning_engine.generate_periodic_report(trades, period=period)
+
+
+@app.post("/api/risk/emergency-stop", dependencies=[Depends(verify_api_key)])
+def trigger_emergency_stop(reason: str = "User triggered emergency stop"):
+    _orchestrator.risk.trigger_emergency_stop(reason)
+    _orchestrator.control.emergency_pause = True
+    _ledger.append_audit_log("EMERGENCY_STOP", {"reason": reason})
+    return {"emergency_stop_active": True, "reason": reason}
+
+
+@app.post("/api/risk/clear-emergency-stop", dependencies=[Depends(verify_api_key)])
+def clear_emergency_stop():
+    _orchestrator.risk.clear_emergency_stop()
+    _orchestrator.control.emergency_pause = False
+    _ledger.append_audit_log("EMERGENCY_STOP_CLEARED", {})
+    return {"emergency_stop_active": False}
 
 
 @app.websocket("/ws/quotes")

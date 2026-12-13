@@ -1,4 +1,5 @@
 import React, { useState } from "react";
+import { MultiAgentExplorer } from "./MultiAgentExplorer";
 import { FiiDiiHistoryResponse, IntelligenceOverview, MarketNewsItem } from "../types";
 
 interface Props {
@@ -50,6 +51,7 @@ export const IntelligenceView: React.FC<Props> = ({
 
   return (
     <>
+      <MultiAgentExplorer />
       <div className="card">
         <div className="card-title">
           <span>Market Regime Synthesis</span>
