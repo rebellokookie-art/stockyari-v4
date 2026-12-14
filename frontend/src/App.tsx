@@ -82,6 +82,7 @@ export default function App() {
   const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
   const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
   const chartReqRef = useRef(0);
+  const intelligenceReqRef = useRef(0);
   const tradeDetailReqRef = useRef(0);
 
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
@@ -157,6 +158,7 @@ export default function App() {
   }
 
   async function loadIntelligence() {
+    const reqId = ++intelligenceReqRef.current;
     setLoadingIntel(true);
     try {
       const [ovRes, fiiRes, newsRes] = await Promise.allSettled([
@@ -164,6 +166,7 @@ export default function App() {
         apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30"),
         apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30"),
       ]);
+      if (reqId !== intelligenceReqRef.current) return;
       if (ovRes.status === "fulfilled") {
         setIntel(ovRes.value);
       } else {
@@ -176,7 +179,7 @@ export default function App() {
         setNewsItems(newsRes.value.items || []);
       }
     } finally {
-      setLoadingIntel(false);
+      if (reqId === intelligenceReqRef.current) setLoadingIntel(false);
     }
   }
 
@@ -1293,6 +1296,7 @@ export default function App() {
         detail={selectedTradeDetail}
         loading={loadingTradeDetail}
         onClose={() => {
+          tradeDetailReqRef.current += 1;
           setSelectedTradeDetail(null);
           setLoadingTradeDetail(false);
         }}
