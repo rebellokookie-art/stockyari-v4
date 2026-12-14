@@ -16,6 +16,7 @@ import { apiFetch, getApiConfig, saveApiConfig } from "./api";
 import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityCurveChart } from "./components/EquityCurveChart";
 import { IntelligenceView } from "./components/IntelligenceView";
+import { MultiAgentExplorer } from "./components/MultiAgentExplorer";
 import { TradeDetailModal } from "./components/TradeDetailModal";
 import {
   AutonomyStatus,
@@ -1058,6 +1059,8 @@ export default function App() {
 
         {tab === "brain" && (
           <>
+            <MultiAgentExplorer />
+
             <div className="grid-2">
               <div className="card">
                 <div className="kpi-label">Win Rate</div>
@@ -1071,7 +1074,7 @@ export default function App() {
 
             <div className="card">
               <div className="row" style={{ marginBottom: 8 }}>
-                <div className="card-title" style={{ margin: 0 }}>Central Supervisor (4 Agents)</div>
+                <div className="card-title" style={{ margin: 0 }}>Central Supervisor Runtime Status</div>
                 <span className="badge badge-LIVE">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
