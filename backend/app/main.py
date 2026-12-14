@@ -1044,13 +1044,24 @@ def run_backtest(req: BacktestRequest):
         if (hist.get("data_status") in ("LIVE", "DELAYED", "CACHED") and interval_matches)
         else "SYNTHETIC_TEST_ONLY"
     )
-    bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
-    wf = _backtest_engine.run_walk_forward(
-        sym,
-        candles,
-        folds=req.walk_forward_folds,
-        validation_mode=vmode,
-    )
+    if not interval_matches:
+        # Never run an intraday strategy on a different provider interval and label
+        # it as a valid requested-interval backtest.
+        bt = _backtest_engine.run(sym, [], validation_mode="SYNTHETIC_TEST_ONLY")
+        bt.limitations.append(
+            f"Backtest skipped: requested {req.interval} candles, but provider returned {returned_interval}."
+        )
+        wf = _backtest_engine.run_walk_forward(
+            sym, [], folds=req.walk_forward_folds, validation_mode="SYNTHETIC_TEST_ONLY"
+        )
+    else:
+        bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
+        wf = _backtest_engine.run_walk_forward(
+            sym,
+            candles,
+            folds=req.walk_forward_folds,
+            validation_mode=vmode,
+        )
     return {
         "symbol": sym,
         "requested_interval": req.interval,
