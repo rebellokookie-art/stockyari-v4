@@ -129,10 +129,16 @@ class AutonomousOrchestrator:
                 self.risk.clear_emergency_stop()
         saved_ctrl = self.ledger.load_state("autonomy_control")
         if isinstance(saved_ctrl, dict):
-            if "emergency_pause" in saved_ctrl:
-                self.control.emergency_pause = bool(saved_ctrl["emergency_pause"])
-            if "master_autonomous_mode" in saved_ctrl:
-                self.control.master_autonomous_mode = bool(saved_ctrl["master_autonomous_mode"])
+            for key in (
+                "emergency_pause",
+                "master_autonomous_mode",
+                "intraday_enabled",
+                "options_enabled",
+                "swing_enabled",
+                "learning_enabled",
+            ):
+                if key in saved_ctrl:
+                    setattr(self.control, key, bool(saved_ctrl[key]))
 
         if self.risk.emergency_stop_active:
             return f"Emergency stop active: {self.risk.emergency_stop_reason or 'User triggered'}"
@@ -515,7 +521,23 @@ class AutonomousOrchestrator:
                 executed_orders.append(res["order"]["order_id"])
 
         self.control.current_agent_state = "MONITORING"
-        self.ledger.save_state("autonomy_control", asdict(self.control))
+        control_state = asdict(self.control)
+        # Preserve operator changes made while this worker cycle was running.
+        saved_control = self.ledger.load_state("autonomy_control")
+        if isinstance(saved_control, dict):
+            operator_fields = (
+                "master_autonomous_mode",
+                "intraday_enabled",
+                "options_enabled",
+                "swing_enabled",
+                "learning_enabled",
+                "emergency_pause",
+            )
+            for key in operator_fields:
+                if key in saved_control:
+                    control_state[key] = bool(saved_control[key])
+                    setattr(self.control, key, bool(saved_control[key]))
+        self.ledger.save_state("autonomy_control", control_state)
         return {
             "status": "OK",
             "regime": regime.value,
