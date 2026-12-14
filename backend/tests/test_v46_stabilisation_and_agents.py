@@ -296,6 +296,40 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         self.assertEqual(segs["Swing"]["trades"], 1)
         self.assertIn("Options", segs)
 
+    def test_07_csv_loader_sorts_timezone_offsets_chronologically(self):
+        csv_data = (
+            "ts,open,high,low,close,volume\\n"
+            "2026-12-01T04:00:00+00:00,101,102,100,101,1000\\n"
+            "2026-12-01T09:16:00+05:30,100,101,99,100,1000\\n"
+        )
+        candles = BacktestEngine.load_ohlcv_csv(csv_data)
+        self.assertEqual([c["close"] for c in candles], [100.0, 101.0])
+
+    def test_08_short_backtest_keeps_real_data_provenance(self):
+        engine = BacktestEngine()
+        candles = [
+            {"ts": f"2026-12-01T09:{15 + i:02d}:00+05:30", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 0}
+            for i in range(5)
+        ]
+        result = engine.run("RELIANCE", candles, validation_mode="REAL_MARKET_DATA")
+        self.assertEqual(result.validation_mode, "REAL_MARKET_DATA")
+        self.assertEqual(result.dataset_start, candles[0]["ts"])
+        self.assertEqual(result.dataset_end, candles[-1]["ts"])
+        self.assertTrue(any("Insufficient history" in item for item in result.limitations))
+
+    def test_09_walk_forward_passes_real_data_validation_mode_to_each_fold(self):
+        from unittest.mock import patch
+
+        engine = BacktestEngine()
+        candles = [
+            {"ts": f"2026-12-01T09:{15 + (i % 45):02d}:00+05:30", "open": 100.0 + i, "high": 102.0 + i, "low": 99.0 + i, "close": 101.0 + i, "volume": 0}
+            for i in range(100)
+        ]
+        with patch.object(engine, "run", wraps=engine.run) as run_spy:
+            engine.run_walk_forward("RELIANCE", candles, folds=2, validation_mode="REAL_MARKET_DATA")
+        self.assertGreater(len(run_spy.call_args_list), 0)
+        self.assertTrue(all(call.kwargs["validation_mode"] == "REAL_MARKET_DATA" for call in run_spy.call_args_list))
+
 
 if __name__ == "__main__":
     unittest.main()
