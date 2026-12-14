@@ -460,6 +460,17 @@ def run_scanner(
 # --- Paper Trading Execution & Portfolio ---
 @app.post("/api/paper/execute", dependencies=[Depends(verify_api_key)])
 def execute_paper_trade(req: PaperTradeRequest):
+    # Manual paper entries must honor the durable emergency stop after API restarts.
+    emergency_state = _ledger.load_state("emergency_stop_state")
+    if isinstance(emergency_state, dict) and emergency_state.get("active"):
+        reason = str(emergency_state.get("reason") or "Emergency stop active")
+        _orchestrator.risk.trigger_emergency_stop(reason)
+        raise HTTPException(status_code=423, detail=f"Emergency stop active: {reason}")
+    if _orchestrator.risk.emergency_stop_active:
+        raise HTTPException(
+            status_code=423,
+            detail=f"Emergency stop active: {_orchestrator.risk.emergency_stop_reason or 'User triggered'}",
+        )
     now = datetime.now(IST)
     sym = req.symbol.upper()
     quote = _failover.get_quote(sym, allow_demo_preview=True)
@@ -1034,7 +1045,12 @@ def run_backtest(req: BacktestRequest):
         else "SYNTHETIC_TEST_ONLY"
     )
     bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
-    wf = _backtest_engine.run_walk_forward(sym, candles, folds=req.walk_forward_folds)
+    wf = _backtest_engine.run_walk_forward(
+        sym,
+        candles,
+        folds=req.walk_forward_folds,
+        validation_mode=vmode,
+    )
     return {
         "symbol": sym,
         "requested_interval": req.interval,
