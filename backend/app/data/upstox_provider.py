@@ -6,6 +6,7 @@ Used ONLY for live quotes, historical candles, instrument master backup, and opt
 from __future__ import annotations
 
 import logging
+from urllib.parse import quote
 import os
 import time
 from datetime import datetime, timedelta
@@ -124,6 +125,7 @@ class UpstoxMarketDataProvider:
         sell_depth = depth.get("sell", [{}])
         bid = float(buy_depth[0].get("price", ltp)) if buy_depth else ltp
         ask = float(sell_depth[0].get("price", ltp)) if sell_depth else ltp
+        previous = float((quote_obj.get("ohlc") or {}).get("close") or 0)
         vol = int(quote_obj.get("volume") or 0)
         exch_ts = _parse_exchange_ts(
             quote_obj.get("timestamp") or quote_obj.get("last_trade_time"),
@@ -141,6 +143,11 @@ class UpstoxMarketDataProvider:
             bid=bid,
             ask=ask,
             volume=vol,
+            change_pct=(ltp / previous - 1) * 100 if previous > 0 else None,
+            bid_qty=int(buy_depth[0].get("quantity") or 0) if buy_depth else 0,
+            ask_qty=int(sell_depth[0].get("quantity") or 0) if sell_depth else 0,
+            depth_bids=[{"price": d.get("price"), "qty": d.get("quantity")} for d in buy_depth[:5]],
+            depth_asks=[{"price": d.get("price"), "qty": d.get("quantity")} for d in sell_depth[:5]],
             last_updated_at=now,
         )
         self._cache[sym] = rec
@@ -263,8 +270,14 @@ class UpstoxMarketDataProvider:
         try:
             to_date = datetime.now(IST).strftime("%Y-%m-%d")
             from_date = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
+            encoded = quote(instrument_key, safe="")
+            if interval in ("5minute", "15minute"):
+                minutes = interval.removesuffix("minute")
+                url = f"https://api.upstox.com/v3/historical-candle/{encoded}/minutes/{minutes}/{to_date}/{from_date}"
+            else:
+                url = f"{UPSTOX_BASE_URL}/historical-candle/{encoded}/{interval}/{to_date}/{from_date}"
             resp = self._http.get(
-                f"{UPSTOX_BASE_URL}/historical-candle/{instrument_key}/{interval}/{to_date}/{from_date}",
+                url,
                 headers=self._headers(),
             )
             resp.raise_for_status()
@@ -294,6 +307,10 @@ class UpstoxMarketDataProvider:
         if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
+            if not expiry_date and self.instrument_master is not None:
+                today = datetime.now(IST).date().isoformat()
+                expiries = self.instrument_master.get_expiries(symbol)
+                expiry_date = min((e for e in expiries if e >= today), default=None)
             params: Dict[str, str] = {"instrument_key": instrument_key}
             if expiry_date:
                 params["expiry_date"] = expiry_date
@@ -305,7 +322,22 @@ class UpstoxMarketDataProvider:
             resp.raise_for_status()
             payload = resp.json()
             data = payload.get("data")
-            return data if isinstance(data, list) and data else None
+            rows = []
+            for item in data or []:
+                if "strike" in item:
+                    rows.append(item)
+                    continue
+                row = {"strike": float(item["strike_price"]), "expiry": item.get("expiry") or expiry_date,
+                       "spot": item.get("underlying_spot_price")}
+                for prefix, key in (("ce", "call_options"), ("pe", "put_options")):
+                    leg = item.get(key) or {}
+                    market = leg.get("market_data") or {}
+                    for field, source in (("ltp", "ltp"), ("oi", "oi"), ("vol", "volume"),
+                                          ("bid", "bid_price"), ("ask", "ask_price")):
+                        row[f"{prefix}_{field}"] = float(market.get(source) or 0)
+                    row[f"{prefix}_iv"] = (leg.get("option_greeks") or {}).get("iv")
+                rows.append(row)
+            return sorted(rows, key=lambda row: row["strike"]) or None
         except Exception as exc:
             self._record_failure(f"Upstox option_chain error: {exc}")
             return None

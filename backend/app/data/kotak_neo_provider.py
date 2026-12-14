@@ -114,6 +114,16 @@ class KotakNeoMarketDataProvider:
             return {"exchange_segment": "nse_cm", "instrument_token": "2885"}, True
         return {"exchange_segment": "nse_cm", "instrument_token": s_u}, True
 
+    @staticmethod
+    def _accepted(response):
+        if not isinstance(response, dict) or response.get("error") or response.get("Error"):
+            return False
+        data = response.get("data", response)
+        if not isinstance(data, dict):
+            return False
+        status = str(data.get("status", "")).lower()
+        return status in {"ok", "success", "validated"} or (not status and bool(data.get("token") and data.get("sid")))
+
     def login_totp(
         self,
         totp: str,
@@ -136,7 +146,11 @@ class KotakNeoMarketDataProvider:
         try:
             client = self._build_client()
             login_resp = client.totp_login(mobile_number=mobile, ucc=client_ucc, totp=totp.strip())
+            if not self._accepted(login_resp):
+                raise ValueError("Login rejected")
             validate_resp = client.totp_validate(mpin=client_mpin)
+            if not self._accepted(validate_resp):
+                raise ValueError("Validation rejected")
             self.client = client
             self.session_active = True
             self._failure_count = 0
@@ -148,12 +162,12 @@ class KotakNeoMarketDataProvider:
                 "provider": self.provider_name(),
                 "logged_in_at": self.last_login_at,
                 "session_active": True,
-                "login_status": str(login_resp)[:120],
-                "validate_status": str(validate_resp)[:120],
+                "login_status": "ok",
+                "validate_status": "validated",
             }
         except Exception as exc:
             self.session_active = False
-            self.last_error = f"Kotak Neo TOTP login failed: {exc}"
+            self.last_error = f"Kotak Neo TOTP login failed ({type(exc).__name__})"
             log.warning(self.last_error)
             return {"ok": False, "error": self.last_error}
 
@@ -219,6 +233,7 @@ class KotakNeoMarketDataProvider:
             bid=bid,
             ask=ask,
             volume=vol,
+            change_pct=float(row["percentage_change"]) if row.get("percentage_change") is not None else None,
             bid_qty=bid_qty,
             ask_qty=ask_qty,
             depth_bids=depth_bids,
@@ -313,9 +328,9 @@ class KotakNeoMarketDataProvider:
                     tok = str(row.get("instrument_token") or row.get("exchange_token") or row.get("pSymbol") or "")
                     seg = str(row.get("exchange_segment") or row.get("eSeg") or "")
                     sym = seg_tok_to_sym.get((seg, tok)) if (seg and tok) else None
-                    if not sym and tok and tok_counts.get(tok, 0) == 1:
+                    if not sym and not seg and tok and tok_counts.get(tok, 0) == 1:
                         sym = tok_to_sym.get(tok)
-                    if not sym and row_idx < len(chunk) and len(data_list) == len(chunk) and tok_counts.get(tok, 0) <= 1:
+                    if not sym and not tok and not seg and len(data_list) == len(chunk) == 1:
                         sym = chunk[row_idx][0]
                     if not sym:
                         continue

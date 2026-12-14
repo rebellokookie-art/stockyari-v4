@@ -8,6 +8,7 @@ from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from app.config import RISK_POLICY
 from app.db.models import (
     AgentStateModel,
     AppSettingModel,
@@ -33,6 +34,10 @@ def _normalize_db_url(db_path_or_url: str) -> str:
             return "postgresql+psycopg2://" + db_path_or_url[len("postgresql://"):]
         return db_path_or_url
     return f"sqlite:///{db_path_or_url}"
+
+
+class TradeConflict(ValueError):
+    """A concurrent ledger change invalidated the proposed write."""
 
 
 class PersistentLedgerStore:
@@ -134,14 +139,55 @@ class PersistentLedgerStore:
             "journal_notes": row.journal_notes or "",
         }
 
-    def save_trade(self, trade: Dict[str, Any]):
+    @staticmethod
+    def _check_entry(session, trade):
+        stop = session.get(AgentStateModel, "emergency_stop_state")
+        if stop and json.loads(stop.value).get("active"):
+            raise TradeConflict("Emergency stop active.")
+        day = trade["opened_at"][:10]
+        swing = trade["asset_type"] == "EQUITY_SWING"
+        rows = session.query(TradeModel).filter(
+            (TradeModel.status == "OPEN") | TradeModel.closed_at.startswith(day)
+        ).all()
+        if any(t.status == "OPEN" and t.symbol.upper() == trade["symbol"].upper() for t in rows):
+            raise TradeConflict("Position already open for symbol.")
+        daily = [t for t in rows if t.asset_type in ("EQUITY_INTRADAY", "OPTIONS")]
+        if swing:
+            used = sum(t.allocated_risk for t in rows if t.asset_type == "EQUITY_SWING" and t.status == "OPEN")
+            cap = RISK_POLICY.DEFAULT_MAX_AGGREGATE_SWING_RISK
+        else:
+            used = sum(t.allocated_risk for t in daily)
+            cap = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK
+            if sum(t.net_pnl or 0 for t in daily if t.status != "OPEN") <= -cap:
+                raise TradeConflict("Daily loss lock active.")
+            if session.get(AgentStateModel, f"loss_lock:{day}"):
+                raise TradeConflict("Daily loss lock active.")
+        if used + trade["allocated_risk"] > cap:
+            raise TradeConflict("Insufficient shared ledger risk budget.")
+
+    def save_trade(self, trade: Dict[str, Any], *, opening=False):
         if not self.db_available:
             raise RuntimeError("Database unavailable.")
         with self._lock:
             with self.SessionLocal() as session:
+                # Serialize validation and persistence across API and worker processes.
+                if self.engine.dialect.name == "sqlite":
+                    session.execute(text("BEGIN IMMEDIATE"))
+                elif self.engine.dialect.name == "postgresql":
+                    session.execute(text("SELECT pg_advisory_xact_lock(427604)"))
                 existing = session.get(TradeModel, trade["order_id"])
                 if existing is None:
                     existing = session.query(TradeModel).filter_by(proposal_id=trade["proposal_id"]).first()
+                if existing is not None:
+                    if opening or existing.order_id != trade["order_id"] or existing.proposal_id != trade["proposal_id"]:
+                        raise TradeConflict("Duplicate order or proposal.")
+                    if existing.status != "OPEN":
+                        raise TradeConflict("Trade already closed.")
+                    if trade["status"] == "OPEN":
+                        tighter = max if existing.side == "BUY" else min
+                        trade["stop_loss"] = tighter(existing.stop_loss, trade["stop_loss"])
+                elif opening:
+                    self._check_entry(session, trade)
                 if existing is None:
                     existing = TradeModel(
                         order_id=trade["order_id"],

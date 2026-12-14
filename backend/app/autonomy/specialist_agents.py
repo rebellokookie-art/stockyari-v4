@@ -205,7 +205,7 @@ class TechnicalAnalysisAgent(BaseSpecialistAgent):
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         ind = inp.indicators
-        if not ind:
+        if not ind or not all(k in ind for k in ("ema20", "ema50", "rsi14")) or ind.get("data_status") in ("UNAVAILABLE", "CACHED", "SAMPLE", "DEMO_SAMPLE"):
             return self._unavailable(inp, "No technical indicators or candles supplied.", ["OHLCV_CANDLES"])
 
         ltp = float(ind.get("ltp") or (inp.quote or {}).get("ltp") or 0.0)
@@ -321,10 +321,14 @@ class OptionsIntelligenceAgent(BaseSpecialistAgent):
             return self._unavailable(inp, "Option chain data unavailable for this instrument.", ["OPTION_CHAIN"])
 
         status_str = str(oc.get("data_status") or "UNAVAILABLE").upper()
+        if status_str not in ("LIVE", "DELAYED"):
+            return self._unavailable(inp, "Fresh option chain required.", ["OPTION_CHAIN"])
         chain = oc["chain"]
         total_ce_oi = sum(float(r.get("ce_oi") or 0) for r in chain)
         total_pe_oi = sum(float(r.get("pe_oi") or 0) for r in chain)
-        pcr = round(total_pe_oi / max(1.0, total_ce_oi), 3) if total_ce_oi > 0 else 1.0
+        if total_ce_oi <= 0:
+            return self._unavailable(inp, "Missing call open interest.", ["OPTION_CHAIN"])
+        pcr = round(total_pe_oi / total_ce_oi, 3)
         avg_iv = round(sum(float(r.get("ce_iv") or r.get("pe_iv") or 0) for r in chain) / max(1, len(chain)), 2)
 
         supporting: List[str] = []
@@ -381,7 +385,10 @@ class OrderFlowAgent(BaseSpecialistAgent):
         ask = float(q.get("ask") or 0)
         ltp = float(q.get("ltp") or 0)
 
-        if bid_qty <= 0 and ask_qty <= 0 and not q.get("depth_bids"):
+        if q.get("depth_bids") and q.get("depth_asks"):
+            bid_qty = sum(float(d.get("qty") or 0) for d in q["depth_bids"][:5])
+            ask_qty = sum(float(d.get("qty") or 0) for d in q["depth_asks"][:5])
+        if min(bid_qty, ask_qty, bid, ask, ltp) <= 0 or bid > ask:
             return self._unavailable(inp, "L2 order-book depth unavailable from current feed.", ["L2_ORDER_BOOK"])
 
         total_qty = bid_qty + ask_qty
@@ -431,7 +438,7 @@ class InstitutionalIntelligenceAgent(BaseSpecialistAgent):
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         fii = inp.fii_dii
-        if not fii:
+        if not fii or any(fii.get(k) is None for k in ("fii_cash_net", "dii_cash_net")):
             return self._unavailable(inp, "FII/DII institutional flow data not available.", ["NSE_FII_DII"])
 
         fii_net = float(fii.get("fii_cash_net") or 0.0)
@@ -488,13 +495,16 @@ class MacroIntelligenceAgent(BaseSpecialistAgent):
             return self._unavailable(inp, "Macro breadth and India VIX unavailable.", ["INDIA_VIX", "MARKET_BREADTH"])
 
         vix_val = float(vix) if vix is not None else None
-        breadth_val = float(breadth) if breadth is not None else 1.0
+        breadth_val = float(breadth) if breadth is not None else None
         supporting: List[str] = []
         risks: List[str] = []
 
         if vix_val is not None and vix_val > 22.0:
             risks.append(f"Elevated India VIX ({vix_val:.2f} > 22): tighten size & prefer hedged trades.")
-        if breadth_val >= 1.35:
+        if breadth_val is None:
+            direction = SignalDirection.NEUTRAL
+            supporting.append("Advance/decline data unavailable; reporting volatility only.")
+        elif breadth_val >= 1.35:
             direction = SignalDirection.BULLISH
             supporting.append(f"Broad market strength (A/D ratio {breadth_val:.2f}).")
         elif breadth_val <= 0.72:
@@ -533,7 +543,8 @@ class NewsSentimentAgent(BaseSpecialistAgent):
     NEG_WORDS = ("loss", "penalty", "fraud", "downgrade", "delay", "default", "probe", "resign", "warning")
 
     def analyze(self, inp: AgentInput) -> AgentReport:
-        news_items = inp.news
+        news_items = list({(n.get("symbol"), str(n.get("headline") or "").strip().casefold()): n
+                           for n in inp.news if n.get("headline")}.values())
         if not news_items:
             return self._unavailable(inp, "No corporate announcements or news retrieved for symbol.", ["NSE_ANNOUNCEMENTS"])
 
@@ -593,8 +604,8 @@ class MarketRegimeAgent(BaseSpecialistAgent):
         macro = inp.macro
         vix = macro.get("india_vix")
         nifty_chg = macro.get("nifty_change_pct")
-        if vix is None or float(vix) <= 0:
-            return self._unavailable(inp, "Live India VIX unavailable; regime UNCERTAIN.", ["INDIA_VIX"])
+        if vix is None or float(vix) <= 0 or nifty_chg is None:
+            return self._unavailable(inp, "India VIX or NIFTY change unavailable; regime UNCERTAIN.", ["INDIA_VIX"])
 
         vix_val = float(vix)
         chg = float(nifty_chg or 0.0)

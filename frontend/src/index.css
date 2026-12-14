@@ -472,3 +472,22 @@ body {
     grid-template-columns: 1fr !important;
   }
 }
+
+.watch-filter { max-width: 14rem; min-height: 38px; }
+.card, .kpi-box { min-width: 0; }
+.card-title, .topbar, .row { flex-wrap: wrap; }
+.table-wrap { overscroll-behavior-x: contain; }
+.table-wrap th:first-child, .table-wrap td:first-child {
+  position: sticky;
+  left: 0;
+  background: var(--surface);
+}
+@media (max-width: 600px) {
+  .topbar { padding: calc(8px + env(safe-area-inset-top)) 12px 8px; }
+  .badges { flex-wrap: wrap; gap: 6px; }
+  .card-title { gap: 8px; }
+  .watch-filter { order: 3; max-width: none; width: 100%; }
+  .nav-btn { min-height: 46px; justify-content: center; }
+  td, th { white-space: nowrap; padding: 12px 8px; }
+  .kpi-value { overflow-wrap: anywhere; }
+}

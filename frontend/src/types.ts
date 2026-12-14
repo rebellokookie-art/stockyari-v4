@@ -16,6 +16,12 @@ export interface HealthStatus {
     worker_name: string;
     status: string;
     last_heartbeat: string;
+    last_cycle_summary?: {
+      universe_size?: number;
+      specialist_agents_count?: number;
+      specialist_packets_evaluated?: number;
+      cycle?: {status?: string; reason?: string};
+    };
   } | null;
 }
 
@@ -166,6 +172,7 @@ export interface TradeDetail {
 }
 
 export interface PortfolioSummary {
+  unpriced_symbols?: string[];
   execution_mode: string;
   virtual_capital: number;
   current_equity: number;

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Set
 from app.config import RISK_POLICY
 from app.models.schemas import AssetType, Side, TradeProposal
@@ -132,6 +133,7 @@ class PaperExecutionGateway:
         allow_live: bool = False,
         market_quote: Optional[Dict[str, Any]] = None,
         realistic_simulation: bool = False,
+        displayed_qty: Optional[int] = None,
     ) -> PaperOrder:
         self.assert_paper_only(execution_mode=execution_mode, allow_live=allow_live)
 
@@ -142,7 +144,7 @@ class PaperExecutionGateway:
         # Partial-fill protection for multi-leg option spreads
         if proposal.asset_type == AssetType.OPTIONS and len(proposal.option_legs) > 1 and simulate_partial_leg_failure:
             recovered = PaperOrder(
-                order_id=f"PAPER-REC-{len(self.orders)+1}",
+                order_id=f"PAPER-REC-{uuid4().hex}",
                 proposal_id=proposal.proposal_id,
                 symbol=proposal.symbol,
                 asset_type=proposal.asset_type,
@@ -184,6 +186,11 @@ class PaperExecutionGateway:
             latency_ms = sim.get("latency_ms", 42.0)
             rej_reason = sim.get("reason", "")
 
+        # Immediate-or-cancel: never assume liquidity beyond displayed depth.
+        if displayed_qty is not None and 0 < displayed_qty < fill_qty:
+            fill_qty = displayed_qty
+            status = "PARTIAL_FILL"
+
         charges_info = calculate_indian_charges(
             proposal.asset_type.value,
             fill_px * max(0, fill_qty),
@@ -191,7 +198,7 @@ class PaperExecutionGateway:
         )
 
         order = PaperOrder(
-            order_id=f"PAPER-{len(self.orders)+1}",
+            order_id=f"PAPER-{uuid4().hex}",
             proposal_id=proposal.proposal_id,
             symbol=proposal.symbol,
             asset_type=proposal.asset_type,

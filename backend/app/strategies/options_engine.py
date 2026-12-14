@@ -202,6 +202,7 @@ def generate_options_candidates(
         "target_price": tgt_px,
         "quality_score": round(rr_score, 2),
         "score": round(rr_score, 2),
+        "option_chain": raw_chain,
         "option_legs": legs,
         "max_theoretical_loss": max_loss,
         "lot_size": lot_size,

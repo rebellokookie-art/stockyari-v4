@@ -459,6 +459,9 @@ class InstrumentMasterService:
     ) -> Dict[str, Any]:
         now = (now_ist or _now_ist()).astimezone(IST)
         now_iso = now.isoformat()
+        # Older multi-agent callers used (records, provider, segment).
+        if exchange_segment in ("KOTAK_NEO_API", "UPSTOX_API"):
+            provider, exchange_segment = exchange_segment, provider
         seg_l = exchange_segment.strip().lower()
 
         deduped: Dict[str, Dict[str, Any]] = {}
@@ -467,7 +470,7 @@ class InstrumentMasterService:
 
         for raw in raw_records:
             norm, ok, _reason = self.validate_and_normalize(raw)
-            if not ok or norm is None:
+            if not ok or norm is None or norm["exchange_segment"] != seg_l:
                 invalid_skipped += 1
                 continue
             uid = norm["instrument_uid"]
@@ -613,7 +616,7 @@ class InstrumentMasterService:
                 }
 
             prior_active_count = sum(1 for r in existing_rows.values() if r.is_active)
-            snapshot_complete = (prior_active_count == 0) or (len(seen_uids) >= max(1, int(0.5 * prior_active_count)))
+            snapshot_complete = invalid_skipped == 0 and len(seen_uids) >= 0.95 * prior_active_count
             if mark_missing_delisted and had_prior_records and seen_uids and snapshot_complete:
                 for uid, row in existing_rows.items():
                     if uid not in seen_uids and row.is_active:

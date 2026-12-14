@@ -121,6 +121,17 @@ class DeterministicRiskEngine:
                     f"Entry price ₹{proposal.entry_price:.2f} deviates {deviation*100:.2f}% from live quote ₹{market_data.ltp:.2f} (max {self.policy.MAX_ENTRY_PRICE_DEVIATION_PCT*100:.0f}%).",
                 )
 
+        amounts = (market_data.ltp, proposal.entry_price, proposal.stop_loss,
+                   proposal.target_price, proposal.proposed_risk)
+        if not all(math.isfinite(x) and x > 0 for x in amounts):
+            return RiskValidationResult(False, "Prices and proposed risk must be finite and positive.")
+        if proposal.asset_type != AssetType.OPTIONS:
+            direction = 1 if proposal.side == Side.BUY else -1
+            if (proposal.target_price - proposal.entry_price) * direction <= 0:
+                return RiskValidationResult(False, "Target must be on the profitable side of entry.")
+        elif not math.isfinite(proposal.max_theoretical_loss or 0):
+            return RiskValidationResult(False, "Invalid option loss.")
+
         # 4. Branch by bucket
         if proposal.asset_type in (AssetType.EQUITY_INTRADAY, AssetType.OPTIONS):
             return self._validate_intraday_or_options(proposal, now_ist)

@@ -136,3 +136,34 @@ def detect_false_breakout(highs: List[float], lows: List[float], closes: List[fl
     bull_trap = highs[-1] > prev_res and closes[-1] < prev_res
     bear_trap = lows[-1] < prev_sup and closes[-1] > prev_sup
     return bull_trap or bear_trap
+
+
+def market_features(candles, ltp, status, timeframe):
+    """Same causal input for API strategy previews and the autonomous worker."""
+    import math
+    if status not in ('LIVE', 'DELAYED') or len(candles) < 20:
+        return {}
+    try:
+        closes = [float(c['close']) for c in candles]
+        highs = [float(c['high']) for c in candles]
+        lows = [float(c['low']) for c in candles]
+        volumes = [int(c['volume']) for c in candles]
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return {}
+    if not math.isfinite(ltp) or ltp <= 0 or min(volumes) < 0 or not sum(volumes[-20:]):
+        return {}
+    if any(not all(map(math.isfinite, (l, c, h))) or not 0 < l <= c <= h
+           for l, c, h in zip(lows, closes, highs)):
+        return {}
+    bands = bollinger_bands(closes)
+    return {
+        'ltp': ltp, 'data_status': status, 'timeframe': timeframe,
+        'ema20': ema(closes, 20), 'ema50': ema(closes, min(50, len(closes))),
+        'rsi14': rsi(closes), 'atr14': atr(highs, lows, closes),
+        'adx14': adx(highs, lows, closes), 'vwap': vwap(closes[-20:], volumes[-20:]),
+        'rvol': relative_volume(volumes), 'macd_hist': macd(closes)['hist'],
+        'supertrend_direction': supertrend(highs, lows, closes)['direction'],
+        'bb_upper': bands['upper'], 'bb_lower': bands['lower'],
+        **support_resistance(highs[:-1], lows[:-1]),
+        'false_breakout': detect_false_breakout(highs, lows, closes),
+    }

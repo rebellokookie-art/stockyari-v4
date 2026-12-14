@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import asyncio
@@ -25,7 +25,7 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
-from app.strategies.indicators import adx, atr, bollinger_bands, detect_false_breakout, ema, macd, relative_volume, rsi, support_resistance, supertrend, vwap
+from app.strategies.indicators import atr, ema, market_features, rsi, vwap
 from app.data.instrument_master import InstrumentMasterService
 from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator
 from app.strategies.strategy_suite import run_strategy_suite
@@ -125,8 +125,8 @@ class UpstoxTokenRequest(BaseModel):
 class PaperTradeRequest(BaseModel):
     proposal_id: Optional[str] = None
     symbol: str = Field(min_length=1, max_length=24)
-    asset_type: str = "EQUITY_INTRADAY"
-    side: str = "BUY"
+    asset_type: AssetType = AssetType.EQUITY_INTRADAY
+    side: Side = Side.BUY
     strategy_name: str = "MANUAL_PAPER"
     entry_price: Optional[float] = Field(default=None, gt=0)
     stop_loss: float = Field(gt=0)
@@ -137,7 +137,7 @@ class PaperTradeRequest(BaseModel):
 
 class CloseTradeRequest(BaseModel):
     exit_price: Optional[float] = None
-    reason: str = "MANUAL_EXIT"
+    reason: Literal["MANUAL_EXIT"] = "MANUAL_EXIT"
 
 
 class JournalRequest(BaseModel):
@@ -286,7 +286,7 @@ def kotak_login(req: KotakLoginRequest):
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
     _failover.active_provider = _failover.kotak.provider_name()
-    _failover.active_data_status = "LIVE"
+    _failover.active_data_status = "UNAVAILABLE"
     return res
 
 
@@ -308,7 +308,7 @@ def broker_status():
 @app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
 def market_quotes(symbols: Optional[str] = None):
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
-    quotes = _failover.get_quotes(sym_list, allow_demo_preview=True)
+    quotes = _failover.get_quotes(sym_list, allow_demo_preview=False)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
@@ -353,7 +353,7 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
     sym = symbol.upper()
     raw = _failover.get_option_chain(sym, expiry=expiry)
     chain = raw.get("chain", [])
-    analytics = analyze_option_chain(chain) if chain else {}
+    analytics = analyze_option_chain(chain) if chain else {"pcr_oi": None}
     spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 0.0)
     atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if (chain and spot > 0) else None
     atm_iv = (float(atm.get("ce_iv") or 14.0) / 100.0) if atm else 0.14
@@ -402,7 +402,7 @@ def run_scanner(
         catalog_populated = int(stats.get("total_active", 0)) > 0
         if not has_filters and not catalog_populated:
             universe_syms = list(DEFAULT_UNIVERSE)
-    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=True, batch_size=50)
+    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=False, batch_size=50)
     setups = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
@@ -473,14 +473,16 @@ def execute_paper_trade(req: PaperTradeRequest):
         )
     now = datetime.now(IST)
     sym = req.symbol.upper()
-    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    quote = _failover.get_quote(sym, allow_demo_preview=False)
+    if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED):
+        raise HTTPException(400, f"{quote.status.value}: fresh market quote required; SAMPLE and cached prices cannot execute.")
     entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
 
     hist = _failover.get_historical_candles(sym, interval="15m", days=10)
     sym_intel = _intelligence.analyze_symbol_microstructure(
         sym, quote, hist.get("candles") or [], data_status=hist.get("data_status", quote.status.value), now_ist=now
     )
-    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
     vix_intel = _intelligence.analyze_india_vix(vix_q, now)
     fii_intel = _intelligence.analyze_fii_dii(now)
     risk_unit = max(0.01, abs(entry_px - req.stop_loss))
@@ -508,7 +510,10 @@ def execute_paper_trade(req: PaperTradeRequest):
             },
         },
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
+    if is_trading_day and _orchestrator.risk.check_session_window(now):
+        raise HTTPException(400, "Outside regular market session.")
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
@@ -521,17 +526,12 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
     q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
-    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0 and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-    if req.exit_price and req.exit_price > 0:
-        exit_px = req.exit_price
-    elif valid_q:
-        exit_px = q.ltp
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="No live or cached market quote available for exit; provide an explicit exit_price.",
-        )
-    closed = _orchestrator.close_trade_by_id(order_id, exit_px, reason=req.reason)
+    now = datetime.now(IST)
+    if not q.executable_at(trade["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+        raise HTTPException(400, "Fresh LIVE or DELAYED market quote required for exit.")
+    if req.exit_price is not None and req.exit_price != q.ltp:
+        raise HTTPException(400, "Exit price must match the current quote.")
+    closed = _orchestrator.close_trade_by_id(order_id, q.ltp, reason=req.reason, now_ist=now)
     if not closed:
         raise HTTPException(status_code=400, detail="Trade is already closed")
     return {"trade": closed}
@@ -553,17 +553,19 @@ def list_trades():
 
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
+    _orchestrator.refresh_risk(datetime.now(IST))
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     return _orchestrator.get_portfolio_summary(quotes)
 
 
 @app.get("/api/portfolio/analytics", dependencies=[Depends(verify_api_key)])
 def portfolio_analytics():
+    _orchestrator.refresh_risk(datetime.now(IST))
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     return _orchestrator.get_portfolio_analytics(quotes, now_ist=datetime.now(IST))
 
 
@@ -572,7 +574,7 @@ def trade_detail(order_id: str):
     trade = _ledger.get_trade(order_id)
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
-    q = _failover.get_quote(trade["symbol"], allow_demo_preview=True) if trade["status"] == "OPEN" else None
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=False) if trade["status"] == "OPEN" else None
     detail = _orchestrator.get_trade_detail(order_id, current_quote=q)
     if not detail:
         raise HTTPException(status_code=404, detail="Trade not found")
@@ -583,7 +585,7 @@ def trade_detail(order_id: str):
 def intelligence_overview():
     now = datetime.now(IST)
     all_syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *SECTOR_INDICES]))
-    quotes = _failover.get_quotes(all_syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(all_syms, allow_demo_preview=False)
     candles_map: Dict[str, Dict[str, Any]] = {}
     for sym in all_syms:
         if sym == "INDIAVIX":
@@ -602,7 +604,7 @@ def intelligence_overview():
 @app.get("/api/intelligence/symbol/{symbol}", dependencies=[Depends(verify_api_key)])
 def intelligence_symbol(symbol: str):
     sym = symbol.upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval="15m", days=10)
     return _intelligence.analyze_symbol_microstructure(
         sym, q, hist.get("candles") or [], data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
@@ -796,6 +798,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
         max_theoretical_loss=max_loss,
         lot_size=lot_sz,
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
@@ -805,7 +808,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
 
 @app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
 def supervisor_overview():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     return _supervisor.build_overview(
         all_trades=_ledger.get_all_trades(),
@@ -837,7 +840,7 @@ def options_safety_check():
 @app.post("/api/alerts/telegram/daily-report", dependencies=[Depends(verify_api_key)])
 def telegram_daily_report():
     now = datetime.now(IST)
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
@@ -917,45 +920,19 @@ def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Option
 @app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
 def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     sym = symbol.strip().upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
-    closes = [float(c["close"]) for c in candles] if candles else []
-    highs = [float(c["high"]) for c in candles] if candles else []
-    lows = [float(c["low"]) for c in candles] if candles else []
-    vols = [int(c.get("volume") or 1000) for c in candles] if candles else []
-
-    indicators: Dict[str, Any] = {}
-    if len(closes) >= 20:
-        st = supertrend(highs, lows, closes)
-        m = macd(closes)
-        bb = bollinger_bands(closes)
-        sr = support_resistance(highs, lows)
-        indicators = {
-            "ltp": q.ltp if q.ltp > 0 else closes[-1],
-            "ema20": ema(closes, 20),
-            "ema50": ema(closes, min(50, len(closes))),
-            "rsi14": rsi(closes),
-            "atr14": atr(highs, lows, closes),
-            "adx14": adx(highs, lows, closes),
-            "vwap": vwap(closes[-20:], vols[-20:]),
-            "rvol": relative_volume(vols),
-            "macd_hist": m["hist"],
-            "supertrend_direction": st["direction"],
-            "bb_upper": bb["upper"],
-            "bb_lower": bb["lower"],
-            "support": sr["support"],
-            "resistance": sr["resistance"],
-            "false_breakout": detect_false_breakout(highs, lows, closes),
-            "data_status": hist.get("data_status", q.status.value),
-        }
+    indicators = market_features(candles, q.ltp, hist.get("data_status"), timeframe) if (
+        hist.get("interval", timeframe) == timeframe and q.executable_at(sym, datetime.now(IST), 15)
+    ) else {}
 
     inst_meta = _instrument_master.get_instrument(sym)
     is_fo = bool(inst_meta and inst_meta.get('has_fno', False))
     oc = _failover.get_option_chain(sym) if is_fo else None
     fii_hist = _ledger.get_fii_dii_history(days=1)
     news_items = _ledger.get_market_news(symbol=sym, limit=10)
-    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=True)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
     macro = {
         "india_vix": vix_q.ltp if vix_q.status in (DataStatus.LIVE, DataStatus.DELAYED) and vix_q.ltp > 0 else None,
         "data_status": vix_q.status.value,
@@ -990,37 +967,18 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
 @app.get("/api/strategies/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
 def evaluate_strategies(symbol: str, timeframe: str = "15m"):
     sym = symbol.strip().upper()
-    q = _failover.get_quote(sym, allow_demo_preview=True)
+    q = _failover.get_quote(sym, allow_demo_preview=False)
     hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
     candles = hist.get("candles") or []
-    if len(candles) < 20:
-        return {"symbol": sym, "decision": "NO_TRADE", "reason": "Insufficient historical candles."}
-    closes = [float(c["close"]) for c in candles]
-    highs = [float(c["high"]) for c in candles]
-    lows = [float(c["low"]) for c in candles]
-    vols = [int(c.get("volume") or 1000) for c in candles]
-    st = supertrend(highs, lows, closes)
-    m = macd(closes)
-    bb = bollinger_bands(closes)
-    sr = support_resistance(highs, lows)
-    features = {
-        "ltp": q.ltp if q.ltp > 0 else closes[-1],
-        "ema20": ema(closes, 20),
-        "ema50": ema(closes, min(50, len(closes))),
-        "rsi14": rsi(closes),
-        "atr14": atr(highs, lows, closes),
-        "adx14": adx(highs, lows, closes),
-        "vwap": vwap(closes[-20:], vols[-20:]),
-        "rvol": relative_volume(vols),
-        "macd_hist": m["hist"],
-        "supertrend_direction": st["direction"],
-        "bb_upper": bb["upper"],
-        "bb_lower": bb["lower"],
-        "support": sr["support"],
-        "resistance": sr["resistance"],
-        "false_breakout": detect_false_breakout(highs, lows, closes),
-        "is_fo_eligible": bool((_instrument_master.get_instrument(sym) or {}).get("has_fno", False)),
-    }
+    if (len(candles) < 20 or hist.get("data_status") not in ("LIVE", "DELAYED")
+            or hist.get("interval", timeframe) != timeframe
+            or not q.executable_at(sym, datetime.now(IST), RISK_POLICY.MAX_DATA_STALENESS_SECONDS)):
+        result = run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+        return {**result, "data_status": "UNAVAILABLE", "reason": "Fresh quote and matching history required."}
+    features = market_features(candles, q.ltp, hist["data_status"], timeframe)
+    if not features:
+        return run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+    closes, highs, lows = ([float(c[k]) for c in candles] for k in ("close", "high", "low"))
     regime = _backtest_engine._classify_causal_regime(closes, highs, lows)
     return run_strategy_suite(sym, features, regime)
 
@@ -1117,7 +1075,7 @@ async def ws_quotes(websocket: WebSocket):
             return
     try:
         while True:
-            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,
@@ -1139,7 +1097,7 @@ if _FRONTEND_DIST.exists():
     def serve_pwa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found")
-        target = _FRONTEND_DIST / full_path
-        if full_path and target.is_file():
+        target = (_FRONTEND_DIST / full_path).resolve()
+        if full_path and target.is_relative_to(_FRONTEND_DIST) and target.is_file():
             return FileResponse(str(target))
         return FileResponse(str(_FRONTEND_DIST / "index.html"))
