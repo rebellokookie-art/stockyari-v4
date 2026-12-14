@@ -1,4 +1,4 @@
-# MY STOCK YAARI AI (StockYari V4.1)
+# MY STOCK YAARI AI (StockYari V4.6)
 
 Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PAPER_ONLY` permanently enforced).
 
@@ -11,6 +11,23 @@ Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PA
   - Swing risk cap: **₹3,000** per trade (target range **1:2 to 1:3**, ₹6,000–₹9,000).
   - Intraday/Options entry cutoff: **14:50 IST**; forced square-off: **15:00 IST** (Swing positions preserved).
   - Entry price validated within **2%** of live market quote.
+
+## Replit Deployment (Primary)
+
+1. Import this repository into Replit and use the configured `start_replit.sh` deployment command.
+2. Add the following values in **Replit Secrets** (never commit real values to GitHub):
+   - `STOCKYARI_ENV=production`
+   - `EXECUTION_MODE=PAPER_ONLY`
+   - `STOCKYARI_API_KEY` — generate a strong private key.
+   - `DATABASE_URL` — PostgreSQL connection string for persistent production data.
+   - Kotak Neo data-only credentials: `KOTAK_CONSUMER_KEY`, `KOTAK_MOBILE_NUMBER`, `KOTAK_UCC`, `KOTAK_MPIN`, `KOTAK_TOTP_SECRET`.
+   - Optional Upstox backup data token: `UPSTOX_ACCESS_TOKEN`.
+   - Optional Telegram notifications: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_NOTIFICATIONS_ENABLED=true`.
+3. Deploy and copy the HTTPS service URL.
+4. In the Android app, open **Control → API, Theme & System Health**, enter the HTTPS API URL and the same private API key, then tap **Test Connection**.
+5. Confirm the response reports `PAPER_ONLY`, a healthy database, and a running worker before relying on market scans.
+
+The Replit startup script rebuilds the React frontend from source, applies Alembic migrations, starts the autonomous worker, and then starts FastAPI. A blank `DATABASE_URL` falls back to local SQLite and is not the recommended persistent production setup.
 
 ## Database Setup
 - **Local SQLite (default)**: Leave `DATABASE_URL` unset; `SQLITE_PATH=stockyari_v4_ledger.db` is created automatically on startup.

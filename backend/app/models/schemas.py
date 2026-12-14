@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -42,6 +43,21 @@ class MarketDataRecord:
     bid: Optional[float] = None
     ask: Optional[float] = None
     volume: int = 0
+    bid_qty: int = 0
+    ask_qty: int = 0
+    depth_bids: List[Dict[str, Any]] = field(default_factory=list)
+    depth_asks: List[Dict[str, Any]] = field(default_factory=list)
+    last_updated_at: Optional[datetime] = None
+    change_pct: Optional[float] = None
+
+    def executable_at(self, symbol: str, now: datetime, max_age: float) -> bool:
+        try:
+            age = (now - self.exchange_timestamp).total_seconds()
+            return (self.symbol.upper() == symbol.upper() and math.isfinite(self.ltp)
+                    and self.ltp > 0 and self.status in (DataStatus.LIVE, DataStatus.DELAYED)
+                    and 0 <= age <= max_age and self.delay_seconds <= max_age)
+        except (TypeError, ValueError, AttributeError):
+            return False
 
     @property
     def delay_seconds(self) -> float:
@@ -76,6 +92,8 @@ class TradeProposal:
     max_theoretical_loss: Optional[float] = None
     lot_size: int = 1
     tick_size: float = 0.05
+    target_2: Optional[float] = None
+    trade_context: Dict[str, Any] = field(default_factory=dict)
 
 @dataclass
 class RiskValidationResult:

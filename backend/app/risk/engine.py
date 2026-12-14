@@ -32,6 +32,17 @@ class DeterministicRiskEngine:
         self.swing_realized_pnl: float = 0.0
         self.swing_unrealized_pnl: float = 0.0
 
+        # Additional deterministic protections (V4.4-V4.6)
+        self.max_concurrent_intraday: int = 5
+        self.max_concurrent_swing: int = 3
+        self.max_same_sector_positions: int = 2
+        self.max_consecutive_losses: int = 3
+        self.consecutive_losses: int = 0
+        self.emergency_stop_active: bool = False
+        self.emergency_stop_reason: str = ""
+        self.open_positions_meta: Dict[str, Dict[str, str]] = {}  # symbol -> {bucket, sector}
+        self.seen_proposal_ids: set = set()
+
     @property
     def intraday_options_net_pnl(self) -> float:
         return self.intraday_options_realized_pnl + self.intraday_options_unrealized_pnl
@@ -85,6 +96,10 @@ class DeterministicRiskEngine:
         if self.policy.EXECUTION_MODE != "PAPER_ONLY":
             return RiskValidationResult(False, "EXECUTION_MODE is not PAPER_ONLY. Fail-closed.")
 
+        guard_err = self.check_portfolio_guardrails(proposal)
+        if guard_err:
+            return RiskValidationResult(False, guard_err)
+
         # 2. Holiday check
         if is_market_holiday:
             return RiskValidationResult(False, "Market holiday: trading blocked.")
@@ -105,6 +120,17 @@ class DeterministicRiskEngine:
                     False,
                     f"Entry price ₹{proposal.entry_price:.2f} deviates {deviation*100:.2f}% from live quote ₹{market_data.ltp:.2f} (max {self.policy.MAX_ENTRY_PRICE_DEVIATION_PCT*100:.0f}%).",
                 )
+
+        amounts = (market_data.ltp, proposal.entry_price, proposal.stop_loss,
+                   proposal.target_price, proposal.proposed_risk)
+        if not all(math.isfinite(x) and x > 0 for x in amounts):
+            return RiskValidationResult(False, "Prices and proposed risk must be finite and positive.")
+        if proposal.asset_type != AssetType.OPTIONS:
+            direction = 1 if proposal.side == Side.BUY else -1
+            if (proposal.target_price - proposal.entry_price) * direction <= 0:
+                return RiskValidationResult(False, "Target must be on the profitable side of entry.")
+        elif not math.isfinite(proposal.max_theoretical_loss or 0):
+            return RiskValidationResult(False, "Invalid option loss.")
 
         # 4. Branch by bucket
         if proposal.asset_type in (AssetType.EQUITY_INTRADAY, AssetType.OPTIONS):
@@ -197,3 +223,62 @@ class DeterministicRiskEngine:
         charges = calculate_indian_charges("EQUITY_SWING", qty * proposal.entry_price, qty * proposal.target_price)
         self.open_swing_risk += actual_risk
         return RiskValidationResult(True, f"Approved (Swing R:R 1:{rr:.2f})", approved_quantity=qty, allocated_risk=actual_risk, estimated_charges=charges["total_cost_with_slippage"])
+
+    def trigger_emergency_stop(self, reason: str = "Manual emergency stop") -> None:
+        self.emergency_stop_active = True
+        self.emergency_stop_reason = reason
+
+    def clear_emergency_stop(self) -> None:
+        self.emergency_stop_active = False
+        self.emergency_stop_reason = ""
+
+    def record_trade_outcome(self, net_pnl: float, symbol: str = "") -> None:
+        if symbol and symbol.upper() in self.open_positions_meta:
+            self.open_positions_meta.pop(symbol.upper(), None)
+        if net_pnl < 0:
+            self.consecutive_losses += 1
+        elif net_pnl > 0:
+            self.consecutive_losses = 0
+
+    def register_open_position(self, symbol: str, bucket: str, sector: str = "UNKNOWN") -> None:
+        self.open_positions_meta[symbol.upper()] = {"bucket": bucket, "sector": sector.upper()}
+
+    def check_session_window(self, now_ist: datetime) -> Optional[str]:
+        if now_ist.weekday() >= 5:
+            return "Weekend: NSE/BSE markets closed."
+        t = now_ist.time()
+        if t < time(9, 15) or t >= time(15, 30):
+            return f"Outside NSE regular session (09:15-15:30 IST): {t.strftime('%H:%M')}."
+        return None
+
+    def check_portfolio_guardrails(
+        self,
+        proposal: TradeProposal,
+        enforce_session: bool = False,
+        now_ist: Optional[datetime] = None,
+    ) -> Optional[str]:
+        if self.emergency_stop_active:
+            return f"Emergency stop active: {self.emergency_stop_reason}"
+        if proposal.proposal_id in self.seen_proposal_ids:
+            return f"Duplicate trade blocked for proposal_id={proposal.proposal_id}"
+        sym = proposal.symbol.upper()
+        if sym in self.open_positions_meta:
+            return f"Duplicate position blocked: {sym} already has an open trade."
+        if self.consecutive_losses >= self.max_consecutive_losses:
+            return f"Consecutive-loss protection active ({self.consecutive_losses} consecutive losses)."
+        if enforce_session and now_ist is not None:
+            sess_err = self.check_session_window(now_ist)
+            if sess_err:
+                return sess_err
+        intraday_open = sum(1 for m in self.open_positions_meta.values() if m["bucket"] != "EQUITY_SWING")
+        swing_open = sum(1 for m in self.open_positions_meta.values() if m["bucket"] == "EQUITY_SWING")
+        if proposal.asset_type == AssetType.EQUITY_SWING and swing_open >= self.max_concurrent_swing:
+            return f"Max concurrent swing positions ({self.max_concurrent_swing}) reached."
+        if proposal.asset_type != AssetType.EQUITY_SWING and intraday_open >= self.max_concurrent_intraday:
+            return f"Max concurrent intraday/options positions ({self.max_concurrent_intraday}) reached."
+        sector = str((proposal.trade_context or {}).get("sector") or "UNKNOWN").upper()
+        if sector != "UNKNOWN":
+            same_sec = sum(1 for m in self.open_positions_meta.values() if m["sector"] == sector)
+            if same_sec >= self.max_same_sector_positions:
+                return f"Correlation/sector limit reached for {sector} ({same_sec} open)."
+        return None

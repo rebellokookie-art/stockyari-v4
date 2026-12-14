@@ -2,7 +2,7 @@ import json
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import asyncio
@@ -18,10 +18,18 @@ from app.alerts.telegram import TelegramNotifier
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.autonomy.supervisor import CentralSupervisor
 from app.config import APP_VERSION, RISK_POLICY
-from app.data.failover_manager import DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.data.broker_diagnostics import run_broker_diagnostics
+from app.data.failover_manager import DEFAULT_UNIVERSE, SECTOR_INDICES, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
-from app.strategies.indicators import atr, ema, rsi
+from app.intelligence.fii_dii_collector import FiiDiiCollector
+from app.intelligence.market_intelligence import MarketIntelligenceEngine
+from app.intelligence.news_service import MarketNewsService
+from app.strategies.indicators import atr, ema, market_features, rsi, vwap
+from app.data.instrument_master import InstrumentMasterService
+from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator
+from app.strategies.strategy_suite import run_strategy_suite
+from app.backtest.engine import BacktestEngine
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 from app.strategies.options_engine import run_options_safety_suite
@@ -54,7 +62,36 @@ _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
+_intelligence = MarketIntelligenceEngine()
+_fii_collector = FiiDiiCollector()
+_news_service = MarketNewsService()
 _last_options_safety: Optional[Dict[str, Any]] = None
+_instrument_master = InstrumentMasterService(
+    _ledger.SessionLocal,
+    kotak_provider=_failover.kotak,
+    upstox_provider=_failover.upstox,
+)
+_failover.set_instrument_master(_instrument_master)
+_multi_agent = StockYariAIOrchestrator()
+_backtest_engine = BacktestEngine()
+
+# Hydrate latest FII/DII & News from persistent DB on startup
+try:
+    _latest_fii = _ledger.get_fii_dii_history(days=1)
+    if _latest_fii:
+        _r0 = _latest_fii[0]
+        _intelligence.set_fii_dii_snapshot(
+            fii_net_cr=_r0["fii_cash_net"],
+            dii_net_cr=_r0["dii_cash_net"],
+            trade_date=_r0["date"],
+            source=_r0.get("raw_source") or "DB_HISTORY",
+            timestamp=_r0.get("fetched_at"),
+        )
+    _recent_news = _ledger.get_market_news(limit=30)
+    if _recent_news:
+        _news_service._sync_to_intelligence(_recent_news, _intelligence)
+except Exception:
+    pass
 _audit_logs: List[Dict[str, Any]] = []
 
 
@@ -88,8 +125,8 @@ class UpstoxTokenRequest(BaseModel):
 class PaperTradeRequest(BaseModel):
     proposal_id: Optional[str] = None
     symbol: str = Field(min_length=1, max_length=24)
-    asset_type: str = "EQUITY_INTRADAY"
-    side: str = "BUY"
+    asset_type: AssetType = AssetType.EQUITY_INTRADAY
+    side: Side = Side.BUY
     strategy_name: str = "MANUAL_PAPER"
     entry_price: Optional[float] = Field(default=None, gt=0)
     stop_loss: float = Field(gt=0)
@@ -100,7 +137,7 @@ class PaperTradeRequest(BaseModel):
 
 class CloseTradeRequest(BaseModel):
     exit_price: Optional[float] = None
-    reason: str = "MANUAL_EXIT"
+    reason: Literal["MANUAL_EXIT"] = "MANUAL_EXIT"
 
 
 class JournalRequest(BaseModel):
@@ -116,10 +153,65 @@ class SettingsRequest(BaseModel):
     settings: Dict[str, Any]
 
 
+class FiiDiiRequest(BaseModel):
+    fii_net_cr: float
+    dii_net_cr: float
+    trade_date: str
+    source: str = "NSE_FII_DII_INGEST"
+
+
+@app.get("/api/health/brokers", dependencies=[Depends(verify_api_key)])
+def health_brokers():
+    return run_broker_diagnostics(_failover, attempt_kotak_login=False)
+
+
+@app.get("/api/health/system", dependencies=[Depends(verify_api_key)])
+def health_system():
+    now = datetime.now(IST)
+    persistence = _ledger.check_read_write_persistence()
+    heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    broker_status = _failover.get_status()
+    return {
+        "status": "ok" if persistence.get("ok") else "degraded",
+        "version": APP_VERSION,
+        "timestamp_ist": now.isoformat(),
+        "timezone": "Asia/Kolkata",
+        "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
+        "execution_mode": RISK_POLICY.EXECUTION_MODE,
+        "database": persistence,
+        "scheduler": {
+            "worker_heartbeat": heartbeat,
+            "jobs": [
+                "kotak_session_refresh (09:00, 13:00 IST Mon-Fri)",
+                "market_scan_heartbeat (30s interval)",
+                "market_news_poll (7m interval during market hours)",
+                "eod_1500_squareoff (15:00 IST Mon-Fri)",
+                "eod_1530_report (15:30 IST Mon-Fri)",
+                "eod_1545_learning (15:45 IST Mon-Fri)",
+                "fii_dii_1830_collection (18:30 IST Mon-Fri)",
+            ],
+        },
+        "risk_limits": {
+            "combined_daily_intraday_options_limit": RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK,
+            "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
+            "swing_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
+            "virtual_capital": RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL,
+            "intraday_entry_cutoff": RISK_POLICY.INTRADAY_ENTRY_CUTOFF.strftime("%H:%M"),
+            "intraday_force_squareoff": RISK_POLICY.INTRADAY_FORCE_SQUAREOFF.strftime("%H:%M"),
+        },
+        "active_provider": broker_status["active_provider"],
+        "data_status": broker_status["data_status"],
+    }
+
+
 @app.get("/api/health")
 def health():
     broker_status = _failover.get_status()
     heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    agents_snap = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
+    if not isinstance(agents_snap, dict):
+        agents_snap = _orchestrator.build_agents_dashboard()
+    hb_details = (heartbeat or {}).get("details") or {}
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -132,6 +224,14 @@ def health():
         "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
         "swing_per_trade_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
         "worker_heartbeat": heartbeat,
+        "last_market_data_update": hb_details.get("last_market_data_update"),
+        "agent_health": {
+            "total_agents": agents_snap.get("total_agents", 10),
+            "online_agents": agents_snap.get("online_agents", 0),
+            "degraded_agents": agents_snap.get("degraded_agents", 0),
+            "current_regime": agents_snap.get("current_regime", "UNKNOWN"),
+        },
+        "latest_error": broker_status.get("last_error") or None,
     }
 
 
@@ -142,9 +242,11 @@ def autonomy_status():
 
 @app.post("/api/autonomy/control", dependencies=[Depends(verify_api_key)])
 def update_autonomy_control(payload: ControlUpdate):
+    from dataclasses import asdict
     updates = payload.model_dump(exclude_none=True)
     for field, val in updates.items():
         setattr(_orchestrator.control, field, val)
+    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
     _ledger.append_audit_log("CONTROL_UPDATE", updates)
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "CONTROL_UPDATE", "details": updates})
     return _orchestrator.get_control_center_status()
@@ -152,7 +254,9 @@ def update_autonomy_control(payload: ControlUpdate):
 
 @app.post("/api/autonomy/pause", dependencies=[Depends(verify_api_key)])
 def emergency_pause():
+    from dataclasses import asdict
     _orchestrator.control.emergency_pause = True
+    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
     _ledger.append_audit_log("EMERGENCY_PAUSE", {})
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "EMERGENCY_PAUSE"})
     return _orchestrator.get_control_center_status()
@@ -194,7 +298,7 @@ def kotak_login(req: KotakLoginRequest):
     if not res.get("ok"):
         raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
     _failover.active_provider = _failover.kotak.provider_name()
-    _failover.active_data_status = "LIVE"
+    _failover.active_data_status = "UNAVAILABLE"
     return res
 
 
@@ -216,7 +320,7 @@ def broker_status():
 @app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
 def market_quotes(symbols: Optional[str] = None):
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
-    quotes = _failover.get_quotes(sym_list, allow_demo_preview=True)
+    quotes = _failover.get_quotes(sym_list, allow_demo_preview=False)
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
@@ -251,6 +355,7 @@ def market_history(symbol: str, interval: str = "15m", days: int = 10):
             "ema_21": round(ema(closes, 21), 2) if closes else 0.0,
             "rsi_14": round(rsi(closes, 14), 2) if len(closes) >= 15 else 50.0,
             "atr_14": round(atr(highs, lows, closes, 14), 2) if len(closes) >= 15 else 0.0,
+            "vwap": round(vwap(closes[-20:], [int(c.get("volume", 0)) for c in candles[-20:]]), 2) if closes else 0.0,
         },
     }
 
@@ -260,7 +365,7 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
     sym = symbol.upper()
     raw = _failover.get_option_chain(sym, expiry=expiry)
     chain = raw.get("chain", [])
-    analytics = analyze_option_chain(chain) if chain else {}
+    analytics = analyze_option_chain(chain) if chain else {"pcr_oi": None}
     spot = raw.get("spot") or (chain[len(chain) // 2]["strike"] if chain else 0.0)
     atm = min(chain, key=lambda r: abs(r["strike"] - spot)) if (chain and spot > 0) else None
     atm_iv = (float(atm.get("ce_iv") or 14.0) / 100.0) if atm else 0.14
@@ -278,19 +383,60 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
                 OptionLeg(symbol=sym, strike=atm["strike"], option_type="CE", side=Side.BUY, premium=atm_prem, lots=1, lot_size=lot_sz),
                 OptionLeg(symbol=sym, strike=otm["strike"], option_type="CE", side=Side.SELL, premium=otm_prem, lots=1, lot_size=lot_sz),
             ])
+    expiries = sorted({str(r.get("expiry")) for r in chain if r.get("expiry")})
+    if raw.get("expiry") and raw.get("expiry") not in expiries:
+        expiries.insert(0, str(raw.get("expiry")))
+    payoff_curve = []
+    if atm and lot_sz and len(chain) >= 2:
+        atm_idx = chain.index(atm)
+        otm = chain[atm_idx + 1] if atm_idx + 1 < len(chain) else None
+        atm_prem = float(atm.get("ce_ltp") or 0.0)
+        otm_prem = float(otm.get("ce_ltp") or 0.0) if otm else 0.0
+        if atm_prem > 0 and otm is not None and otm_prem >= 0:
+            low_s = min(float(atm["strike"]), float(otm["strike"])) - 300
+            high_s = max(float(atm["strike"]), float(otm["strike"])) + 300
+            step = max(50.0, (high_s - low_s) / 12.0)
+            px = low_s
+            while px <= high_s + 1e-6:
+                long_val = max(0.0, px - float(atm["strike"])) - atm_prem
+                short_val = otm_prem - max(0.0, px - float(otm["strike"]))
+                payoff_curve.append({"spot": round(px, 0), "pnl": round((long_val + short_val) * lot_sz, 2)})
+                px += step
     return {
         **raw,
+        "spot": spot,
+        "expiries": expiries,
         "lot_size": lot_sz,
         "is_demo_sample": raw.get("data_status") == "DEMO_SAMPLE",
         "analytics": analytics,
         "atm_ce_greeks": greeks,
         "sample_spread_payoff": payoff,
+        "payoff_curve": payoff_curve,
     }
 
 
 @app.get("/api/scanner/run", dependencies=[Depends(verify_api_key)])
-def run_scanner():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+def run_scanner(
+    exchange: Optional[str] = None,
+    sector: Optional[str] = None,
+    fo_only: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+):
+    universe_syms = _failover.get_active_universe(
+        exchange=exchange,
+        sector=sector,
+        has_fno_only=fo_only,
+        limit=limit,
+        offset=offset,
+    )
+    if not universe_syms:
+        has_filters = bool(exchange or sector or fo_only or offset > 0)
+        stats = _failover.instrument_master.get_stats() if _failover.instrument_master else {}
+        catalog_populated = int(stats.get("total_active", 0)) > 0
+        if not has_filters and not catalog_populated:
+            universe_syms = list(DEFAULT_UNIVERSE)
+    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=False, batch_size=50)
     setups = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
@@ -309,6 +455,9 @@ def run_scanner():
         bias = "BULLISH" if e9 > e21 else "BEARISH"
         sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
         tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
+        micro = _intelligence.analyze_symbol_microstructure(
+            sym, q, hist.get("candles", []), data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
+        )
         setups.append({
             "symbol": sym,
             "ltp": q.ltp,
@@ -320,6 +469,8 @@ def run_scanner():
             "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
             "stop_loss": sl,
             "target_price": tgt,
+            "order_flow": micro.get("order_flow") or {},
+            "volume_analysis": micro.get("volume_analysis") or {},
         })
     candles_map: Dict[str, Dict[str, Any]] = {}
     for sym, q in quotes.items():
@@ -343,10 +494,33 @@ def run_scanner():
 # --- Paper Trading Execution & Portfolio ---
 @app.post("/api/paper/execute", dependencies=[Depends(verify_api_key)])
 def execute_paper_trade(req: PaperTradeRequest):
+    # Manual paper entries must honor the durable emergency stop after API restarts.
+    emergency_state = _ledger.load_state("emergency_stop_state")
+    if isinstance(emergency_state, dict) and emergency_state.get("active"):
+        reason = str(emergency_state.get("reason") or "Emergency stop active")
+        _orchestrator.risk.trigger_emergency_stop(reason)
+        raise HTTPException(status_code=423, detail=f"Emergency stop active: {reason}")
+    if _orchestrator.risk.emergency_stop_active:
+        raise HTTPException(
+            status_code=423,
+            detail=f"Emergency stop active: {_orchestrator.risk.emergency_stop_reason or 'User triggered'}",
+        )
     now = datetime.now(IST)
     sym = req.symbol.upper()
-    quote = _failover.get_quote(sym, allow_demo_preview=True)
+    quote = _failover.get_quote(sym, allow_demo_preview=False)
+    if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED):
+        raise HTTPException(400, f"{quote.status.value}: fresh market quote required; SAMPLE and cached prices cannot execute.")
     entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
+
+    hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+    sym_intel = _intelligence.analyze_symbol_microstructure(
+        sym, quote, hist.get("candles") or [], data_status=hist.get("data_status", quote.status.value), now_ist=now
+    )
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
+    vix_intel = _intelligence.analyze_india_vix(vix_q, now)
+    fii_intel = _intelligence.analyze_fii_dii(now)
+    risk_unit = max(0.01, abs(entry_px - req.stop_loss))
+    target_2 = round(entry_px + 3.0 * risk_unit if req.side == "BUY" else entry_px - 3.0 * risk_unit, 2)
 
     prop = TradeProposal(
         proposal_id=req.proposal_id or f"PWA-{sym}-{now.strftime('%Y%m%d%H%M%S%f')}",
@@ -357,11 +531,23 @@ def execute_paper_trade(req: PaperTradeRequest):
         entry_price=entry_px,
         stop_loss=req.stop_loss,
         target_price=req.target_price,
+        target_2=target_2,
         proposed_risk=req.proposed_risk,
         market_regime=MarketRegime.STRONG_BULLISH if req.side == "BUY" else MarketRegime.STRONG_BEARISH,
         reasoning=req.reasoning,
+        trade_context={
+            "indicators": sym_intel.get("indicators") or {},
+            "intelligence": {
+                "symbol_microstructure": sym_intel,
+                "india_vix": vix_intel,
+                "fii_dii": fii_intel,
+            },
+        },
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
+    if is_trading_day and _orchestrator.risk.check_session_window(now):
+        raise HTTPException(400, "Outside regular market session.")
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
@@ -374,17 +560,12 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
     if not trade:
         raise HTTPException(status_code=404, detail="Trade not found")
     q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
-    valid_q = q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0 and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-    if req.exit_price and req.exit_price > 0:
-        exit_px = req.exit_price
-    elif valid_q:
-        exit_px = q.ltp
-    else:
-        raise HTTPException(
-            status_code=400,
-            detail="No live or cached market quote available for exit; provide an explicit exit_price.",
-        )
-    closed = _orchestrator.close_trade_by_id(order_id, exit_px, reason=req.reason)
+    now = datetime.now(IST)
+    if not q.executable_at(trade["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+        raise HTTPException(400, "Fresh LIVE or DELAYED market quote required for exit.")
+    if req.exit_price is not None and req.exit_price != q.ltp:
+        raise HTTPException(400, "Exit price must match the current quote.")
+    closed = _orchestrator.close_trade_by_id(order_id, q.ltp, reason=req.reason, now_ist=now)
     if not closed:
         raise HTTPException(status_code=400, detail="Trade is already closed")
     return {"trade": closed}
@@ -406,10 +587,134 @@ def list_trades():
 
 @app.get("/api/portfolio/summary", dependencies=[Depends(verify_api_key)])
 def portfolio_summary():
+    _orchestrator.refresh_risk(datetime.now(IST))
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
     syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
-    quotes = _failover.get_quotes(syms, allow_demo_preview=True)
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
     return _orchestrator.get_portfolio_summary(quotes)
+
+
+@app.get("/api/portfolio/analytics", dependencies=[Depends(verify_api_key)])
+def portfolio_analytics():
+    _orchestrator.refresh_risk(datetime.now(IST))
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms]))
+    quotes = _failover.get_quotes(syms, allow_demo_preview=False)
+    return _orchestrator.get_portfolio_analytics(quotes, now_ist=datetime.now(IST))
+
+
+@app.get("/api/trades/{order_id}/detail", dependencies=[Depends(verify_api_key)])
+def trade_detail(order_id: str):
+    trade = _ledger.get_trade(order_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=False) if trade["status"] == "OPEN" else None
+    detail = _orchestrator.get_trade_detail(order_id, current_quote=q)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    return detail
+
+
+@app.get("/api/intelligence/overview", dependencies=[Depends(verify_api_key)])
+def intelligence_overview():
+    now = datetime.now(IST)
+    all_syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *SECTOR_INDICES]))
+    quotes = _failover.get_quotes(all_syms, allow_demo_preview=False)
+    candles_map: Dict[str, Dict[str, Any]] = {}
+    for sym in all_syms:
+        if sym == "INDIAVIX":
+            continue
+        candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
+    nifty_candles = (candles_map.get("NIFTY") or {}).get("candles") or []
+    nifty_chg = 0.0
+    if len(nifty_candles) >= 2 and float(nifty_candles[0].get("close") or 0) > 0:
+        base_px = float(nifty_candles[0]["close"])
+        cur_px = quotes["NIFTY"].ltp if ("NIFTY" in quotes and quotes["NIFTY"].ltp > 0) else float(nifty_candles[-1]["close"])
+        nifty_chg = ((cur_px - base_px) / base_px) * 100.0
+    oc_raw = _failover.get_option_chain("NIFTY")
+    return _intelligence.build_overview(quotes, candles_map, nifty_chg, option_chain_raw=oc_raw, now_ist=now)
+
+
+@app.get("/api/intelligence/symbol/{symbol}", dependencies=[Depends(verify_api_key)])
+def intelligence_symbol(symbol: str):
+    sym = symbol.upper()
+    q = _failover.get_quote(sym, allow_demo_preview=False)
+    hist = _failover.get_historical_candles(sym, interval="15m", days=10)
+    return _intelligence.analyze_symbol_microstructure(
+        sym, q, hist.get("candles") or [], data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
+    )
+
+
+@app.post("/api/intelligence/fii-dii", dependencies=[Depends(verify_api_key)])
+def ingest_fii_dii(req: FiiDiiRequest):
+    if not _ledger.check_health():
+        raise HTTPException(status_code=503, detail="Database unavailable; FII/DII record could not be persisted.")
+    persisted = _ledger.upsert_fii_dii_history(
+        trade_date=req.trade_date,
+        fii_cash_net=req.fii_net_cr,
+        dii_cash_net=req.dii_net_cr,
+        raw_source=req.source,
+    )
+    if not persisted:
+        raise HTTPException(status_code=503, detail="Failed to persist FII/DII record.")
+    return _intelligence.set_fii_dii_snapshot(
+        fii_net_cr=req.fii_net_cr,
+        dii_net_cr=req.dii_net_cr,
+        trade_date=req.trade_date,
+        source=req.source,
+    )
+
+
+@app.get("/api/market/fii-dii", dependencies=[Depends(verify_api_key)])
+def get_market_fii_dii(days: int = 30):
+    history = _ledger.get_fii_dii_history(days=days)
+    latest = history[0] if history else None
+    last_7 = history[:7]
+    last_30 = history[:30]
+    return {
+        "status": "LIVE" if history else "UNAVAILABLE",
+        "days_requested": days,
+        "count": len(history),
+        "latest": latest,
+        "summary_7d": {
+            "fii_cash_net": round(sum(r["fii_cash_net"] for r in last_7), 2),
+            "dii_cash_net": round(sum(r["dii_cash_net"] for r in last_7), 2),
+            "total_net": round(sum(r["total_net"] for r in last_7), 2),
+        },
+        "summary_30d": {
+            "fii_cash_net": round(sum(r["fii_cash_net"] for r in last_30), 2),
+            "dii_cash_net": round(sum(r["dii_cash_net"] for r in last_30), 2),
+            "total_net": round(sum(r["total_net"] for r in last_30), 2),
+        },
+        "history": history,
+    }
+
+
+@app.post("/api/market/fii-dii/collect", dependencies=[Depends(verify_api_key)])
+def trigger_fii_dii_collect():
+    res = _fii_collector.collect_and_store(_ledger, intelligence=_intelligence)
+    _ledger.append_audit_log("FII_DII_MANUAL_COLLECT", {"ok": res.get("ok"), "status": res.get("status")})
+    return res
+
+
+@app.get("/api/market/news", dependencies=[Depends(verify_api_key)])
+def get_market_news(symbol: Optional[str] = None, limit: int = 50):
+    items = _ledger.get_market_news(symbol=symbol, limit=limit)
+    return {
+        "status": "LIVE" if items else "UNAVAILABLE",
+        "count": len(items),
+        "symbol": symbol.upper() if symbol else None,
+        "items": items,
+        "last_polled_at": _news_service.last_polled_at,
+    }
+
+
+@app.post("/api/market/news/refresh", dependencies=[Depends(verify_api_key)])
+async def refresh_market_news():
+    tracked = {s for s in DEFAULT_UNIVERSE if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")}
+    res = await _news_service.poll_announcements_async(_ledger, intelligence=_intelligence, tracked_symbols=tracked)
+    _ledger.append_audit_log("MARKET_NEWS_REFRESH", {"ok": res.get("ok"), "inserted": res.get("inserted", 0)})
+    return res
 
 
 @app.get("/api/journal", dependencies=[Depends(verify_api_key)])
@@ -527,6 +832,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
         max_theoretical_loss=max_loss,
         lot_size=lot_sz,
     )
+    now = datetime.now(IST)
     is_trading_day, _ = is_nse_trading_day(now)
     res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
     if not res.get("approved"):
@@ -536,7 +842,7 @@ def execute_spread_trade(req: SpreadPaperRequest):
 
 @app.get("/api/supervisor/overview", dependencies=[Depends(verify_api_key)])
 def supervisor_overview():
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     return _supervisor.build_overview(
         all_trades=_ledger.get_all_trades(),
@@ -568,11 +874,226 @@ def options_safety_check():
 @app.post("/api/alerts/telegram/daily-report", dependencies=[Depends(verify_api_key)])
 def telegram_daily_report():
     now = datetime.now(IST)
-    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     summary = _orchestrator.get_portfolio_summary(quotes)
     overview = _supervisor.build_overview(_ledger.get_all_trades(), quotes, summary, _last_options_safety)
     ok = _notifier.send_daily_performance_report(overview["portfolio"], overview["agents"], now.strftime("%Y-%m-%d"))
     return {"ok": ok, "trade_date": now.strftime("%Y-%m-%d"), "agents_reported": len(overview["agents"])}
+
+
+
+def _format_instrument_for_ui(row: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        **row,
+        "instrument_id": row.get("instrument_uid", ""),
+        "symbol": row.get("trading_symbol", ""),
+        "segment": row.get("instrument_type", ""),
+        "is_fo_eligible": bool(row.get("has_fno", False)),
+    }
+
+
+@app.get("/api/instruments/search", dependencies=[Depends(verify_api_key)])
+def search_instruments(
+    q: str = "",
+    exchange: Optional[str] = None,
+    segment: Optional[str] = None,
+    fo_only: bool = False,
+    sector: Optional[str] = None,
+    page: int = 1,
+    limit: int = 50,
+):
+    res = _instrument_master.search(
+        query=q,
+        exchange=exchange,
+        instrument_type=segment,
+        sector=sector,
+        has_fno=True if fo_only else None,
+        active_only=True,
+        page=page,
+        page_size=limit,
+    )
+    items = [_format_instrument_for_ui(r) for r in res.get("items", [])]
+    return {"count": res.get("total", len(items)), "page": res.get("page", 1), "pages": res.get("pages", 1), "instruments": items}
+
+
+@app.get("/api/instruments/counts", dependencies=[Depends(verify_api_key)])
+def instrument_counts():
+    stats = _instrument_master.get_stats()
+    return {
+        "active_total": stats.get("total_active", 0),
+        "inactive_total": stats.get("total_inactive", 0),
+        "by_exchange_segment": stats.get("by_exchange_segment", {}),
+        "by_exchange": stats.get("by_exchange", {}),
+        "by_type": stats.get("by_type", {}),
+        "fno_eligible_equities": stats.get("fno_eligible_equities", 0),
+        "last_sync": stats.get("last_sync"),
+    }
+
+
+@app.post("/api/instruments/sync", dependencies=[Depends(verify_api_key)])
+def sync_instruments(prefer_provider: str = "KOTAK"):
+    sync_res = _instrument_master.sync_all(prefer_provider=prefer_provider)
+    return {"sync": sync_res, "counts": instrument_counts()}
+
+
+@app.get("/api/instruments/fo-contracts/{underlying}", dependencies=[Depends(verify_api_key)])
+def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Optional[str] = None, segment: Optional[str] = None):
+    sym = underlying.strip().upper()
+    inst = _instrument_master.get_instrument(sym)
+    eligible = bool(inst and inst.get("has_fno", False))
+    contracts = _instrument_master.get_fno_contracts(sym, exchange=exchange, expiry=expiry, instrument_type=segment)
+    return {
+        "underlying": sym,
+        "is_fo_eligible": eligible,
+        "expiries": _instrument_master.get_expiries(sym, exchange=exchange),
+        "count": len(contracts),
+        "contracts": [_format_instrument_for_ui(c) for c in contracts],
+    }
+
+
+@app.get("/api/agents/dashboard", dependencies=[Depends(verify_api_key)])
+def agents_dashboard():
+    persisted = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
+    if isinstance(persisted, dict) and persisted.get("agents"):
+        return persisted
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    return _orchestrator.build_agents_dashboard(quotes=quotes)
+
+
+@app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
+def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
+    sym = symbol.strip().upper()
+    q = _failover.get_quote(sym, allow_demo_preview=False)
+    hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
+    candles = hist.get("candles") or []
+    indicators = market_features(candles, q.ltp, hist.get("data_status"), timeframe) if (
+        hist.get("interval", timeframe) == timeframe and q.executable_at(sym, datetime.now(IST), 15)
+    ) else {}
+
+    inst_meta = _instrument_master.get_instrument(sym)
+    is_fo = bool(inst_meta and inst_meta.get('has_fno', False))
+    oc = _failover.get_option_chain(sym) if is_fo else None
+    fii_hist = _ledger.get_fii_dii_history(days=1)
+    news_items = _ledger.get_market_news(symbol=sym, limit=10)
+    vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
+    macro = {
+        "india_vix": vix_q.ltp if vix_q.status in (DataStatus.LIVE, DataStatus.DELAYED) and vix_q.ltp > 0 else None,
+        "data_status": vix_q.status.value,
+    }
+    inp = AgentInput(
+        symbol=sym,
+        timeframe=timeframe,
+        quote={
+            "ltp": q.ltp,
+            "bid": q.bid,
+            "ask": q.ask,
+            "bid_qty": q.bid_qty,
+            "ask_qty": q.ask_qty,
+            "source": q.source,
+            "status": q.status.value,
+        },
+        candles=candles,
+        indicators=indicators,
+        option_chain=oc,
+        fii_dii=fii_hist[0] if fii_hist else None,
+        news=news_items,
+        macro=macro,
+        risk_state={
+            "daily_loss_locked": _orchestrator.risk.daily_loss_locked,
+            "remaining_intraday_options_risk": _orchestrator.risk.remaining_intraday_options_risk,
+        },
+        now_ist=datetime.now(IST),
+    )
+    return _multi_agent.evaluate(inp)
+
+
+@app.get("/api/strategies/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
+def evaluate_strategies(symbol: str, timeframe: str = "15m"):
+    sym = symbol.strip().upper()
+    q = _failover.get_quote(sym, allow_demo_preview=False)
+    hist = _failover.get_historical_candles(sym, interval=timeframe, days=15)
+    candles = hist.get("candles") or []
+    if (len(candles) < 20 or hist.get("data_status") not in ("LIVE", "DELAYED")
+            or hist.get("interval", timeframe) != timeframe
+            or not q.executable_at(sym, datetime.now(IST), RISK_POLICY.MAX_DATA_STALENESS_SECONDS)):
+        result = run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+        return {**result, "data_status": "UNAVAILABLE", "reason": "Fresh quote and matching history required."}
+    features = market_features(candles, q.ltp, hist["data_status"], timeframe)
+    if not features:
+        return run_strategy_suite(sym, {"data_status": "UNAVAILABLE"}, MarketRegime.UNCERTAIN)
+    closes, highs, lows = ([float(c[k]) for c in candles] for k in ("close", "high", "low"))
+    regime = _backtest_engine._classify_causal_regime(closes, highs, lows)
+    return run_strategy_suite(sym, features, regime)
+
+
+class BacktestRequest(BaseModel):
+    symbol: str = "NIFTY"
+    interval: str = "15m"
+    days: int = 30
+    walk_forward_folds: int = Field(default=3, ge=1, le=10)
+
+
+@app.post("/api/backtest/run", dependencies=[Depends(verify_api_key)])
+def run_backtest(req: BacktestRequest):
+    sym = req.symbol.strip().upper()
+    hist = _failover.get_historical_candles(sym, interval=req.interval, days=req.days)
+    candles = hist.get("candles") or []
+    returned_interval = hist.get("interval", req.interval)
+    interval_matches = (returned_interval == req.interval)
+    vmode = (
+        "REAL_MARKET_DATA"
+        if (hist.get("data_status") in ("LIVE", "DELAYED", "CACHED") and interval_matches)
+        else "SYNTHETIC_TEST_ONLY"
+    )
+    if not interval_matches:
+        # Never run an intraday strategy on a different provider interval and label
+        # it as a valid requested-interval backtest.
+        bt = _backtest_engine.run(sym, [], validation_mode="SYNTHETIC_TEST_ONLY")
+        bt.limitations.append(
+            f"Backtest skipped: requested {req.interval} candles, but provider returned {returned_interval}."
+        )
+        wf = _backtest_engine.run_walk_forward(
+            sym, [], folds=req.walk_forward_folds, validation_mode="SYNTHETIC_TEST_ONLY"
+        )
+    else:
+        bt = _backtest_engine.run(sym, candles, validation_mode=vmode)
+        wf = _backtest_engine.run_walk_forward(
+            sym,
+            candles,
+            folds=req.walk_forward_folds,
+            validation_mode=vmode,
+        )
+    return {
+        "symbol": sym,
+        "requested_interval": req.interval,
+        "returned_interval": returned_interval,
+        "data_status": hist.get("data_status", "UNKNOWN"),
+        "provider": hist.get("provider", "UNKNOWN"),
+        "backtest": bt.to_dict(),
+        "walk_forward": wf.to_dict(),
+    }
+
+
+@app.get("/api/learning/report", dependencies=[Depends(verify_api_key)])
+def learning_report(period: str = "weekly"):
+    trades = _ledger.get_all_trades()
+    return _orchestrator.learning_engine.generate_periodic_report(trades, period=period)
+
+
+@app.post("/api/risk/emergency-stop", dependencies=[Depends(verify_api_key)])
+def trigger_emergency_stop(reason: str = "User triggered emergency stop"):
+    _orchestrator.risk.trigger_emergency_stop(reason)
+    _ledger.save_state("emergency_stop_state", {"active": True, "reason": reason})
+    _ledger.append_audit_log("EMERGENCY_STOP", {"reason": reason})
+    return {"emergency_stop_active": True, "reason": reason}
+
+
+@app.post("/api/risk/clear-emergency-stop", dependencies=[Depends(verify_api_key)])
+def clear_emergency_stop():
+    _orchestrator.risk.clear_emergency_stop()
+    _ledger.save_state("emergency_stop_state", {"active": False, "reason": ""})
+    _ledger.append_audit_log("EMERGENCY_STOP_CLEARED", {})
+    return {"emergency_stop_active": False, "autonomy_paused": bool(_orchestrator.control.emergency_pause)}
 
 
 @app.websocket("/ws/quotes")
@@ -597,7 +1118,7 @@ async def ws_quotes(websocket: WebSocket):
             return
     try:
         while True:
-            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=True)
+            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,
@@ -619,7 +1140,7 @@ if _FRONTEND_DIST.exists():
     def serve_pwa(full_path: str):
         if full_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="API route not found")
-        target = _FRONTEND_DIST / full_path
-        if full_path and target.is_file():
+        target = (_FRONTEND_DIST / full_path).resolve()
+        if full_path and target.is_relative_to(_FRONTEND_DIST) and target.is_file():
             return FileResponse(str(target))
         return FileResponse(str(_FRONTEND_DIST / "index.html"))

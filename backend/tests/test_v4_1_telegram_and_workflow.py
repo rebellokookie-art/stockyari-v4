@@ -222,7 +222,10 @@ class TestStockYariV41TelegramAndWorkflow(unittest.TestCase):
         notifier = TelegramNotifier(bot_token="tok", chat_id="123", enabled=True, http_client=mock_http)
         orch = AutonomousOrchestrator(ledger, notifier=notifier)
 
-        tick = run_single_worker_tick(orch, failover, now_ist=datetime(2026, 12, 11, 10, 30, tzinfo=IST))
+        now = datetime(2026, 12, 11, 10, 30, tzinfo=IST)
+        with patch("app.data.kotak_neo_provider.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
+            tick = run_single_worker_tick(orch, failover, now_ist=now)
         self.assertEqual(tick["cycle"]["status"], "OK")
         self.assertGreater(len(tick["cycle"]["new_orders"]), 0)
         self.assertGreaterEqual(mock_http.post.call_count, 1)

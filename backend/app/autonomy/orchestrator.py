@@ -1,11 +1,13 @@
 import logging
+import math
+import threading
 import os
 from dataclasses import dataclass, asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from app.ai.research_agent import evaluate_setup_with_llm
+from app.ai.research_agent import build_transparent_trade_explanation, evaluate_setup_with_llm
 from app.learning.self_improve import SelfLearningEngine
 
 from app.config import RISK_POLICY
@@ -20,8 +22,9 @@ from app.models.schemas import (
 )
 from app.risk.engine import DeterministicRiskEngine
 from app.execution.paper_gateway import PaperExecutionGateway
-from app.portfolio.ledger_store import PersistentLedgerStore
+from app.portfolio.ledger_store import PersistentLedgerStore, TradeConflict
 from app.alerts.telegram import TelegramNotifier
+from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator, TradeReviewAgent
 from app.autonomy.agents import (
     MarketResearchAgent,
     StrategySelectionAgent,
@@ -67,7 +70,15 @@ class AutonomousOrchestrator:
         self.allocation_agent = CapitalAllocationAgent()
         self.portfolio_agent = PortfolioManagementAndLearningAgent()
         self.learning_engine = SelfLearningEngine()
+        self.specialist_orchestrator = StockYariAIOrchestrator()
+        self.trade_reviewer = TradeReviewAgent()
+        self.last_specialist_packets: Dict[str, Dict[str, Any]] = {}
+        self.last_cycle_at: Optional[str] = None
+        self.last_regime: str = "UNKNOWN"
+        self.total_cycles_run: int = 0
         self.control = AutonomyControlState()
+        self._entry_lock = threading.RLock()
+        self._risk_day = None
         self._logger = logging.getLogger("stockyari.orchestrator")
 
     def recover_and_reconcile_on_restart(self) -> bool:
@@ -76,34 +87,7 @@ class AutonomousOrchestrator:
             self.control.reconciled_after_restart = False
             return False
 
-        open_trades = self.ledger.get_open_trades()
-        all_trades = self.ledger.get_all_trades()
-
-        self.risk.open_swing_risk = sum(
-            t["allocated_risk"] for t in open_trades if t["asset_type"] == "EQUITY_SWING"
-        )
-
-        # Rehydrate seen proposal IDs so idempotency survives restarts
-        for t in all_trades:
-            self.gateway.seen_proposal_ids.add(t["proposal_id"])
-
-        today_ist = datetime.now(IST).strftime("%Y-%m-%d")
-        realized_today = sum(
-            t["net_pnl"]
-            for t in all_trades
-            if t["status"] != "OPEN"
-            and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
-            and (t.get("closed_at") or "").startswith(today_ist)
-        )
-        # Cumulative allocations for today remain consumed after a profitable close.
-        # Open positions from an earlier session also retain their reservation until closed.
-        self.risk.intraday_options_allocated_risk = sum(
-            float(t["allocated_risk"])
-            for t in all_trades
-            if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
-            and (t["status"] == "OPEN" or (t.get("closed_at") or "").startswith(today_ist))
-        )
-        self.risk.update_intraday_options_mtm(realized_today, 0.0)
+        self._refresh_risk_day(datetime.now(IST), force=True)
 
         saved_ctrl = self.ledger.load_state("autonomy_control")
         if isinstance(saved_ctrl, dict):
@@ -115,15 +99,78 @@ class AutonomousOrchestrator:
         self.control.current_agent_state = "RECONCILED_READY"
         return True
 
+    def refresh_risk(self, now):
+        with self._entry_lock:
+            self._refresh_risk_day(now, force=True)
+
+    def _refresh_risk_day(self, now, force=False):
+        today_ist = now.strftime("%Y-%m-%d")
+        if self._risk_day == today_ist and not force:
+            return
+        if self._risk_day and self._risk_day != today_ist:
+            self.risk.daily_loss_locked = False
+            self.risk.warning_2400_triggered = False
+        open_trades = self.ledger.get_open_trades()
+        all_trades = self.ledger.get_all_trades()
+
+        self.risk.open_swing_risk = sum(
+            t["allocated_risk"] for t in open_trades if t["asset_type"] == "EQUITY_SWING"
+        )
+
+        # Rehydrate seen proposal IDs so idempotency survives restarts
+        for t in all_trades:
+            self.gateway.seen_proposal_ids.add(t["proposal_id"])
+
+        realized_today = sum(
+            t["net_pnl"]
+            for t in all_trades
+            if t["status"] != "OPEN"
+            and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
+            and (t.get("closed_at") or "").startswith(today_ist)
+        )
+        self.risk.intraday_options_allocated_risk = sum(
+            float(t["allocated_risk"])
+            for t in all_trades
+            if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS")
+            and (t["status"] == "OPEN" or (t.get("closed_at") or "").startswith(today_ist))
+        )
+        unrealized = self.risk.intraday_options_unrealized_pnl if today_ist == self._risk_day else 0.0
+        self.risk.update_intraday_options_mtm(realized_today, unrealized)
+        if self.ledger.load_state(f"loss_lock:{today_ist}"):
+            self.risk.daily_loss_locked = True
+        self._risk_day = today_ist
+
     def check_fail_safes(self) -> Optional[str]:
+        if not self.ledger.check_health():
+            return "Database unavailable."
+        # Sync durable cross-process emergency stop & autonomy control state
+        es_state = self.ledger.load_state("emergency_stop_state")
+        if isinstance(es_state, dict):
+            if es_state.get("active"):
+                self.risk.trigger_emergency_stop(str(es_state.get("reason") or "Emergency stop active"))
+            elif self.risk.emergency_stop_active:
+                self.risk.clear_emergency_stop()
+        saved_ctrl = self.ledger.load_state("autonomy_control")
+        if isinstance(saved_ctrl, dict):
+            for key in (
+                "emergency_pause",
+                "master_autonomous_mode",
+                "intraday_enabled",
+                "options_enabled",
+                "swing_enabled",
+                "learning_enabled",
+            ):
+                if key in saved_ctrl:
+                    setattr(self.control, key, bool(saved_ctrl[key]))
+
+        if self.risk.emergency_stop_active:
+            return f"Emergency stop active: {self.risk.emergency_stop_reason or 'User triggered'}"
         if self.control.emergency_pause or not self.control.master_autonomous_mode:
             return "Autonomy paused or disabled."
         if RISK_POLICY.EXECUTION_MODE != "PAPER_ONLY":
             return "Execution mode cannot be verified as PAPER_ONLY."
         if not self.control.provider_connected:
             return "Market data provider disconnected."
-        if not self.ledger.check_health():
-            return "Database unavailable."
         if not self.control.instrument_master_valid:
             return "Instrument master invalid."
         if not self.control.reconciled_after_restart:
@@ -170,13 +217,20 @@ class AutonomousOrchestrator:
         is_holiday: bool = False,
     ) -> Dict[str, Any]:
         """Single authoritative path for both autonomous and manual paper trade execution."""
-        # Options exit valuation currently lacks persisted leg-level marks. Fail closed rather
-        # than opening a paper spread that would be monitored/closed against the underlying index.
+        with self._entry_lock:
+            self._refresh_risk_day(now_ist)
+            return self._execute_entry(proposal, quote, now_ist, is_holiday)
+
+    def _execute_entry(self, proposal, quote, now_ist, is_holiday):
         if proposal.asset_type == AssetType.OPTIONS:
             reason = "Options paper execution is disabled until leg-level mark-to-market and safe exit valuation are implemented."
             self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
             return {"approved": False, "reason": reason}
 
+        if proposal.proposal_id in self.gateway.seen_proposal_ids:
+            return {"approved": False, "reason": "Duplicate proposal."}
+        if not quote.executable_at(proposal.symbol, now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+            return {"approved": False, "reason": f"Invalid, stale or mismatched {quote.status.value} quote."}
         val: RiskValidationResult = self.risk.validate_proposal(
             proposal, quote, now_ist, is_market_holiday=is_holiday
         )
@@ -184,12 +238,53 @@ class AutonomousOrchestrator:
             self.ledger.append_audit_log("RISK_REJECTED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": val.reason})
             return {"approved": False, "reason": val.reason}
 
-        order = self.gateway.execute_paper_order(proposal, val.approved_quantity, now_ist)
-        if order.status != "FILLED" or order.quantity <= 0:
+        available = quote.ask_qty if proposal.side == Side.BUY else quote.bid_qty
+        order = self.gateway.execute_paper_order(proposal, val.approved_quantity, now_ist, displayed_qty=available)
+        bucket = "open_swing_risk" if proposal.asset_type == AssetType.EQUITY_SWING else "intraday_options_allocated_risk"
+        filled_risk = abs(order.fill_price - order.stop_loss) * order.quantity
+        if order.status not in ("FILLED", "PARTIAL_FILL") or order.quantity <= 0:
+            setattr(self.risk, bucket, max(0, getattr(self.risk, bucket) - val.allocated_risk))
             self.ledger.append_audit_log("PAPER_RECOVERED_FLAT", {"order_id": order.order_id, "symbol": order.symbol, "status": order.status})
             return {"approved": False, "reason": f"Order recovered flat ({order.status}); no position opened."}
 
+        setattr(self.risk, bucket, getattr(self.risk, bucket) - val.allocated_risk + filled_risk)
+        val.allocated_risk = filled_risk
         agent_name = "Manual Paper Trade" if proposal.strategy_name == "MANUAL_PAPER" else "Strategy Agent"
+        risk_unit = max(0.01, abs(order.fill_price - order.stop_loss))
+        target_1 = order.target_price
+        target_2 = proposal.target_2
+        if target_2 is None:
+            target_2 = round(
+                order.fill_price + 3.0 * risk_unit if order.side == Side.BUY else order.fill_price - 3.0 * risk_unit,
+                2,
+            )
+
+        ctx = dict(proposal.trade_context or {})
+        ctx["execution"] = {"status": order.status, "requested": order.requested_quantity,
+                            "filled": order.quantity, "cancelled": order.requested_quantity - order.quantity}
+        if "explanation" not in ctx:
+            ctx["explanation"] = build_transparent_trade_explanation(
+                {
+                    "symbol": order.symbol,
+                    "side": order.side.value,
+                    "strategy_name": proposal.strategy_name,
+                    "entry_price": order.fill_price,
+                    "stop_loss": order.stop_loss,
+                    "target_price": target_1,
+                    "target_2": target_2,
+                    "market_regime": proposal.market_regime.value,
+                    "reasoning": proposal.reasoning,
+                    "indicators": ctx.get("indicators") or {},
+                },
+                intelligence=ctx.get("intelligence"),
+                accepted=True,
+                decision_reason=proposal.reasoning,
+            )
+        ctx.setdefault("market_regime", proposal.market_regime.value)
+        ctx.setdefault("risk_reward_ratio", round(abs(target_1 - order.fill_price) / risk_unit, 2))
+        ctx.setdefault("estimated_charges", round(val.estimated_charges, 2))
+        ctx.setdefault("scan_timestamp", now_ist.isoformat())
+
         trade_dict = {
             "order_id": order.order_id,
             "proposal_id": order.proposal_id,
@@ -202,25 +297,52 @@ class AutonomousOrchestrator:
             "entry_price": order.fill_price,
             "stop_loss": order.stop_loss,
             "original_stop_loss": order.stop_loss,
-            "target_price": order.target_price,
+            "target_price": target_1,
+            "target_2": target_2,
             "allocated_risk": val.allocated_risk,
             "status": "OPEN",
             "opened_at": now_ist.isoformat(),
             "reasoning": proposal.reasoning,
+            "trade_context": ctx,
             "trailing_sl_enabled": True,
             "highest_price": order.fill_price,
             "lowest_price": order.fill_price,
             "data_status": quote.status.value,
             "data_provider": quote.source,
         }
-        self.ledger.save_trade(trade_dict)
-        self.ledger.append_audit_log("PAPER_FILL", {"order_id": order.order_id, "symbol": order.symbol, "qty": order.quantity, "risk": val.allocated_risk})
+        try:
+            self.ledger.save_trade(trade_dict, opening=True)
+        except Exception as exc:
+            setattr(self.risk, bucket, max(0, getattr(self.risk, bucket) - filled_risk))
+            self.gateway.open_positions.pop(order.order_id, None)
+            order.status = "REJECTED"
+            if isinstance(exc, TradeConflict):
+                return {"approved": False, "reason": str(exc)}
+            raise
+        self.ledger.append_audit_log("RISK_VALIDATED", {
+            "order_id": order.order_id,
+            "proposal_id": order.proposal_id,
+            "symbol": order.symbol,
+            "approved_qty": order.quantity,
+            "allocated_risk": val.allocated_risk,
+            "reason": val.reason,
+        })
+        self.ledger.append_audit_log("PAPER_FILL", {
+            "order_id": order.order_id,
+            "proposal_id": order.proposal_id,
+            "symbol": order.symbol,
+            "qty": order.quantity,
+            "entry_price": order.fill_price,
+            "risk": val.allocated_risk,
+        })
         self.control.last_execution_at = now_ist.isoformat()
         telegram_sent = self.notifier.send_trade_open(trade_dict)
         return {"approved": True, "order": trade_dict, "validation": asdict(val), "telegram_notified": telegram_sent}
 
     def close_trade_by_id(self, order_id: str, exit_price: float, reason: str = "MANUAL_EXIT", now_ist: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
+        if not math.isfinite(exit_price) or exit_price <= 0 or reason.upper() == "OPEN":
+            return None
         trade = self.ledger.get_trade(order_id)
         if not trade or trade["status"] != "OPEN":
             return None
@@ -233,13 +355,22 @@ class AutonomousOrchestrator:
             "status": reason,
             "closed_at": now.isoformat(),
         })
-        self.ledger.save_trade(trade)
+        try:
+            rev_rep = self.trade_reviewer.execute(AgentInput(symbol=trade["symbol"], closed_trade=trade, now_ist=now))
+            ctx = dict(trade.get("trade_context") or {})
+            ctx["post_trade_review"] = rev_rep.to_dict()
+            trade["trade_context"] = ctx
+            self.ledger.append_audit_log("TRADE_REVIEW_COMPLETED", {"order_id": order_id, "symbol": trade["symbol"], "findings": rev_rep.supporting_evidence})
+        except Exception as exc:
+            self._logger.warning("Post-trade review failed for %s: %s", order_id, exc)
+        try:
+            self.ledger.save_trade(trade)
+        except TradeConflict:
+            return None
         if order_id in self.gateway.open_positions:
             self.gateway.open_positions[order_id].status = reason
             del self.gateway.open_positions[order_id]
 
-        # A confirmed close ends exposure but does not refund the cumulative daily
-        # risk allocation. Profits therefore never replenish today's ₹3,000 budget.
         if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
             today_ist = now.strftime("%Y-%m-%d")
             realized_intraday = sum(
@@ -250,10 +381,12 @@ class AutonomousOrchestrator:
                 and (t.get("closed_at") or "").startswith(today_ist)
             )
             self.risk.update_intraday_options_mtm(realized_intraday, 0.0)
+            if self.risk.daily_loss_locked:
+                self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
         else:
             self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - float(trade["allocated_risk"]))
 
-        self.ledger.append_audit_log("PAPER_CLOSE", {"order_id": order_id, "reason": reason, "net_pnl": pnl["net_pnl"]})
+        self.ledger.append_audit_log("PAPER_CLOSE", {"order_id": order_id, "symbol": trade["symbol"], "reason": reason, "exit_price": float(exit_price), "net_pnl": pnl["net_pnl"]})
         self.notifier.send_trade_close(trade)
         return trade
 
@@ -263,12 +396,7 @@ class AutonomousOrchestrator:
         for t in self.ledger.get_open_trades():
             if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 q = quotes.get(t["symbol"])
-                if (
-                    q
-                    and q.ltp > 0
-                    and q.status in (DataStatus.LIVE, DataStatus.DELAYED)
-                    and q.delay_seconds <= RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-                ):
+                if q and q.executable_at(t["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                     res = self.close_trade_by_id(t["order_id"], q.ltp, reason="EOD_1500_SQUAREOFF", now_ist=now)
                     if res:
                         closed.append(t["order_id"])
@@ -293,7 +421,9 @@ class AutonomousOrchestrator:
         is_holiday: bool = False,
     ) -> Dict:
         self.control.last_scan_at = now_ist.isoformat()
+        self._refresh_risk_day(now_ist)
         self.control.current_agent_state = "SCANNING"
+        self.last_specialist_packets = {}
 
         # 1. Monitor open positions & deterministic exits FIRST (independent of AI)
         exits_executed = self._monitor_open_positions(now_ist, quotes)
@@ -318,6 +448,90 @@ class AutonomousOrchestrator:
             self.control.options_enabled,
             self.control.swing_enabled,
         )
+
+        # 4a. 10-Specialist-Agent Orchestrator (evidence aggregation & disagreement resolution)
+        if ranked:
+            fii_hist = self.ledger.get_fii_dii_history(days=1)
+            fii_latest = fii_hist[0] if fii_hist else None
+            changes = [q.change_pct for symbol, q in quotes.items()
+                       if symbol not in ("NIFTY", "BANKNIFTY", "INDIAVIX")
+                       and q.change_pct is not None and q.executable_at(symbol, now_ist, 15)]
+            advances = sum(change > 0 for change in changes)
+            declines = sum(change < 0 for change in changes)
+            ad_ratio = round(advances / declines, 2) if declines else None
+            specialist_passed: List[Dict] = []
+            for cand in ranked:
+                sym = str(cand.get("symbol") or "").upper()
+                q_obj = quotes.get(sym)
+                q_dict = {
+                    "ltp": q_obj.ltp,
+                    "bid": q_obj.bid,
+                    "ask": q_obj.ask,
+                    "bid_qty": q_obj.bid_qty,
+                    "ask_qty": q_obj.ask_qty,
+                    "depth_bids": q_obj.depth_bids,
+                    "depth_asks": q_obj.depth_asks,
+                    "source": q_obj.source,
+                    "status": q_obj.status.value,
+                } if q_obj else None
+                ind_dict = dict(cand.get("indicators") or {})
+                if q_obj and "ltp" not in ind_dict:
+                    ind_dict["ltp"] = q_obj.ltp
+                    ind_dict.setdefault("data_status", q_obj.status.value)
+                news_items = self.ledger.get_market_news(symbol=sym, limit=8)
+                side_val = cand["side"].value if hasattr(cand["side"], "value") else str(cand["side"])
+                atype_val = cand["asset_type"].value if hasattr(cand["asset_type"], "value") else str(cand["asset_type"])
+                agent_inp = AgentInput(
+                    symbol=sym,
+                    quote=q_dict,
+                    indicators=ind_dict,
+                    option_chain=cand.get("option_chain"),
+                    fii_dii=fii_latest,
+                    news=news_items,
+                    macro={
+                        "india_vix": vix,
+                        "nifty_change_pct": nifty_change_pct,
+                        "advance_decline_ratio": cand.get("advance_decline_ratio", ad_ratio),
+                        "data_status": quotes["INDIAVIX"].status.value if vix and "INDIAVIX" in quotes else "UNAVAILABLE",
+                    },
+                    proposal={
+                        "side": side_val,
+                        "strategy_name": cand.get("strategy_name"),
+                        "quality_score": cand.get("quality_score", 75.0),
+                        "asset_type": atype_val,
+                        "proposed_risk": cand.get("proposed_risk", 1500.0),
+                    },
+                    risk_state={
+                        "daily_loss_locked": self.risk.daily_loss_locked,
+                        "remaining_intraday_options_risk": self.risk.remaining_intraday_options_risk,
+                    },
+                    now_ist=now_ist,
+                )
+                packet = self.specialist_orchestrator.evaluate(agent_inp)
+                self.last_specialist_packets[sym] = packet
+                ctx = dict(cand.get("trade_context") or {})
+                ctx["specialist_agents"] = {
+                    "bullish_agents": packet["bullish_agents"],
+                    "bearish_agents": packet["bearish_agents"],
+                    "neutral_agents": packet["neutral_agents"],
+                    "unavailable_agents": packet["unavailable_agents"],
+                    "failed_agents": packet["failed_agents"],
+                    "disagreement_detected": packet["disagreement_detected"],
+                    "conflicts": packet["conflicts"],
+                    "risk_auditor_approved": packet["risk_auditor_approved"],
+                }
+                cand["trade_context"] = ctx
+                if not packet["risk_auditor_approved"]:
+                    self.ledger.append_audit_log("SPECIALIST_RISK_AUDITOR_BLOCK", {"symbol": sym, "strategy": cand.get("strategy_name")})
+                    continue
+                if packet["disagreement_detected"]:
+                    bull_n = len(packet["bullish_agents"])
+                    bear_n = len(packet["bearish_agents"])
+                    if (side_val == "BUY" and bear_n > bull_n) or (side_val == "SELL" and bull_n > bear_n):
+                        self.ledger.append_audit_log("SPECIALIST_DISAGREEMENT_BLOCK", {"symbol": sym, "conflicts": packet["conflicts"]})
+                        continue
+                specialist_passed.append(cand)
+            ranked = specialist_passed
 
         # 4b. AI Analysis / Learning Agent (when LLM API key is configured; fail-safe to deterministic rules)
         if ranked and self.control.learning_enabled and (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):
@@ -349,7 +563,8 @@ class AutonomousOrchestrator:
         # 5. Capital Allocation Agent
         remaining_swing = max(0.0, self.risk.max_aggregate_swing_risk - self.risk.open_swing_risk)
         proposals = self.allocation_agent.allocate(
-            ranked, self.risk.remaining_intraday_options_risk, remaining_swing, regime
+            [c for c in ranked if c["asset_type"] != AssetType.OPTIONS],
+            self.risk.remaining_intraday_options_risk, remaining_swing, regime
         )
 
         # 6. Deterministic Risk Validation + Autonomous Paper Execution
@@ -363,7 +578,31 @@ class AutonomousOrchestrator:
                 executed_orders.append(res["order"]["order_id"])
 
         self.control.current_agent_state = "MONITORING"
-        self.ledger.save_state("autonomy_control", asdict(self.control))
+        control_state = asdict(self.control)
+        # Preserve operator changes made while this worker cycle was running.
+        saved_control = self.ledger.load_state("autonomy_control")
+        if isinstance(saved_control, dict):
+            operator_fields = (
+                "master_autonomous_mode",
+                "intraday_enabled",
+                "options_enabled",
+                "swing_enabled",
+                "learning_enabled",
+                "emergency_pause",
+            )
+            for key in operator_fields:
+                if key in saved_control:
+                    control_state[key] = bool(saved_control[key])
+                    setattr(self.control, key, bool(saved_control[key]))
+        self.last_cycle_at = now_ist.isoformat()
+        self.last_regime = regime.value
+        self.total_cycles_run += 1
+        self.ledger.save_state("autonomy_control", control_state)
+        try:
+            dash = self.build_agents_dashboard(quotes=quotes, now_ist=now_ist)
+            self.ledger.save_state("agents_dashboard_snapshot", dash)
+        except Exception:
+            pass
         return {
             "status": "OK",
             "regime": regime.value,
@@ -388,21 +627,18 @@ class AutonomousOrchestrator:
 
         for t in open_trades:
             q = quotes.get(t["symbol"])
-            if (
-                not q
-                or q.ltp <= 0
-                or q.status not in (DataStatus.LIVE, DataStatus.DELAYED)
-                or q.delay_seconds > RISK_POLICY.MAX_DATA_STALENESS_SECONDS
-            ):
+            if not q or not q.executable_at(t["symbol"], now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                 continue
 
             old_sl = float(t["stop_loss"])
             if self._apply_trailing_sl(t, q.ltp):
-                self.ledger.save_trade(t)
+                try:
+                    self.ledger.save_trade(t)
+                except TradeConflict:
+                    continue
                 self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "old_sl": old_sl, "new_sl": t["stop_loss"]})
                 self.notifier.send_trailing_sl_update(t, old_sl, float(t["stop_loss"]))
 
-            # Force 15:00 IST square-off for Intraday & Options; preserve Swing
             if now_ist.time() >= RISK_POLICY.INTRADAY_FORCE_SQUAREOFF and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 exit_reason = "EOD_1500_SQUAREOFF"
             else:
@@ -424,6 +660,8 @@ class AutonomousOrchestrator:
                     unrealized_intraday += mtm
 
         alerts = self.risk.update_intraday_options_mtm(realized_intraday, unrealized_intraday)
+        if self.risk.daily_loss_locked:
+            self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
         for a in alerts:
             if "RISK_WARNING_2400" in a:
                 self.notifier.send_daily_risk_warning(self.risk.intraday_options_daily_loss, today_ist)
@@ -433,15 +671,180 @@ class AutonomousOrchestrator:
                 self.notifier.send_safe(a)
         return exits
 
-    def get_portfolio_summary(self, quotes: Optional[Dict[str, MarketDataRecord]] = None) -> Dict[str, Any]:
-        trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+    def get_trade_detail(self, order_id: str, current_quote: Optional[MarketDataRecord] = None) -> Optional[Dict[str, Any]]:
+        """Builds full 17-field trade explanation + 7-stage visual timeline from persisted audit & trade data."""
+        trade = self.ledger.get_trade(order_id)
+        if not trade:
+            return None
+
+        entry = float(trade["entry_price"])
+        sl = float(trade["stop_loss"])
+        orig_sl = float(trade.get("original_stop_loss") or sl)
+        tgt1 = float(trade["target_price"])
+        risk_unit = abs(entry - orig_sl)
+        tgt2 = trade.get("target_2")
+        if tgt2 is None and risk_unit > 0:
+            tgt2 = round(entry + 3.0 * risk_unit if trade["side"] == "BUY" else entry - 3.0 * risk_unit, 2)
+
+        cur_px = (
+            float(current_quote.ltp)
+            if (current_quote and current_quote.ltp > 0)
+            else (float(trade["exit_price"]) if trade.get("exit_price") is not None else entry)
+        )
+        qty = int(trade["quantity"])
+        if trade["status"] == "OPEN":
+            unrealized = round(((cur_px - entry) if trade["side"] == "BUY" else (entry - cur_px)) * qty, 2)
+            realized = 0.0
+        else:
+            unrealized = 0.0
+            realized = float(trade.get("net_pnl") or 0.0)
+
+        rr_ratio = round(abs(tgt1 - entry) / risk_unit, 2) if risk_unit > 0 else 0.0
+        ctx = trade.get("trade_context") or {}
+        expl = ctx.get("explanation") or {}
+
+        # Filter real audit logs for this order_id / proposal_id
+        all_logs = self.ledger.get_audit_logs(300)
+        matching_logs = [
+            l for l in all_logs
+            if (l.get("details") or {}).get("order_id") == order_id
+            or (l.get("details") or {}).get("proposal_id") == trade.get("proposal_id")
+        ]
+        log_by_action: Dict[str, Dict[str, Any]] = {}
+        trailing_events: List[Dict[str, Any]] = []
+        for l in matching_logs:
+            act = l.get("action")
+            log_by_action.setdefault(act, l)
+            if act == "TRAILING_SL_UPDATED":
+                trailing_events.append(l)
+
+        is_closed = trade["status"] != "OPEN"
+        timeline = [
+            {
+                "stage": "SCAN",
+                "status": "COMPLETED",
+                "timestamp": ctx.get("scan_timestamp") or trade["opened_at"],
+                "detail": f"Detected {trade['strategy_name']} on {trade['symbol']} ({trade.get('data_status', 'LIVE')})",
+            },
+            {
+                "stage": "ANALYSE",
+                "status": "COMPLETED",
+                "timestamp": ctx.get("scan_timestamp") or trade["opened_at"],
+                "detail": expl.get("why_moving") or trade.get("reasoning") or "Technical & regime analysis recorded.",
+            },
+            {
+                "stage": "APPROVE",
+                "status": "COMPLETED",
+                "timestamp": trade["opened_at"],
+                "detail": f"Approved {trade['side']} {trade['symbol']} ({trade['asset_type']})",
+            },
+            {
+                "stage": "RISK VALIDATION",
+                "status": "COMPLETED",
+                "timestamp": (log_by_action.get("RISK_VALIDATED") or {}).get("ts") or trade["opened_at"],
+                "detail": (log_by_action.get("RISK_VALIDATED", {}).get("details") or {}).get("reason")
+                or f"Allocated risk ₹{float(trade['allocated_risk']):.2f} within ₹3,000 limit.",
+            },
+            {
+                "stage": "ENTRY",
+                "status": "COMPLETED",
+                "timestamp": trade["opened_at"],
+                "detail": f"Paper fill Qty {qty} @ ₹{entry:.2f} (SL ₹{orig_sl:.2f}, T1 ₹{tgt1:.2f})",
+            },
+            {
+                "stage": "MONITOR",
+                "status": "COMPLETED" if is_closed else "ACTIVE",
+                "timestamp": (trailing_events[-1].get("ts") if trailing_events else trade["opened_at"]),
+                "detail": (
+                    f"Trailing SL moved {len(trailing_events)}x (current SL ₹{sl:.2f})"
+                    if trailing_events
+                    else f"Monitoring SL ₹{sl:.2f} / T1 ₹{tgt1:.2f}"
+                ),
+            },
+            {
+                "stage": "EXIT",
+                "status": "COMPLETED" if is_closed else "PENDING",
+                "timestamp": trade.get("closed_at"),
+                "detail": (
+                    f"Closed ({trade['status']}) @ ₹{float(trade['exit_price']):.2f} | Net P&L ₹{realized:+.2f}"
+                    if is_closed and trade.get("exit_price") is not None
+                    else "Position still open."
+                ),
+            },
+        ]
+
+        return {
+            "order_id": trade["order_id"],
+            "proposal_id": trade["proposal_id"],
+            "symbol": trade["symbol"],
+            "asset_type": trade["asset_type"],
+            "side": trade["side"],
+            "strategy_name": trade["strategy_name"],
+            "status": trade["status"],
+            "entry_price": entry,
+            "opened_at": trade["opened_at"],
+            "current_price": round(cur_px, 2),
+            "stop_loss": sl,
+            "original_stop_loss": orig_sl,
+            "target_1": tgt1,
+            "target_2": tgt2,
+            "risk_reward_ratio": rr_ratio,
+            "position_size": qty,
+            "allocated_risk": float(trade["allocated_risk"]),
+            "unrealized_pnl": unrealized,
+            "realized_pnl": realized,
+            "gross_pnl": float(trade.get("gross_pnl") or 0.0),
+            "charges": float(trade.get("charges") or 0.0),
+            "data_status": trade.get("data_status") or "LIVE",
+            "data_provider": trade.get("data_provider") or "",
+            "market_conditions": expl.get("market_conditions") or {"regime": ctx.get("market_regime", "Not recorded for legacy trade")},
+            "technical_indicators": expl.get("technical_indicators") or ctx.get("indicators") or {},
+            "volume_and_order_flow": {
+                "volume": expl.get("volume_confirmation") or "Not recorded for legacy trade",
+                "order_flow": expl.get("order_flow_evidence") or "Not recorded for legacy trade",
+            },
+            "fii_dii_context": expl.get("fii_dii_context") or "Not recorded for legacy trade",
+            "why_entered": expl.get("decision_reason") or trade.get("reasoning") or "Not recorded for legacy trade",
+            "why_selected": expl.get("why_selected") or expl.get("why_moving") or trade.get("reasoning") or "Not recorded for legacy trade",
+            "why_sl_and_targets": expl.get("sl_target_rationale") or f"SL ₹{orig_sl:.2f}, Target 1 ₹{tgt1:.2f} (1:{rr_ratio} R:R)",
+            "risk_reward_and_check": expl.get("risk_reward_and_check") or {
+                "risk_reward_ratio": rr_ratio,
+                "allocated_risk": float(trade["allocated_risk"]),
+                "within_2400_warning": float(trade["allocated_risk"]) <= 2400.0,
+                "within_3000_cap": float(trade["allocated_risk"]) <= 3000.0,
+                "summary": f"R:R 1:{rr_ratio} | Risk ₹{float(trade['allocated_risk']):.2f} within ₹2,400 warning / ₹3,000 daily & swing caps.",
+            },
+            "technical_evidence": expl.get("technical_evidence") or expl.get("technical_indicators") or ctx.get("indicators") or {},
+            "volume_order_flow_evidence": expl.get("volume_order_flow_evidence") or {
+                "volume_summary": expl.get("volume_confirmation") or "Not recorded",
+                "order_flow_summary": expl.get("order_flow_evidence") or "Not recorded",
+            },
+            "confidence_score": expl.get("confidence_score") or ctx.get("confidence_score") or 75,
+            "final_pnl": realized if is_closed else None,
+            "invalidation_conditions": expl.get("invalidation_conditions") or [
+                f"Price hits stop-loss ₹{sl:.2f}",
+                "15:00 IST intraday square-off" if trade["asset_type"] == "EQUITY_INTRADAY" else "Trend structure invalidation",
+            ],
+            "timeline": timeline,
+        }
+
+    def get_portfolio_summary(
+        self,
+        quotes: Optional[Dict[str, MarketDataRecord]] = None,
+        trades_snapshot: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        trades = trades_snapshot if trades_snapshot is not None else (self.ledger.get_all_trades() if self.ledger.check_health() else [])
         open_trades = [t for t in trades if t["status"] == "OPEN"]
         closed_trades = [t for t in trades if t["status"] != "OPEN"]
 
         unrealized_pnl = 0.0
+        unpriced = []
         for t in open_trades:
             q = quotes.get(t["symbol"]) if quotes else None
-            ltp = q.ltp if (q and q.ltp > 0) else t["entry_price"]
+            if not q or q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.ltp <= 0 or q.delay_seconds > 15:
+                unpriced.append(t["symbol"])
+                continue
+            ltp = q.ltp
             mtm = (ltp - t["entry_price"]) * t["quantity"] if t["side"] == "BUY" else (t["entry_price"] - ltp) * t["quantity"]
             unrealized_pnl += mtm
 
@@ -462,6 +865,7 @@ class AutonomousOrchestrator:
             "realized_gross_pnl": round(realized_gross, 2),
             "total_charges": round(total_charges, 2),
             "realized_net_pnl": round(realized_net, 2),
+            "unpriced_symbols": unpriced,
             "unrealized_pnl": round(unrealized_pnl, 2),
             "open_count": len(open_trades),
             "closed_count": len(closed_trades),
@@ -476,6 +880,113 @@ class AutonomousOrchestrator:
             "swing_max_per_trade": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
         }
 
+    def get_portfolio_analytics(
+        self,
+        quotes: Optional[Dict[str, MarketDataRecord]] = None,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Computes comprehensive portfolio performance metrics, drawdown, equity curve, and segment/strategy breakdowns."""
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
+        trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+        base = self.get_portfolio_summary(quotes, trades_snapshot=trades)
+        closed_trades = [t for t in trades if t["status"] != "OPEN"]
+
+        today_str = now.strftime("%Y-%m-%d")
+        week_cutoff = (now - timedelta(days=7)).strftime("%Y-%m-%d")
+        month_cutoff = (now - timedelta(days=30)).strftime("%Y-%m-%d")
+
+        today_realized = 0.0
+        weekly_realized = 0.0
+        monthly_realized = 0.0
+
+        wins: List[float] = []
+        losses: List[float] = []
+        strategy_map: Dict[str, Dict[str, Any]] = {}
+        segment_map: Dict[str, Dict[str, Any]] = {
+            "EQUITY_INTRADAY": {"segment": "Intraday", "trades": 0, "wins": 0, "net_pnl": 0.0},
+            "EQUITY_SWING": {"segment": "Swing", "trades": 0, "wins": 0, "net_pnl": 0.0},
+            "OPTIONS": {"segment": "Options", "trades": 0, "wins": 0, "net_pnl": 0.0},
+        }
+
+        # Sort closed trades chronologically for equity curve & max drawdown
+        closed_sorted = sorted(closed_trades, key=lambda t: t.get("closed_at") or t.get("opened_at") or "")
+        equity = RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL
+        peak = equity
+        max_dd = 0.0
+        max_dd_pct = 0.0
+        equity_curve = [{"ts": "Start", "equity": equity, "pnl": 0.0}]
+
+        for t in closed_sorted:
+            npnl = float(t.get("net_pnl") or 0.0)
+            cdate = (t.get("closed_at") or "")[:10]
+            if cdate == today_str:
+                today_realized += npnl
+            if cdate >= week_cutoff:
+                weekly_realized += npnl
+            if cdate >= month_cutoff:
+                monthly_realized += npnl
+
+            if npnl > 0:
+                wins.append(npnl)
+            else:
+                losses.append(npnl)
+
+            strat = str(t.get("strategy_name") or "UNKNOWN")
+            sb = strategy_map.setdefault(strat, {"strategy": strat, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            sb["trades"] += 1
+            if npnl > 0:
+                sb["wins"] += 1
+            sb["net_pnl"] = round(sb["net_pnl"] + npnl, 2)
+
+            seg = str(t.get("asset_type") or "EQUITY_INTRADAY")
+            seg_b = segment_map.setdefault(seg, {"segment": seg, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            seg_b["trades"] += 1
+            if npnl > 0:
+                seg_b["wins"] += 1
+            seg_b["net_pnl"] = round(seg_b["net_pnl"] + npnl, 2)
+
+            equity = round(equity + npnl, 2)
+            if equity > peak:
+                peak = equity
+            dd = peak - equity
+            if dd > max_dd:
+                max_dd = dd
+                max_dd_pct = (dd / peak) * 100.0 if peak > 0 else 0.0
+            equity_curve.append({"ts": t.get("closed_at") or t.get("opened_at"), "equity": equity, "pnl": round(npnl, 2)})
+
+        strategy_perf = []
+        for sb in strategy_map.values():
+            cnt = sb["trades"]
+            strategy_perf.append({
+                **sb,
+                "win_rate": round((sb["wins"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                "avg_pnl": round(sb["net_pnl"] / cnt, 2) if cnt > 0 else 0.0,
+            })
+        strategy_perf.sort(key=lambda x: x["net_pnl"], reverse=True)
+
+        segment_perf = []
+        for seg_b in segment_map.values():
+            cnt = seg_b["trades"]
+            segment_perf.append({
+                **seg_b,
+                "win_rate": round((seg_b["wins"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+            })
+
+        return {
+            **base,
+            "total_pnl": round(base["realized_net_pnl"] + base["unrealized_pnl"], 2),
+            "todays_pnl": round(today_realized + base["unrealized_pnl"], 2),
+            "weekly_pnl": round(weekly_realized + base["unrealized_pnl"], 2),
+            "monthly_pnl": round(monthly_realized + base["unrealized_pnl"], 2),
+            "avg_winning_trade": round(sum(wins) / len(wins), 2) if wins else 0.0,
+            "avg_losing_trade": round(sum(losses) / len(losses), 2) if losses else 0.0,
+            "max_drawdown": round(max_dd, 2),
+            "max_drawdown_pct": round(max_dd_pct, 2),
+            "strategy_performance": strategy_perf,
+            "segment_performance": segment_perf,
+            "equity_curve": equity_curve[-60:],
+        }
+
     def get_control_center_status(self) -> Dict:
         return {
             **asdict(self.control),
@@ -485,4 +996,152 @@ class AutonomousOrchestrator:
             "daily_loss_locked": self.risk.daily_loss_locked,
             "daily_warning_triggered": self.risk.warning_2400_triggered,
             "active_positions_count": len(self.ledger.get_open_trades()) if self.ledger.check_health() else -1,
+        }
+
+    def build_agents_dashboard(
+        self,
+        quotes: Optional[Dict[str, MarketDataRecord]] = None,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Builds an independent per-agent dashboard for all 10 specialist agents."""
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
+        all_trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+        logs = self.ledger.get_audit_logs(200) if self.ledger.check_health() else []
+
+        # Rejection events from audit logs
+        rejection_actions = {
+            "RISK_REJECTED",
+            "AI_VETO",
+            "SPECIALIST_RISK_AUDITOR_BLOCK",
+            "SPECIALIST_DISAGREEMENT_BLOCK",
+            "OPTIONS_EXECUTION_BLOCKED",
+            "AI_PROVIDER_FAILURE_BLOCK",
+        }
+        rejected_events = [
+            {
+                "ts": l.get("ts"),
+                "action": l.get("action"),
+                "symbol": (l.get("details") or {}).get("symbol", ""),
+                "reason": (l.get("details") or {}).get("reason")
+                or (l.get("details") or {}).get("reasoning")
+                or str((l.get("details") or {}).get("conflicts") or l.get("action")),
+            }
+            for l in logs
+            if l.get("action") in rejection_actions
+        ][:15]
+
+        # Portfolio metrics shared / attributed by domain
+        open_trades = [t for t in all_trades if t.get("status") == "OPEN"]
+        closed_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+        total_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in closed_trades), 2)
+        total_unrealized = 0.0
+        for t in open_trades:
+            q = (quotes or {}).get(t["symbol"])
+            if q and q.ltp > 0:
+                diff = (q.ltp - float(t["entry_price"])) if t["side"] == "BUY" else (float(t["entry_price"]) - q.ltp)
+                total_unrealized += diff * int(t["quantity"])
+        total_unrealized = round(total_unrealized, 2)
+        wins = sum(1 for t in closed_trades if float(t.get("net_pnl") or 0.0) > 0)
+        overall_win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
+
+        strategy_scopes = {
+            "technical_analysis": "Multi-timeframe EMA/RSI/MACD/VWAP/ATR & price structure",
+            "options_intelligence": "Option chain PCR, IV skew, OI buildup, Max Pain & Greeks",
+            "order_flow": "Bid/Ask depth imbalance, spread & volume surge absorption",
+            "institutional_intelligence": "FII/DII net cash/derivatives institutional flows",
+            "macro_intelligence": "India VIX regime, global cues & rate/macro volatility",
+            "news_sentiment": "Live NSE/corporate announcements & event risk",
+            "market_regime": "TRENDING / RANGE_BOUND / HIGH_VOLATILITY regime classifier",
+            "strategy_selection": "Strategy-to-regime fit & R:R gatekeeper",
+            "independent_risk_auditor": "Immutable ₹3,000 intraday/options & ₹3,000 swing auditor",
+            "trade_review": "7-dimension post-trade loss/mistake & expectancy reviewer",
+        }
+
+        agents_out: List[Dict[str, Any]] = []
+        for agent in self.specialist_orchestrator.agents:
+            aid = agent.agent_id
+            cb = getattr(agent, "circuit_breaker", None)
+            is_open = bool(cb and cb.is_open(now))
+            failures = getattr(cb, "failures", 0) if cb else 0
+
+            # Collect latest signals for this agent across evaluated symbols
+            signals: List[Dict[str, Any]] = []
+            for sym, pkt in list(self.last_specialist_packets.items())[-10:]:
+                for rep in pkt.get("reports", []):
+                    if rep.get("agent_id") == aid:
+                        signals.append({
+                            "symbol": sym,
+                            "direction": rep.get("direction", "NEUTRAL"),
+                            "confidence": rep.get("confidence", 0),
+                            "status": rep.get("status", "UNKNOWN"),
+                            "data_status": rep.get("data_status", "UNAVAILABLE"),
+                            "evidence": (rep.get("supporting_evidence") or [])[:2],
+                            "risk_notes": (rep.get("risk_observations") or [])[:2],
+                        })
+
+            # Domain-specific position/trade filtering
+            if aid == "options_intelligence":
+                dom_open = [t for t in open_trades if t.get("asset_type") == "OPTIONS"]
+                dom_closed = [t for t in closed_trades if t.get("asset_type") == "OPTIONS"]
+            else:
+                dom_open = open_trades
+                dom_closed = closed_trades
+
+            dom_wins = sum(1 for t in dom_closed if float(t.get("net_pnl") or 0.0) > 0)
+            dom_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in dom_closed), 2)
+            dom_win_rate = round((dom_wins / len(dom_closed)) * 100.0, 1) if dom_closed else overall_win_rate
+
+            # Agent-specific rejections
+            if aid == "independent_risk_auditor":
+                agent_rejects = [r for r in rejected_events if "RISK" in r["action"] or "OPTIONS" in r["action"]][:5]
+            elif aid == "strategy_selection":
+                agent_rejects = [r for r in rejected_events if "DISAGREEMENT" in r["action"] or "VETO" in r["action"]][:5]
+            else:
+                agent_rejects = rejected_events[:3]
+
+            err_logs = [
+                {"ts": l.get("ts"), "action": l.get("action"), "detail": l.get("details")}
+                for l in logs
+                if "ERROR" in str(l.get("action", "")) or "FAIL" in str(l.get("action", ""))
+            ][:5]
+
+            if self.control.emergency_pause or not self.control.master_autonomous_mode:
+                status = "PAUSED"
+            elif is_open:
+                status = "DEGRADED"
+            elif self.last_cycle_at or signals:
+                status = "ONLINE"
+            else:
+                status = "IDLE"
+
+            agents_out.append({
+                "agent_id": aid,
+                "agent_name": agent.agent_name,
+                "strategy_scope": strategy_scopes.get(aid, "Autonomous specialist"),
+                "status": status,
+                "last_heartbeat": self.last_cycle_at or now.isoformat(),
+                "last_analysis_at": self.last_cycle_at,
+                "cycles_run": self.total_cycles_run,
+                "current_strategy": strategy_scopes.get(aid, "Autonomous specialist"),
+                "current_market_regime": self.last_regime,
+                "latest_signals": signals[:5],
+                "rejected_trades": agent_rejects,
+                "active_positions_count": len(dom_open),
+                "closed_trades": len(dom_closed),
+                "realized_pnl": dom_realized,
+                "unrealized_pnl": total_unrealized,
+                "win_rate": dom_win_rate,
+                "circuit_breaker_failures": failures,
+                "error_logs": err_logs,
+            })
+
+        return {
+            "generated_at": now.isoformat(),
+            "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
+            "total_agents": len(agents_out),
+            "online_agents": sum(1 for a in agents_out if a["status"] == "ONLINE"),
+            "degraded_agents": sum(1 for a in agents_out if a["status"] == "DEGRADED"),
+            "total_cycles_run": self.total_cycles_run,
+            "current_regime": self.last_regime,
+            "agents": agents_out,
         }

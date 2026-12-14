@@ -1,84 +1,101 @@
-import React, { useEffect, useState } from "react";
+import { quotePrice } from "./market";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
   Brain,
   Briefcase,
+  Compass,
+  Moon,
   RefreshCw,
   ShieldAlert,
   Sliders,
+  Sun,
+  type LucideIcon,
 } from "lucide-react";
-import { apiFetch, getApiConfig, saveApiConfig } from "./api";
+import { apiFetch, getApiConfig, initApiConfig, isAndroidNative, saveApiConfig } from "./api";
+import { CandlestickChart } from "./components/CandlestickChart";
+import { EquityCurveChart } from "./components/EquityCurveChart";
+import { IntelligenceView } from "./components/IntelligenceView";
+import { MultiAgentExplorer } from "./components/MultiAgentExplorer";
+import { TradeDetailModal } from "./components/TradeDetailModal";
 import {
   AutonomyStatus,
   Candle,
   DataLabel,
+  FiiDiiHistoryResponse,
   HealthStatus,
+  IntelligenceOverview,
+  MarketNewsItem,
   OptionChainRow,
-  PortfolioSummary,
+  PortfolioAnalytics,
   QuoteItem,
   ScannerSetup,
+  ThemeMode,
+  TradeDetail,
   TradeRecord,
 } from "./types";
 
-type TabId = "radar" | "options" | "trades" | "brain" | "control";
+type TabId = "radar" | "intel" | "options" | "trades" | "brain" | "control";
 
-function PriceChart({ candles, symbol }: { candles: Candle[]; symbol: string }) {
-  if (!candles.length) return <div className="kpi-label">No candle data available.</div>;
-  const closes = candles.map((c) => c.close);
-  const min = Math.min(...closes);
-  const max = Math.max(...closes);
-  const range = max - min || 1;
-  const w = 340;
-  const h = 110;
-  const points = closes
-    .map((c, idx) => {
-      const x = (idx / Math.max(1, closes.length - 1)) * w;
-      const y = h - ((c - min) / range) * (h - 16) - 8;
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
-  const isUp = closes[closes.length - 1] >= closes[0];
-  return (
-    <div>
-      <div className="row" style={{ marginBottom: 6 }}>
-        <span style={{ fontWeight: 700 }}>{symbol} (15m)</span>
-        <span className={isUp ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-          ₹{closes[closes.length - 1].toFixed(2)}
-        </span>
-      </div>
-      <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: 110, background: "#0e1420", borderRadius: 10 }}>
-        <polyline
-          fill="none"
-          stroke={isUp ? "#10b981" : "#ef4444"}
-          strokeWidth="2.5"
-          points={points}
-        />
-      </svg>
-    </div>
-  );
-}
+const NAV_ITEMS: Array<{ id: TabId; label: string; Icon: LucideIcon }> = [
+  { id: "radar", label: "Watch", Icon: Activity },
+  { id: "intel", label: "Intel", Icon: Compass },
+  { id: "options", label: "Options", Icon: BarChart3 },
+  { id: "trades", label: "Portfolio", Icon: Briefcase },
+  { id: "brain", label: "AI Brain", Icon: Brain },
+  { id: "control", label: "Control", Icon: Sliders },
+];
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("radar");
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem("stockyari_theme") as ThemeMode) || "dark"
+  );
   const [toast, setToast] = useState<string>("");
+  const [loadingSync, setLoadingSync] = useState<boolean>(false);
+
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [quotes, setQuotes] = useState<Record<string, QuoteItem>>({});
   const [chartSym, setChartSym] = useState<string>("NIFTY");
+  const [chartInterval, setChartInterval] = useState<string>("15m");
   const [candles, setCandles] = useState<Candle[]>([]);
-  const [chartDataStatus, setChartDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
+  const [chartDataStatus, setChartDataStatus] = useState<DataLabel>("UNAVAILABLE");
   const [indicators, setIndicators] = useState<Record<string, number>>({});
   const [setups, setSetups] = useState<ScannerSetup[]>([]);
 
+  const [intel, setIntel] = useState<IntelligenceOverview | null>(null);
+  const [fiiHistory, setFiiHistory] = useState<FiiDiiHistoryResponse | null>(null);
+  const [newsItems, setNewsItems] = useState<MarketNewsItem[]>([]);
+  const [brokerHealth, setBrokerHealth] = useState<any>(null);
+  const [systemHealth, setSystemHealth] = useState<any>(null);
+  const [loadingIntel, setLoadingIntel] = useState<boolean>(false);
+
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
+  const [optExpiry, setOptExpiry] = useState<string>("");
+  const [optExpiries, setOptExpiries] = useState<string[]>([]);
+  const [optStrikeFilter, setOptStrikeFilter] = useState<string>("ALL");
   const [optChain, setOptChain] = useState<OptionChainRow[]>([]);
-  const [optDataStatus, setOptDataStatus] = useState<DataLabel>("DEMO_SAMPLE");
+  const [optDataStatus, setOptDataStatus] = useState<DataLabel>("UNAVAILABLE");
   const [optAnalytics, setOptAnalytics] = useState<Record<string, number>>({});
   const [optGreeks, setOptGreeks] = useState<Record<string, number>>({});
   const [optPayoff, setOptPayoff] = useState<Record<string, number>>({});
+  const [optPayoffCurve, setOptPayoffCurve] = useState<Array<{ spot: number; pnl: number }>>([]);
+  const [latestError, setLatestError] = useState<string>("");
+  const [lastMarketUpdate, setLastMarketUpdate] = useState<string>("");
+  const [apiLatencyMs, setApiLatencyMs] = useState<number | null>(null);
 
   const [trades, setTrades] = useState<TradeRecord[]>([]);
-  const [summary, setSummary] = useState<PortfolioSummary | null>(null);
+  const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
+  const [selectedTradeDetail, setSelectedTradeDetail] = useState<TradeDetail | null>(null);
+  const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
+  const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
+  const [watchFilter, setWatchFilter] = useState("");
+  const optionReqRef = useRef(0);
+  const chartReqRef = useRef(0);
+  const intelligenceReqRef = useRef(0);
+  const tradeDetailReqRef = useRef(0);
+
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
   const [brain, setBrain] = useState<any>(null);
   const [journal, setJournal] = useState<any[]>([]);
@@ -101,86 +118,192 @@ export default function App() {
   const [cfgUrl, setCfgUrl] = useState(getApiConfig().apiUrl);
   const [cfgKey, setCfgKey] = useState(getApiConfig().apiKey);
 
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    localStorage.setItem("stockyari_theme", theme);
+  }, [theme]);
+
   const notify = (msg: string) => {
     setToast(msg);
     setTimeout(() => setToast(""), 5000);
   };
 
   async function refreshAll() {
+    setLoadingSync(true);
+    const t0 = performance.now();
     try {
       const [h, q, s, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
         apiFetch<{ quotes: Record<string, QuoteItem> }>("/api/market/quotes"),
         apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run"),
-        apiFetch<PortfolioSummary>("/api/portfolio/summary"),
+        apiFetch<PortfolioAnalytics>("/api/portfolio/analytics"),
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
       ]);
+      setApiLatencyMs(Math.round(performance.now() - t0));
       setHealth(h);
       setQuotes(q.quotes);
       setSetups(s.setups);
-      setSummary(p);
+      setAnalytics(p);
       setTrades(t.trades);
       setAutonomy(a);
+      setLatestError(h.latest_error || "");
+      const quoteList = Object.values(q.quotes || {});
+      const hasLive = quoteList.some((item) => item.status === "LIVE" || item.status === "DELAYED");
+      if (h.last_market_data_update) {
+        setLastMarketUpdate(h.last_market_data_update);
+      } else if (hasLive) {
+        setLastMarketUpdate(new Date().toISOString());
+      }
     } catch (e: any) {
-      notify(`Sync error: ${e.message}`);
+      const msg = e?.message || "Connection error";
+      setHealth(null);
+      setQuotes({});
+      setSetups([]);
+      setAnalytics(null);
+      setAutonomy(null);
+      setLatestError(msg);
+      notify(`Sync error: ${msg}`);
+    } finally {
+      setLoadingSync(false);
     }
   }
 
-  async function loadChart(sym: string) {
+  async function loadChart(sym: string, iv: string = chartInterval) {
+    const reqId = ++chartReqRef.current;
+    setCandles([]);
+    setIndicators({});
+    setChartDataStatus("UNAVAILABLE");
     try {
-      const res = await apiFetch<{ candles: Candle[]; data_status?: DataLabel; indicators: Record<string, number> }>(
-        `/api/market/history/${sym}`
+      const res = await apiFetch<{ candles: Candle[]; interval?: string; data_status?: DataLabel; indicators: Record<string, number> }>(
+        `/api/market/history/${sym}?interval=${iv}&days=${iv === "1d" ? 60 : 10}`
       );
+      if (reqId !== chartReqRef.current) return;
       setCandles(res.candles);
+      setChartReturnedInterval(res.interval || iv);
       if (res.data_status) setChartDataStatus(res.data_status);
-      setIndicators(res.indicators);
+      setIndicators(res.candles.length ? res.indicators : {});
     } catch {
-      // ignore
+      if (reqId === chartReqRef.current) notify(`Chart unavailable for ${sym}`);
     }
   }
 
-  async function loadOptions(sym: "NIFTY" | "BANKNIFTY") {
+  async function loadIntelligence() {
+    const reqId = ++intelligenceReqRef.current;
+    setLoadingIntel(true);
     try {
-      const res = await apiFetch<any>(`/api/market/option-chain/${sym}`);
+      const [ovRes, fiiRes, newsRes] = await Promise.allSettled([
+        apiFetch<IntelligenceOverview>("/api/intelligence/overview"),
+        apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30"),
+        apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30"),
+      ]);
+      if (reqId !== intelligenceReqRef.current) return;
+      if (ovRes.status === "fulfilled") {
+        setIntel(ovRes.value);
+      } else {
+        notify(`Intelligence overview error: ${ovRes.reason?.message || "Failed"}`);
+      }
+      if (fiiRes.status === "fulfilled" && fiiRes.value) {
+        setFiiHistory(fiiRes.value);
+      }
+      if (newsRes.status === "fulfilled") {
+        setNewsItems(newsRes.value.items || []);
+      }
+    } finally {
+      if (reqId === intelligenceReqRef.current) setLoadingIntel(false);
+    }
+  }
+
+  async function handleCollectFiiDii() {
+    try {
+      const res = await apiFetch<any>("/api/market/fii-dii/collect", { method: "POST" });
+      notify(res.ok ? "NSE FII/DII data collected and stored." : `FII/DII unavailable: ${res.error || "NSE feed error"}`);
+      loadIntelligence();
+    } catch (e: any) {
+      notify(`FII/DII collect error: ${e.message}`);
+    }
+  }
+
+  async function handleRefreshNews() {
+    try {
+      const res = await apiFetch<any>("/api/market/news/refresh", { method: "POST" });
+      notify(res.ok ? `News refreshed (${res.inserted || 0} new)` : `News unavailable: ${res.error || "NSE feed error"}`);
+      loadIntelligence();
+    } catch (e: any) {
+      notify(`News refresh error: ${e.message}`);
+    }
+  }
+
+  async function loadOptions(sym: "NIFTY" | "BANKNIFTY", expiryOverride?: string) {
+    const reqId = ++optionReqRef.current;
+    setOptDataStatus("UNAVAILABLE");
+    setOptChain([]);
+    setOptAnalytics({});
+    setOptGreeks({});
+    setOptPayoff({});
+    setOptPayoffCurve([]);
+    try {
+      const exp = expiryOverride !== undefined ? expiryOverride : optExpiry;
+      const q = exp ? `?expiry=${encodeURIComponent(exp)}` : "";
+      const res = await apiFetch<any>(`/api/market/option-chain/${sym}${q}`);
+      if (reqId !== optionReqRef.current) return;
       setOptChain(res.chain || []);
+      setOptExpiries(res.expiries || (res.expiry ? [res.expiry] : []));
+      if (!exp && res.expiry) setOptExpiry(res.expiry);
       if (res.data_status) setOptDataStatus(res.data_status);
       setOptAnalytics(res.analytics || {});
       setOptGreeks(res.atm_ce_greeks || {});
       setOptPayoff(res.sample_spread_payoff || {});
+      setOptPayoffCurve(res.payoff_curve || []);
     } catch (e: any) {
+      if (reqId !== optionReqRef.current) return;
+      setLatestError(e.message);
       notify(`Options load error: ${e.message}`);
     }
   }
 
   async function loadBrainAndControl() {
     try {
-      const [b, j, l, bs, sup] = await Promise.all([
+      const [b, j, l, bs, sup, bh, sh] = await Promise.all([
         apiFetch<any>("/api/ai/brain"),
         apiFetch<{ entries: any[] }>("/api/journal"),
         apiFetch<{ logs: any[] }>("/api/logs"),
         apiFetch<any>("/api/broker/status"),
         apiFetch<any>("/api/supervisor/overview").catch(() => null),
+        apiFetch<any>("/api/health/brokers").catch(() => null),
+        apiFetch<any>("/api/health/system").catch(() => null),
       ]);
       setBrain(b);
       setJournal(j.entries || []);
       setLogs(l.logs || []);
       setBrokerStatus(bs);
       if (sup) setSupervisorOverview(sup);
+      if (bh) setBrokerHealth(bh);
+      if (sh) setSystemHealth(sh);
     } catch {
       // ignore
     }
   }
 
-  useEffect(() => {
-    refreshAll();
-    loadChart(chartSym);
-    loadOptions(optSymbol);
-    loadBrainAndControl();
-    const timer = setInterval(() => {
-      refreshAll();
-    }, 15000);
+  async function openTradeDetail(orderId: string) {
+    const reqId = ++tradeDetailReqRef.current;
+    setLoadingTradeDetail(true);
+    setSelectedTradeDetail(null);
+    try {
+      const detail = await apiFetch<TradeDetail>(`/api/trades/${orderId}/detail`);
+      if (reqId !== tradeDetailReqRef.current) return;
+      setSelectedTradeDetail(detail);
+    } catch (e: any) {
+      if (reqId !== tradeDetailReqRef.current) return;
+      notify(`Trade detail error: ${e.message}`);
+    } finally {
+      if (reqId === tradeDetailReqRef.current) {
+        setLoadingTradeDetail(false);
+      }
+    }
+  }
 
+  useEffect(() => {
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
@@ -188,6 +311,7 @@ export default function App() {
     const connectWs = () => {
       if (disposed) return;
       const { apiUrl, apiKey } = getApiConfig();
+      if (!apiUrl && isAndroidNative()) return;
       const base = apiUrl || window.location.origin;
       if (!base || base === "null") return;
       const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
@@ -195,12 +319,13 @@ export default function App() {
         ws = new WebSocket(`${wsBase}/ws/quotes`);
         ws.onopen = () => {
           ws?.send(JSON.stringify({ type: "auth", api_key: apiKey }));
-          setWsConnected(true);
+
         };
         ws.onmessage = (ev) => {
           try {
             const payload = JSON.parse(ev.data);
-            if (payload?.quotes) {
+            if (payload?.quotes && !disposed) {
+              setWsConnected(true);
               setQuotes((prev) => ({ ...prev, ...payload.quotes }));
             }
             if (payload?.data_status || payload?.provider) {
@@ -215,7 +340,7 @@ export default function App() {
               );
             }
           } catch {
-            // ignore malformed ws frame
+            // ignore
           }
         };
         ws.onerror = () => setWsConnected(false);
@@ -230,7 +355,20 @@ export default function App() {
       }
     };
 
-    connectWs();
+    const timer = setInterval(() => {
+      refreshAll();
+    }, 15000);
+
+    initApiConfig().then((cfg) => {
+      if (disposed) return;
+      setCfgUrl(cfg.apiUrl);
+      setCfgKey(cfg.apiKey);
+      refreshAll();
+      loadIntelligence();
+      loadBrainAndControl();
+      connectWs();
+    });
+
     return () => {
       disposed = true;
       clearInterval(timer);
@@ -240,42 +378,18 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    loadChart(chartSym);
-  }, [chartSym]);
+    if (tab !== "radar") return;
+    loadChart(chartSym, chartInterval);
+    const timer = setInterval(() => loadChart(chartSym, chartInterval), 60000);
+    return () => { clearInterval(timer); chartReqRef.current++; };
+  }, [tab, chartSym, chartInterval]);
 
   useEffect(() => {
-    loadOptions(optSymbol);
-  }, [optSymbol]);
-
-
-  async function executeBullCallSpread() {
-    const atm = optChain.find((r) => r.is_atm) || optChain[Math.floor(optChain.length / 2)];
-    if (!atm) {
-      notify("Option chain not loaded yet.");
-      return;
-    }
-    const step = optSymbol === "NIFTY" ? 50 : 100;
-    const nextStrike = optChain.find((r) => r.strike === atm.strike + step);
-    try {
-      const res = await apiFetch<any>("/api/paper/execute-spread", {
-        method: "POST",
-        body: JSON.stringify({
-          symbol: optSymbol,
-          strategy_name: "OPTIONS_BULL_CALL_SPREAD",
-          long_strike: atm.strike,
-          short_strike: atm.strike + step,
-          long_premium: atm.ce_ltp,
-          short_premium: nextStrike ? nextStrike.ce_ltp : Math.max(10, atm.ce_ltp * 0.6),
-          lots: 1,
-          option_type: "CE",
-        }),
-      });
-      notify(`Spread Paper Fill: ${res.order.symbol} ${atm.strike}/${atm.strike + step} CE`);
-      refreshAll();
-    } catch (e: any) {
-      notify(`Risk Gate Blocked: ${e.message}`);
-    }
-  }
+    if (tab !== "options") return;
+    loadOptions(optSymbol, optExpiry);
+    const timer = setInterval(() => loadOptions(optSymbol, optExpiry), 30000);
+    return () => { clearInterval(timer); optionReqRef.current++; };
+  }, [tab, optSymbol, optExpiry]);
 
   async function proposeTrade(setup: ScannerSetup, assetType: "EQUITY_INTRADAY" | "EQUITY_SWING") {
     try {
@@ -327,19 +441,19 @@ export default function App() {
     try {
       const res = await apiFetch<any>("/api/options/safety-check", { method: "POST" });
       setOptionsSafety(res);
-      setToast(`Options Safety Suite: ${res.passed_count}/${res.total_checks} checks passed`);
+      notify(`Options Safety Suite: ${res.passed_count}/${res.total_checks} checks passed`);
       loadBrainAndControl();
     } catch (err: any) {
-      setToast(`Options safety check failed: ${err.message}`);
+      notify(`Options safety check failed: ${err.message}`);
     }
   }
 
   async function handleSendDailyReport() {
     try {
       const res = await apiFetch<any>("/api/alerts/telegram/daily-report", { method: "POST" });
-      setToast(res.ok ? `Daily Telegram report sent (${res.agents_reported} agents)` : "Telegram daily report skipped (configure bot token & chat ID)");
+      notify(res.ok ? `Daily Telegram report sent (${res.agents_reported} agents)` : "Telegram daily report skipped (configure bot token & chat ID)");
     } catch (err: any) {
-      setToast(`Daily report error: ${err.message}`);
+      notify(`Daily report error: ${err.message}`);
     }
   }
 
@@ -408,125 +522,343 @@ export default function App() {
     }
   }
 
-  const dataMode = health?.data_mode || "DEMO_SAMPLE";
+  const worker = health?.worker_heartbeat;
+  const scan = worker?.last_cycle_summary;
+  const dataMode = health?.data_mode || "UNAVAILABLE";
   const openTrades = trades.filter((t) => t.status === "OPEN");
   const closedTrades = trades.filter((t) => t.status !== "OPEN");
-  const riskPct = summary ? Math.min(100, (summary.daily_risk_used / summary.daily_risk_budget) * 100) : 0;
+  const riskPct = analytics ? Math.min(100, (analytics.daily_risk_used / analytics.daily_risk_budget) * 100) : 0;
 
   return (
     <>
       <header className="topbar">
         <div>
-          <div className="brand">STOCKYARI V4</div>
+          <div className="brand">
+            STOCKYARI <span style={{ color: "var(--blue)" }}>V4.6</span>
+          </div>
           <div style={{ fontSize: 11, color: "var(--muted)" }}>
-            {health?.data_provider || "Connecting..."} · {wsConnected ? "WS Live" : "Polling"}
+            {health?.data_provider || "Connecting..."} · {wsConnected ? "Connected" : "Polling"}
           </div>
         </div>
+
+        <nav className="desktop-nav">
+          {NAV_ITEMS.map(({ id, label, Icon }) => (
+            <button
+              key={id}
+              className={`desk-tab ${tab === id ? "active" : ""}`}
+              onClick={() => {
+                setTab(id);
+                if (id === "intel") loadIntelligence();
+                if (id === "brain" || id === "control") loadBrainAndControl();
+              }}
+            >
+              <Icon size={15} /> {label}
+            </button>
+          ))}
+        </nav>
+
         <div className="badges">
           <span className="badge badge-paper">PAPER_ONLY</span>
           <span className={`badge badge-${dataMode}`}>{dataMode}</span>
-          <button className="btn btn-secondary btn-sm" onClick={refreshAll} aria-label="Refresh">
+          <button
+            className="btn btn-secondary btn-sm"
+            onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+            aria-label="Toggle theme"
+          >
+            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          </button>
+          <button className="btn btn-secondary btn-sm" onClick={refreshAll} aria-label="Refresh" disabled={loadingSync}>
             <RefreshCw size={14} />
           </button>
         </div>
       </header>
 
       <main className="container">
+        {!health && !loadingSync && tab !== "control" && (
+          <div className="card row" role="status">
+            <span>Market data unavailable. Check your connection and API settings.</span>
+            <button className="btn btn-secondary" onClick={() => setTab("control")}>Open Control</button>
+          </div>
+        )}
         {toast && <div className="toast">{toast}</div>}
+        {((isAndroidNative() && !getApiConfig().apiUrl) || (!health && latestError)) && tab !== "control" && (
+          <div className="card" style={{ borderColor: "var(--amber)", background: "rgba(245, 158, 11, 0.08)" }}>
+            <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div style={{ fontSize: 12 }}>
+                <strong>{isAndroidNative() && !getApiConfig().apiUrl ? "Backend Setup Required:" : "Backend Disconnected:"}</strong>{" "}
+                {latestError || "Enter your deployed HTTPS Backend URL and API Key in Control."}
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button className="btn btn-secondary btn-sm" onClick={refreshAll} disabled={loadingSync}>
+                  {loadingSync ? "Retrying..." : "Retry"}
+                </button>
+                <button className="btn btn-primary btn-sm" onClick={() => setTab("control")}>
+                  Connection Setup
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {tab === "radar" && (
           <>
-            <div className="grid-2">
-              {["NIFTY", "BANKNIFTY"].map((idx) => {
+            <div className="grid-3">
+              {["NIFTY", "BANKNIFTY", "INDIAVIX"].map((idx) => {
                 const q = quotes[idx];
                 return (
-                  <div className="card" key={idx} onClick={() => setChartSym(idx)} style={{ cursor: "pointer" }}>
+                  <div
+                    className="card"
+                    key={idx}
+                    onClick={() => idx !== "INDIAVIX" && setChartSym(idx)}
+                    style={{ cursor: idx !== "INDIAVIX" ? "pointer" : "default" }}
+                  >
                     <div className="row">
                       <span className="kpi-label">{idx}</span>
-                      <span className={`badge badge-${q?.status || "DEMO_SAMPLE"}`}>{q?.status || "DEMO_SAMPLE"}</span>
+                      <span className={`badge badge-${q?.status || "UNAVAILABLE"}`}>{q?.status || "UNAVAILABLE"}</span>
                     </div>
-                    <div className="kpi-value">₹{q ? q.ltp.toLocaleString("en-IN") : "--"}</div>
+                    <div className="kpi-value">
+                      {quotePrice(q, idx !== "INDIAVIX")}
+                    </div>
                   </div>
                 );
               })}
             </div>
 
+            {intel && (
+              <div className="card" style={{ padding: "10px 14px" }}>
+                <div className="row" style={{ flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 13 }}>
+                    <strong>Market Regime:</strong> {intel.regime.label.replace(/_/g, " ")} ({intel.regime.confidence}% conf)
+                    <span style={{ color: "var(--muted)", marginLeft: 8 }}>{intel.regime.summary}</span>
+                  </div>
+                  <button className="btn btn-secondary btn-sm" onClick={() => setTab("intel")}>
+                    Full Intelligence
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="card">
               <div className="card-title">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span></span>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  Technical Chart <span className={`badge badge-${chartDataStatus}`}>{chartDataStatus}</span>
+                </span>
                 <select
                   value={chartSym}
                   onChange={(e) => setChartSym(e.target.value)}
                   style={{ width: "auto", minHeight: 32, padding: "4px 8px", fontSize: 12 }}
                 >
-                  {Object.keys(quotes).map((s) => (
-                    <option key={s} value={s}>{s}</option>
-                  ))}
+                  {Object.keys(quotes)
+                    .filter((s) => s !== "INDIAVIX")
+                    .map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
                 </select>
               </div>
-              <PriceChart candles={candles} symbol={chartSym} />
-              <div className="grid-2" style={{ marginTop: 10 }}>
+              <CandlestickChart
+                candles={candles}
+                symbol={chartSym}
+                interval={chartReturnedInterval || chartInterval}
+                indicators={indicators}
+                onIntervalChange={setChartInterval}
+              />
+              <div className="grid-3" style={{ marginTop: 10 }}>
                 <div className="kpi-box">
                   <div className="kpi-label">EMA 9 / EMA 21</div>
-                  <div style={{ fontWeight: 700 }}>{indicators.ema_9 ?? "--"} / {indicators.ema_21 ?? "--"}</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>
+                    {indicators.ema_9 ?? "--"} / {indicators.ema_21 ?? "--"}
+                  </div>
                 </div>
                 <div className="kpi-box">
                   <div className="kpi-label">RSI (14) / ATR (14)</div>
-                  <div style={{ fontWeight: 700 }}>{indicators.rsi_14 ?? "--"} / {indicators.atr_14 ?? "--"}</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>
+                    {indicators.rsi_14 ?? "--"} / {indicators.atr_14 ?? "--"}
+                  </div>
                 </div>
+                <div className="kpi-box">
+                  <div className="kpi-label">VWAP (20-bar)</div>
+                  <div className="tabular" style={{ fontWeight: 700 }}>₹{indicators.vwap ?? "--"}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Watchlist</span>
+                <input className="input watch-filter" aria-label="Filter watchlist" placeholder="Filter symbols" value={watchFilter} onChange={e => setWatchFilter(e.target.value)} />
+                <span>{Object.keys(quotes).length} Instruments</span>
+              </div>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Symbol</th>
+                      <th>LTP</th>
+                      <th>Bid / Ask</th>
+                      <th>Volume</th>
+                      <th>Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.values(quotes).filter(q => q.symbol.includes(watchFilter.trim().toUpperCase())).map((q) => (
+                      <tr key={q.symbol} onClick={() => q.symbol !== "INDIAVIX" && setChartSym(q.symbol)} style={{ cursor: "pointer" }}>
+                        <td><strong>{q.symbol}</strong></td>
+                        <td>{quotePrice(q, q.symbol !== "INDIAVIX")}</td>
+                        <td>{q.bid && q.ask ? `${q.bid} / ${q.ask}` : "--"}</td>
+                        <td>{(q.volume || 0).toLocaleString("en-IN")}</td>
+                        <td><span className={`badge badge-${q.status}`}>{q.status}</span></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
 
             <div className="card">
               <div className="card-title">
                 <span>AI Quantitative Scanner</span>
-                <span>{setups.length} Setups</span>
+                <span>{setups.length} Live Setups</span>
               </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {setups.map((s) => (
-                  <div key={s.symbol} className="kpi-box">
-                    <div className="row">
-                      <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{s.symbol} · ₹{s.ltp}</strong><span className={`badge badge-${s.data_status}`}>{s.data_status}</span></span>
-                      <span className={s.bias === "BULLISH" ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-                        {s.bias} (RSI {s.rsi_14})
-                      </span>
+              {setups.length === 0 ? (
+                <div className="kpi-label">
+                  No LIVE/DELAYED setups qualified right now. Connect Kotak Neo or Upstox in Control to scan live markets.
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {setups.map((s) => (
+                    <div key={s.symbol} className="kpi-box">
+                      <div className="row">
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong>{s.symbol} · ₹{s.ltp}</strong>
+                          <span className={`badge badge-${s.data_status}`}>{s.data_status}</span>
+                        </span>
+                        <span className={s.bias === "BULLISH" ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
+                          {s.bias} (RSI {s.rsi_14})
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 6px" }}>
+                        {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
+                      </div>
+                      {(s.order_flow || s.volume_analysis) && (
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8, display: "flex", gap: 8, flexWrap: "wrap" }} className="tabular">
+                          {s.volume_analysis?.rvol != null && <span>RVOL: <strong>{s.volume_analysis.rvol}x</strong></span>}
+                          {s.order_flow?.pressure && <span>Flow: <strong>{s.order_flow.pressure}</strong></span>}
+                          {s.order_flow?.bid_ask_imbalance_ratio != null && (
+                            <span>Bid/Ask: <strong>{s.order_flow.bid_ask_imbalance_ratio}x</strong></span>
+                          )}
+                          {s.order_flow?.vwap_deviation_pct != null && (
+                            <span>VWAP Dev: <strong>{s.order_flow.vwap_deviation_pct}%</strong></span>
+                          )}
+                        </div>
+                      )}
+                      <div className="row">
+                        <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
+                          Paper Intraday
+                        </button>
+                        <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_SWING")}>
+                          Paper Swing
+                        </button>
+                      </div>
                     </div>
-                    <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                      {s.suggested_strategy} · SL ₹{s.stop_loss} · Target ₹{s.target_price}
-                    </div>
-                    <div className="row">
-                      <button className="btn btn-primary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_INTRADAY")}>
-                        Paper Intraday
-                      </button>
-                      <button className="btn btn-secondary btn-sm" style={{ flex: 1 }} onClick={() => proposeTrade(s, "EQUITY_SWING")}>
-                        Paper Swing
-                      </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {intel && (
+              <div className="card">
+                <div className="card-title">
+                  <span>Market Breadth & Sector Heatmap</span>
+                  <span className="badge badge-LIVE">
+                    {intel.breadth_and_sectors.market_regime || intel.regime.label}
+                  </span>
+                </div>
+                <div className="grid-4" style={{ marginBottom: 8 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">A/D Ratio</div>
+                    <div className="kpi-value">{intel.breadth_and_sectors.ad_ratio}</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">&gt; EMA20</div>
+                    <div className="kpi-value">
+                      {intel.breadth_and_sectors.pct_above_ema20 ?? intel.breadth_and_sectors.pct_above_ema21}%
                     </div>
                   </div>
-                ))}
+                  <div className="kpi-box">
+                    <div className="kpi-label">&gt; EMA50</div>
+                    <div className="kpi-value">{intel.breadth_and_sectors.pct_above_ema50 ?? "--"}%</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">FII / DII</div>
+                    <div className="kpi-value" style={{ fontSize: 13 }}>
+                      {fiiHistory?.latest ? `₹${fiiHistory.latest.fii_cash_net}/${fiiHistory.latest.dii_cash_net}` : intel.fii_dii.status}
+                    </div>
+                  </div>
+                </div>
+                <div className="sector-heatmap">
+                  {intel.breadth_and_sectors.sectors.slice(0, 9).map((sec) => (
+                    <div
+                      key={sec.sector}
+                      className={`sector-tile ${sec.avg_change_pct >= 0.15 ? "pos" : sec.avg_change_pct <= -0.15 ? "neg" : ""}`}
+                    >
+                      <strong style={{ fontSize: 10 }}>{sec.sector}</strong>
+                      <span className={`tabular ${sec.avg_change_pct >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+                        {sec.avg_change_pct >= 0 ? "+" : ""}{sec.avg_change_pct}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
           </>
+        )}
+
+        {tab === "intel" && (
+          <IntelligenceView
+            intel={intel}
+            fiiHistory={fiiHistory}
+            newsItems={newsItems}
+            loading={loadingIntel}
+            onRefresh={loadIntelligence}
+            onCollectFiiDii={handleCollectFiiDii}
+            onRefreshNews={handleRefreshNews}
+          />
         )}
 
         {tab === "options" && (
           <>
             <div className="card">
               <div className="card-title">
-                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span></span>
-                <div style={{ display: "flex", gap: 6 }}>
+                <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span>
+                </span>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   {(["NIFTY", "BANKNIFTY"] as const).map((sym) => (
                     <button
                       key={sym}
                       className={`btn btn-sm ${optSymbol === sym ? "btn-primary" : "btn-secondary"}`}
-                      onClick={() => setOptSymbol(sym)}
+                      onClick={() => { setOptExpiry(""); setOptStrikeFilter("ALL"); setOptSymbol(sym); }}
                     >
                       {sym}
                     </button>
                   ))}
+                  {optExpiries.length > 0 && (
+                    <select className="input" style={{ width: "auto", minHeight: 30, padding: "2px 8px", fontSize: 12 }} value={optExpiry} onChange={(e) => setOptExpiry(e.target.value)}>
+                      {optExpiries.map((exp) => <option key={exp} value={exp}>{exp}</option>)}
+                    </select>
+                  )}
+                  {optChain.length > 0 && (
+                    <select className="input" style={{ width: "auto", minHeight: 30, padding: "2px 8px", fontSize: 12 }} value={optStrikeFilter} onChange={(e) => setOptStrikeFilter(e.target.value)}>
+                      <option value="ALL">All Strikes</option>
+                      <option value="ATM">Near ATM (±3)</option>
+                      {optChain.map((r) => <option key={r.strike} value={String(r.strike)}>{r.strike}</option>)}
+                    </select>
+                  )}
                 </div>
               </div>
-              <div className="grid-2">
+              <div className="grid-4">
                 <div className="kpi-box">
                   <div className="kpi-label">PCR (OI / Vol)</div>
                   <div className="kpi-value">{optAnalytics.pcr_oi ?? "--"} / {optAnalytics.pcr_vol ?? "--"}</div>
@@ -536,12 +868,16 @@ export default function App() {
                   <div className="kpi-value">{optAnalytics.max_pain ?? "--"}</div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">Call Wall / Put Wall</div>
-                  <div style={{ fontWeight: 700 }}>{optAnalytics.call_wall ?? "--"} / {optAnalytics.put_wall ?? "--"}</div>
+                  <div className="kpi-label">Call / Put Wall</div>
+                  <div className="kpi-value" style={{ fontSize: 15 }}>
+                    {optAnalytics.call_wall ?? "--"} / {optAnalytics.put_wall ?? "--"}
+                  </div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">ATM CE Delta / Theta</div>
-                  <div style={{ fontWeight: 700 }}>{optGreeks.delta ?? "--"} / {optGreeks.theta ?? "--"}</div>
+                  <div className="kpi-label">ATM CE Δ / Γ / Θ / V</div>
+                  <div className="kpi-value" style={{ fontSize: 13 }}>
+                    {optGreeks.delta ?? "--"} / {optGreeks.gamma ?? "--"} / {optGreeks.theta ?? "--"} / {optGreeks.vega ?? "--"}
+                  </div>
                 </div>
               </div>
             </div>
@@ -549,17 +885,16 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-primary btn-sm" disabled>
-                  Options Paper Trading Disabled
+                <button className="btn btn-secondary btn-sm" disabled>
+                  Options Paper Execution Locked
                 </button>
               </div>
               <div className="kpi-label" style={{ marginBottom: 10 }}>
-                Options analytics are available, but paper execution is disabled until per-leg pricing,
-                mark-to-market, and safe exit handling are implemented. No live orders are sent.
+                Options analytics and Greeks are active, while paper spread execution remains locked until leg-level MTM and safe exit valuation are enabled.
               </div>
               <div className="grid-2">
                 <div className="kpi-box">
-                  <div className="kpi-label">Max Loss (Risk)</div>
+                  <div className="kpi-label">Max Loss (Defined Risk)</div>
                   <div className="kpi-value text-red">₹{optPayoff.max_loss ?? "--"}</div>
                 </div>
                 <div className="kpi-box">
@@ -567,6 +902,25 @@ export default function App() {
                   <div className="kpi-value text-green">₹{optPayoff.max_profit ?? "--"} ({optPayoff.breakeven ?? "--"})</div>
                 </div>
               </div>
+              {optPayoffCurve.length >= 2 && (() => {
+                const pw = 480, ph = 90;
+                const pnls = optPayoffCurve.map((p) => p.pnl);
+                const maxY = Math.max(...pnls, 1);
+                const minY = Math.min(...pnls, -1);
+                const spanY = maxY - minY || 1;
+                const y0 = 10 + ((maxY - 0) / spanY) * (ph - 20);
+                const pts = optPayoffCurve.map((pt, i) => {
+                  const x = 10 + (i / (optPayoffCurve.length - 1)) * (pw - 20);
+                  const y = 10 + ((maxY - pt.pnl) / spanY) * (ph - 20);
+                  return `${x.toFixed(1)},${y.toFixed(1)}`;
+                }).join(" ");
+                return (
+                  <svg viewBox={`0 0 ${pw} ${ph}`} style={{ width: "100%", height: 95, marginTop: 10, background: "var(--chart-bg)", borderRadius: 8, border: "1px solid var(--border)" }}>
+                    <line x1={10} y1={y0} x2={pw - 10} y2={y0} stroke="var(--muted)" strokeDasharray="3 3" strokeWidth={0.9} />
+                    <polyline fill="none" stroke="var(--green)" strokeWidth={2} points={pts} />
+                  </svg>
+                );
+              })()}
             </div>
 
             <div className="card">
@@ -576,22 +930,36 @@ export default function App() {
                   <thead>
                     <tr>
                       <th>CE OI</th>
+                      <th>CE IV%</th>
                       <th>CE LTP</th>
                       <th>Strike</th>
                       <th>PE LTP</th>
+                      <th>PE IV%</th>
                       <th>PE OI</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {optChain.map((row) => (
-                      <tr key={row.strike} style={row.is_atm ? { background: "rgba(16,185,129,0.12)" } : undefined}>
-                        <td>{(row.ce_oi / 100000).toFixed(1)}L</td>
-                        <td>₹{row.ce_ltp}</td>
-                        <td style={{ fontWeight: 700 }}>{row.strike}</td>
-                        <td>₹{row.pe_ltp}</td>
-                        <td>{(row.pe_oi / 100000).toFixed(1)}L</td>
-                      </tr>
-                    ))}
+                    {!optChain.length && <tr><td colSpan={7}>No option chain available for {optSymbol}.</td></tr>}
+                    {optChain
+                      .filter((row, idx, arr) => {
+                        if (optStrikeFilter === "ALL") return true;
+                        if (optStrikeFilter === "ATM") {
+                          const atmIdx = arr.findIndex((r) => r.is_atm);
+                          return atmIdx < 0 || Math.abs(idx - atmIdx) <= 3;
+                        }
+                        return String(row.strike) === optStrikeFilter;
+                      })
+                      .map((row) => (
+                        <tr key={row.strike} style={row.is_atm ? { background: "var(--green-soft)" } : undefined}>
+                          <td>{(row.ce_oi / 100000).toFixed(1)}L{row.ce_oi_change ? ` (${row.ce_oi_change > 0 ? "+" : ""}${(row.ce_oi_change / 1000).toFixed(0)}k)` : ""}</td>
+                          <td>{row.ce_iv == null ? "—" : `${row.ce_iv}%`}</td>
+                          <td>₹{row.ce_ltp}</td>
+                          <td style={{ fontWeight: 700 }}>{row.strike}</td>
+                          <td>₹{row.pe_ltp}</td>
+                          <td>{row.pe_iv == null ? "—" : `${row.pe_iv}%`}</td>
+                          <td>{(row.pe_oi / 100000).toFixed(1)}L{row.pe_oi_change ? ` (${row.pe_oi_change > 0 ? "+" : ""}${(row.pe_oi_change / 1000).toFixed(0)}k)` : ""}</td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>
@@ -599,7 +967,7 @@ export default function App() {
           </>
         )}
 
-        {tab === "trades" && !summary && (
+        {tab === "trades" && !analytics && (
           <div className="card">
             <div className="card-title">Paper Portfolio & Risk Ledger</div>
             <div className="kpi-label" style={{ marginBottom: 10 }}>
@@ -611,13 +979,13 @@ export default function App() {
           </div>
         )}
 
-        {tab === "trades" && summary && (
+        {tab === "trades" && analytics && (
           <>
             <div className="card">
               <div className="card-title">
                 <span>Daily Risk Budget (Intraday + Options)</span>
-                <span className={summary.daily_loss_locked ? "text-red" : "text-green"}>
-                  ₹{summary.daily_risk_used.toFixed(0)} / ₹{summary.daily_risk_budget.toFixed(0)}
+                <span className={analytics.daily_loss_locked ? "text-red" : "text-green"}>
+                  ₹{analytics.daily_risk_used.toFixed(0)} / ₹{analytics.daily_risk_budget.toFixed(0)}
                 </span>
               </div>
               <div className="risk-bar-bg">
@@ -625,48 +993,162 @@ export default function App() {
                   className="risk-bar-fill"
                   style={{
                     width: `${riskPct}%`,
-                    background: summary.daily_loss_locked ? "var(--red)" : summary.daily_risk_used >= 2400 ? "var(--amber)" : "var(--green)",
+                    background: analytics.daily_loss_locked ? "var(--red)" : analytics.daily_risk_used >= 2400 ? "var(--amber)" : "var(--green)",
                   }}
                 />
               </div>
               <div className="row" style={{ marginTop: 8, fontSize: 12, color: "var(--muted)" }}>
-                <span>Warning: ₹2,400 · Lock: ₹3,000</span>
-                <span>Swing Open: ₹{summary.swing_open_risk.toFixed(0)}</span>
+                <span>Warning: ₹2,400 · Hard Lock: ₹3,000</span>
+                <span>Swing Open: ₹{analytics.swing_open_risk.toFixed(0)} / ₹{analytics.swing_max_per_trade.toFixed(0)}</span>
               </div>
               <button className="btn btn-danger" style={{ width: "100%", marginTop: 12 }} onClick={emergencySquareOff}>
                 <ShieldAlert size={16} /> 1-Tap Emergency Square-Off (Intraday/Options)
               </button>
             </div>
 
-            <div className="grid-2">
+            <div className="grid-4">
               <div className="card">
                 <div className="kpi-label">Virtual Equity</div>
-                <div className="kpi-value">₹{summary.current_equity.toLocaleString("en-IN")}</div>
+                {analytics.unpriced_symbols?.length ? (
+                  <div role="status">Valuation unavailable: {analytics.unpriced_symbols.join(", ")}</div>
+                ) : <div className="kpi-value">₹{analytics.current_equity.toLocaleString("en-IN")}</div>}
               </div>
               <div className="card">
-                <div className="kpi-label">Net P&L (After Charges)</div>
-                <div className={`kpi-value ${summary.realized_net_pnl >= 0 ? "text-green" : "text-red"}`}>
-                  ₹{summary.realized_net_pnl.toFixed(2)}
+                <div className="kpi-label">Total P&L</div>
+                <div className={`kpi-value ${analytics.total_pnl >= 0 ? "text-green" : "text-red"}`}>
+                  ₹{analytics.total_pnl.toFixed(2)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Today's P&L</div>
+                <div className={`kpi-value ${analytics.todays_pnl >= 0 ? "text-green" : "text-red"}`}>
+                  ₹{analytics.todays_pnl.toFixed(2)}
+                </div>
+              </div>
+              <div className="card">
+                <div className="kpi-label">Weekly / Monthly</div>
+                <div className="kpi-value" style={{ fontSize: 14 }}>
+                  ₹{analytics.weekly_pnl.toFixed(0)} / ₹{analytics.monthly_pnl.toFixed(0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid-4">
+              <div className="kpi-box">
+                <div className="kpi-label">Win Rate</div>
+                <div className="kpi-value">{analytics.win_rate}%</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Profit Factor</div>
+                <div className="kpi-value">{analytics.profit_factor}</div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Avg Win / Avg Loss</div>
+                <div className="kpi-value" style={{ fontSize: 14 }}>
+                  <span className="text-green">₹{analytics.avg_winning_trade.toFixed(0)}</span> /{" "}
+                  <span className="text-red">₹{analytics.avg_losing_trade.toFixed(0)}</span>
+                </div>
+              </div>
+              <div className="kpi-box">
+                <div className="kpi-label">Max Drawdown</div>
+                <div className="kpi-value text-red">
+                  ₹{analytics.max_drawdown.toFixed(0)} ({analytics.max_drawdown_pct.toFixed(1)}%)
                 </div>
               </div>
             </div>
 
             <div className="card">
-              <div className="card-title">Open Paper Positions ({openTrades.length})</div>
+              <div className="card-title">Equity Curve</div>
+              <EquityCurveChart points={analytics.equity_curve} />
+            </div>
+
+            <div className="grid-2">
+              <div className="card">
+                <div className="card-title">Segment Performance</div>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Segment</th>
+                        <th>Trades</th>
+                        <th>Win%</th>
+                        <th>Net P&L</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {analytics.segment_performance.map((s) => (
+                        <tr key={s.segment}>
+                          <td><strong>{s.segment}</strong></td>
+                          <td>{s.trades}</td>
+                          <td>{s.win_rate}%</td>
+                          <td className={s.net_pnl >= 0 ? "text-green" : "text-red"}>₹{s.net_pnl.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">Strategy Performance</div>
+                {analytics.strategy_performance.length === 0 ? (
+                  <div className="kpi-label">No closed strategy trades yet.</div>
+                ) : (
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Strategy</th>
+                          <th>Trades</th>
+                          <th>Win%</th>
+                          <th>Net P&L</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {analytics.strategy_performance.map((s) => (
+                          <tr key={s.strategy}>
+                            <td><strong>{s.strategy}</strong></td>
+                            <td>{s.trades}</td>
+                            <td>{s.win_rate}%</td>
+                            <td className={s.net_pnl >= 0 ? "text-green" : "text-red"}>₹{s.net_pnl.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Open Paper Positions ({openTrades.length})</span>
+                <span className="kpi-label">Tap any trade for full AI explanation & timeline</span>
+              </div>
               {openTrades.length === 0 ? (
                 <div className="kpi-label">No open paper positions.</div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                   {openTrades.map((t) => (
-                    <div key={t.order_id} className="kpi-box">
+                    <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
                       <div className="row">
-                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}><strong>{t.symbol} ({t.side} · {t.asset_type})</strong>{t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}</span>
-                        <span>Qty {t.quantity}</span>
+                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong>{t.symbol} ({t.side} · {t.asset_type})</strong>
+                          {t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}
+                        </span>
+                        <span className="tabular">Qty {t.quantity}</span>
                       </div>
-                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }}>
-                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · Target ₹{t.target_price}
+                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }} className="tabular">
+                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · T1 ₹{t.target_price}
                       </div>
-                      <button className="btn btn-amber btn-sm" style={{ width: "100%" }} onClick={() => closeTrade(t.order_id)}>
+                      <button
+                        className="btn btn-amber btn-sm"
+                        style={{ width: "100%" }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeTrade(t.order_id);
+                        }}
+                      >
                         Close Paper Position
                       </button>
                     </div>
@@ -676,23 +1158,28 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">Closed History ({closedTrades.length})</div>
+              <div className="card-title">
+                <span>Closed Trade History ({closedTrades.length})</span>
+                <span className="kpi-label">Tap for audit timeline</span>
+              </div>
               {closedTrades.length === 0 ? (
                 <div className="kpi-label">No closed trades yet.</div>
               ) : (
-                closedTrades.map((t) => (
-                  <div key={t.order_id} className="kpi-box" style={{ marginBottom: 8 }}>
-                    <div className="row">
-                      <strong>{t.symbol} ({t.status})</strong>
-                      <span className={t.net_pnl >= 0 ? "text-green" : "text-red"} style={{ fontWeight: 700 }}>
-                        ₹{t.net_pnl.toFixed(2)}
-                      </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {closedTrades.map((t) => (
+                    <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
+                      <div className="row">
+                        <strong>{t.symbol} ({t.status})</strong>
+                        <span className={`tabular ${t.net_pnl >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+                          ₹{t.net_pnl.toFixed(2)}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--muted)" }} className="tabular">
+                        Gross ₹{t.gross_pnl.toFixed(2)} · Charges ₹{t.charges.toFixed(2)} · {t.strategy_name}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                      Gross ₹{t.gross_pnl.toFixed(2)} · Charges ₹{t.charges.toFixed(2)}
-                    </div>
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
             </div>
           </>
@@ -700,6 +1187,21 @@ export default function App() {
 
         {tab === "brain" && (
           <>
+            <section className="card" aria-label="Autonomous worker">
+              <div className="card-title">
+                <span>Autonomous worker</span>
+                <span className="badge badge-CACHED">{scan?.cycle?.status || worker?.status || "NOT STARTED"}</span>
+              </div>
+              <div className="row">
+                <span>{scan?.specialist_agents_count ?? "—"} specialists</span>
+                <span>{scan?.universe_size ?? "—"} symbols scanned</span>
+                <span>{scan?.specialist_packets_evaluated ?? "—"} evaluations</span>
+              </div>
+              <p className="kpi-label">Last heartbeat: {worker?.last_heartbeat || "Unavailable"}</p>
+              {scan?.cycle?.reason && <p>{scan.cycle.reason}</p>}
+            </section>
+
+            <MultiAgentExplorer showRoster={true} />
             <div className="grid-2">
               <div className="card">
                 <div className="kpi-label">Win Rate</div>
@@ -713,8 +1215,8 @@ export default function App() {
 
             <div className="card">
               <div className="row" style={{ marginBottom: 8 }}>
-                <div className="card-title" style={{ margin: 0 }}>Central Supervisor (4 Agents)</div>
-                <span className="badge badge-live">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
+                <div className="card-title" style={{ margin: 0 }}>Central Supervisor Runtime Status</div>
+                <span className="badge badge-LIVE">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
                 {(supervisorOverview?.agents || []).map((ag: any) => (
@@ -725,7 +1227,7 @@ export default function App() {
                         Cycles: {ag.cycles_run} · Signals: {ag.signals_generated} · Open: {ag.open_trades} · Err: {ag.error_count}
                       </div>
                     </div>
-                    <span className="badge">{ag.status}</span>
+                    <span className="badge badge-CACHED">{ag.status}</span>
                   </div>
                 ))}
               </div>
@@ -804,7 +1306,7 @@ export default function App() {
                     <div key={k} className="row kpi-box">
                       <span>{label}</span>
                       <button
-                        className={`btn btn-sm ${autonomy[k] ? "btn-primary" : "btn-secondary"}`}
+                        className={`btn btn-sm ${autonomy[k] ? "btn-green" : "btn-secondary"}`}
                         onClick={() => toggleControl(k, !autonomy[k])}
                       >
                         {autonomy[k] ? "ON" : "OFF"}
@@ -879,25 +1381,110 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">API & System Health</div>
+              <div className="card-title">
+                <span>Broker & System Persistence Diagnostics</span>
+                <button className="btn btn-secondary btn-sm" onClick={loadBrainAndControl}>Verify</button>
+              </div>
+              {brokerHealth && (
+                <div className="grid-2" style={{ marginBottom: 8 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Kotak Neo (Primary)</div>
+                    <div style={{ fontSize: 12 }}>
+                      Configured: <strong>{String(brokerHealth.kotak_neo?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.kotak_neo?.healthy)}</strong>
+                    </div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Upstox (Fallback)</div>
+                    <div style={{ fontSize: 12 }}>
+                      Configured: <strong>{String(brokerHealth.upstox?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.upstox?.healthy)}</strong>
+                    </div>
+                  </div>
+                </div>
+              )}
+              {systemHealth && (
+                <div className="kpi-box" style={{ fontSize: 12, marginBottom: 8 }}>
+                  DB Backend: <strong>{systemHealth.database?.backend}</strong> (RW OK: {String(systemHealth.database?.ok)}) ·
+                  PAPER_ONLY: <strong>{String(systemHealth.paper_only)}</strong> · TZ: <strong>{systemHealth.timezone}</strong>
+                </div>
+              )}
+            </div>
+
+            <div className="card">
+              <div className="card-title">
+                <span>Connection Diagnostics & API Configuration</span>
+                <span className={`badge ${health ? "badge-LIVE" : "badge-SAMPLE"}`}>
+                  {health ? `CONNECTED${apiLatencyMs != null ? ` · ${apiLatencyMs}ms` : ""}` : "DISCONNECTED"}
+                </span>
+              </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="API Base URL (blank = same origin)" />
-                <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key" />
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => {
-                    saveApiConfig(cfgUrl, cfgKey);
-                    notify("API settings saved to localStorage");
-                    refreshAll();
-                  }}
-                >
-                  Save API Config
-                </button>
-                <div className="kpi-box" style={{ fontSize: 12 }}>
-                  DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
+                <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="HTTPS Backend URL (e.g. https://stockyari-backend.onrender.com)" />
+                <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key (stored in Android Keystore)" />
+                <div className="grid-2">
+                  <button
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      try {
+                        await saveApiConfig(cfgUrl, cfgKey);
+                        notify("API settings saved securely on this device");
+                        refreshAll();
+                      } catch (error) {
+                        const msg = error instanceof Error ? error.message : "Invalid API settings";
+                        setLatestError(msg);
+                        notify(msg);
+                      }
+                    }}
+                  >
+                    Save API Config
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      const t0 = performance.now();
+                      try {
+                        await saveApiConfig(cfgUrl, cfgKey);
+                        const result = await apiFetch<HealthStatus>("/api/health");
+                        setApiLatencyMs(Math.round(performance.now() - t0));
+                        setHealth(result);
+                        setLatestError(result.latest_error || "");
+                        notify(`Backend connected · ${result.version} · ${result.execution_mode}`);
+                        refreshAll();
+                      } catch (error) {
+                        const msg = error instanceof Error ? error.message : String(error);
+                        setLatestError(msg);
+                        notify(`Backend connection failed: ${msg}`);
+                      }
+                    }}
+                  >
+                    Test & Reconnect
+                  </button>
+                </div>
+                <div className="grid-2" style={{ fontSize: 12 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">API & Database</div>
+                    <div>API: <strong>{health ? "OK" : "UNREACHABLE"}</strong> · DB: <strong>{health?.db_healthy ? "CONNECTED" : "OFFLINE"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Market-Data Provider</div>
+                    <div>{health?.data_provider || "NONE"} · <strong>{health?.data_mode || "UNAVAILABLE"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Worker Heartbeat & WS</div>
+                    <div>Worker: <strong>{health?.worker_heartbeat?.status || "NOT_STARTED"}</strong> · WS: <strong>{wsConnected ? "CONNECTED" : "DISCONNECTED"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">10-Agent Health</div>
+                    <div>Online: <strong>{health?.agent_health ? `${health.agent_health.online_agents}/${health.agent_health.total_agents}` : "0/10"}</strong> · {health?.agent_health?.current_regime || "UNKNOWN"}</div>
+                  </div>
+                </div>
+                <div className="kpi-box" style={{ fontSize: 11 }}>
+                  <div>Last Market Update: <strong>{lastMarketUpdate || health?.last_market_data_update || "Never"}</strong></div>
+                  <div>Worker Beat: <strong>{health?.worker_heartbeat?.last_heartbeat || "None"}</strong></div>
+                  <div style={{ color: latestError ? "var(--red)" : "var(--muted)" }}>
+                    Latest Error: <strong>{latestError || "None"}</strong>
+                  </div>
                 </div>
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                  On Android APK, enter your deployed HTTPS or LAN backend URL (e.g. https://your-app.replit.app) above.
+                  On Android APK, enter your deployed HTTPS backend URL above. API key is encrypted with Android Keystore.
                 </div>
               </div>
             </div>
@@ -905,22 +1492,30 @@ export default function App() {
         )}
       </main>
 
+      <TradeDetailModal
+        detail={selectedTradeDetail}
+        loading={loadingTradeDetail}
+        onClose={() => {
+          tradeDetailReqRef.current += 1;
+          setSelectedTradeDetail(null);
+          setLoadingTradeDetail(false);
+        }}
+      />
+
       <nav className="bottom-nav">
-        <button className={`nav-btn ${tab === "radar" ? "active" : ""}`} onClick={() => setTab("radar")}>
-          <Activity size={19} /> Radar
-        </button>
-        <button className={`nav-btn ${tab === "options" ? "active" : ""}`} onClick={() => setTab("options")}>
-          <BarChart3 size={19} /> Options
-        </button>
-        <button className={`nav-btn ${tab === "trades" ? "active" : ""}`} onClick={() => setTab("trades")}>
-          <Briefcase size={19} /> Trades
-        </button>
-        <button className={`nav-btn ${tab === "brain" ? "active" : ""}`} onClick={() => { setTab("brain"); loadBrainAndControl(); }}>
-          <Brain size={19} /> AI Brain
-        </button>
-        <button className={`nav-btn ${tab === "control" ? "active" : ""}`} onClick={() => { setTab("control"); loadBrainAndControl(); }}>
-          <Sliders size={19} /> Control
-        </button>
+        {NAV_ITEMS.map(({ id, label, Icon }) => (
+          <button
+            key={id}
+            className={`nav-btn ${tab === id ? "active" : ""}`}
+            onClick={() => {
+              setTab(id);
+              if (id === "intel") loadIntelligence();
+              if (id === "brain" || id === "control") loadBrainAndControl();
+            }}
+          >
+            <Icon size={18} /> {label}
+          </button>
+        ))}
       </nav>
     </>
   );

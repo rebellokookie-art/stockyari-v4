@@ -1,7 +1,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -59,6 +59,193 @@ def _load_playbook_and_lessons() -> str:
     return f"PLAYBOOK:\n{playbook}\n\nLESSONS:\n{lessons}"
 
 
+def build_transparent_trade_explanation(
+    setup_summary: Dict[str, Any],
+    intelligence: Optional[Dict[str, Any]] = None,
+    accepted: bool = True,
+    decision_reason: str = "",
+) -> Dict[str, Any]:
+    """Builds a transparent, evidence-based explanation from verified market intelligence and setup metrics."""
+    intel = intelligence or {}
+    sym_intel = intel.get("symbol_microstructure") or {}
+    vix_intel = intel.get("india_vix") or {}
+    fii_intel = intel.get("fii_dii") or {}
+    opt_intel = intel.get("options_intelligence") or {}
+    ind = sym_intel.get("indicators") or setup_summary.get("indicators") or {}
+    vol = sym_intel.get("volume_analysis") or {}
+    oflow = sym_intel.get("order_flow") or {}
+    brk = sym_intel.get("breakout") or {}
+
+    side = str(setup_summary.get("side") or "BUY")
+    entry = float(setup_summary.get("entry_price") or 0.0)
+    sl = float(setup_summary.get("stop_loss") or 0.0)
+    tgt1 = float(setup_summary.get("target_price") or 0.0)
+    tgt2 = setup_summary.get("target_2")
+    strategy = str(setup_summary.get("strategy_name") or "STRATEGY")
+    regime = str(setup_summary.get("market_regime") or "UNCERTAIN")
+
+    chg_pct = sym_intel.get("price_change_pct")
+    why_moving = (
+        f"{setup_summary.get('symbol')} moved {chg_pct:+.2f}% with {brk.get('state', 'price action')} "
+        f"relative to VWAP ₹{ind.get('vwap', '--')} and EMA9/21 ({ind.get('ema_9', '--')}/{ind.get('ema_21', '--')})."
+        if chg_pct is not None
+        else f"{setup_summary.get('symbol')} triggered {strategy} ({side}) under {regime} regime."
+    )
+
+    why_breakout = (
+        f"{brk.get('state')} confirmed against 20-bar range ₹{ind.get('prior_20_low', '--')}–₹{ind.get('prior_20_high', '--')}."
+        if brk.get("state")
+        else f"Setup triggered by {strategy} price-action alignment."
+    )
+
+    fii_context = (
+        fii_intel.get("summary")
+        if fii_intel.get("status") == "LIVE"
+        else "FII/DII institutional flow feed unavailable for this session; decision relies on price, VIX, and volume."
+    )
+
+    vix_impact = (
+        f"India VIX at {vix_intel.get('vix')} ({vix_intel.get('regime')}): {vix_intel.get('impact')}"
+        if vix_intel.get("vix") is not None
+        else "India VIX unavailable; conservative risk rules apply."
+    )
+
+    rvol = vol.get("rvol") or setup_summary.get("rvol")
+    vol_confirm = (
+        f"RVOL {rvol}x ({vol.get('confirmation', 'PARTICIPATION')}, Z-score {vol.get('z_score', 0)}) "
+        + ("confirms price expansion." if (isinstance(rvol, (int, float)) and rvol >= 1.4) else "shows moderate participation.")
+        if rvol is not None
+        else "Volume expansion metrics not recorded for this entry."
+    )
+
+    order_flow_text = (
+        f"{oflow.get('pressure', 'NEUTRAL')} (CLV={oflow.get('candle_clv', 0):+.2f}"
+        + (f", Spread={oflow.get('spread_pct')}%" if oflow.get("spread_pct") is not None else ", L2 depth unavailable")
+        + ")."
+        if oflow
+        else "Order-flow depth unavailable; evaluated via candle price-volume structure."
+    )
+
+    if opt_intel:
+        options_text = (
+            f"Options setup {'favourable' if opt_intel.get('favorable') else 'unfavourable'}: "
+            f"ATM IV {opt_intel.get('atm_iv')}%, PCR(OI) {opt_intel.get('analytics', {}).get('pcr_oi')}, "
+            f"recommended {opt_intel.get('recommended_structure')}."
+        )
+    else:
+        options_text = "Spot/Equity setup; options chain not required for this instrument."
+
+    risk_dist = round(abs(entry - sl), 2)
+    reward_dist = round(abs(tgt1 - entry), 2)
+    rr_ratio = round(reward_dist / risk_dist, 2) if risk_dist > 0 else 0.0
+    sl_target_rationale = (
+        f"Stop-loss placed at ₹{sl:.2f} (risk ₹{risk_dist:.2f}/share beyond structure/ATR buffer); "
+        f"Target 1 at ₹{tgt1:.2f} (1:{rr_ratio} R:R)"
+        + (f" and Target 2 at ₹{float(tgt2):.2f}." if tgt2 else ".")
+    )
+
+    invalidation_conditions: List[str] = [
+        f"Price closes {'below' if side == 'BUY' else 'above'} stop-loss ₹{sl:.2f}",
+        f"Loss of VWAP ₹{ind.get('vwap', entry):.2f} on rising opposing volume" if ind.get("vwap") else "Break of key EMA21 trend structure",
+        "Daily ₹3,000 combined risk limit reached or 15:00 IST intraday square-off",
+    ]
+
+    breadth_intel = intel.get("breadth_and_sectors") or {}
+    catalysts = sym_intel.get("catalysts") or {}
+    cat_items = catalysts.get("items") or []
+    cat_note = (
+        f"Catalyst: {cat_items[0].get('category')} - {cat_items[0].get('headline')}"
+        if cat_items
+        else "No major corporate announcement catalyst."
+    )
+    why_selected = f"{why_moving} {why_breakout} {cat_note}".strip()
+
+    allocated_risk = float(setup_summary.get("allocated_risk") or setup_summary.get("proposed_risk") or 0.0)
+    risk_check_msg = (
+        f"R:R 1:{rr_ratio} | Allocated risk ₹{allocated_risk:,.2f} verified within ₹2,400 warning / ₹3,000 daily & swing caps (PAPER_ONLY)."
+    )
+
+    imbalance = oflow.get("bid_ask_imbalance_ratio")
+    vwap_dev = oflow.get("vwap_deviation_pct") or ind.get("vwap_deviation_pct")
+    cum_delta = oflow.get("cumulative_delta")
+    rich_order_flow = (
+        f"{order_flow_text} "
+        + (f"Top-5 Bid/Ask Imbalance: {imbalance}x. " if imbalance is not None else "")
+        + (f"VWAP Dev: {vwap_dev:+.2f}%. " if vwap_dev is not None else "")
+        + (f"Cum Delta: {cum_delta}." if cum_delta is not None else "")
+    ).strip()
+
+    conf_score = int(
+        setup_summary.get("confidence_score")
+        or setup_summary.get("quality_score")
+        or sym_intel.get("confidence")
+        or (75 if accepted else 35)
+    )
+    conf_score = max(0, min(100, conf_score))
+    final_pnl = setup_summary.get("net_pnl")
+
+    technical_evidence = {
+        "ema_9": ind.get("ema_9"),
+        "ema_20": ind.get("ema_20"),
+        "ema_21": ind.get("ema_21"),
+        "ema_50": ind.get("ema_50"),
+        "rsi_14": ind.get("rsi_14"),
+        "vwap": ind.get("vwap"),
+        "vwap_deviation_pct": vwap_dev,
+        "support": ind.get("prior_20_low"),
+        "resistance": ind.get("prior_20_high"),
+    }
+
+    return {
+        "why_moving": why_moving,
+        "why_breakout": why_breakout,
+        "why_selected": why_selected,
+        "entry_sl_targets": {
+            "entry": round(entry, 2),
+            "stop_loss": round(sl, 2),
+            "target_1": round(tgt1, 2),
+            "target_2": round(float(tgt2), 2) if tgt2 is not None else None,
+        },
+        "risk_reward_and_check": {
+            "risk_reward_ratio": rr_ratio,
+            "allocated_risk": round(allocated_risk, 2),
+            "within_2400_warning": allocated_risk <= 2400.0,
+            "within_3000_cap": allocated_risk <= 3000.0,
+            "summary": risk_check_msg,
+        },
+        "fii_dii_context": fii_context,
+        "vix_impact": vix_impact,
+        "volume_confirmation": vol_confirm,
+        "order_flow_evidence": rich_order_flow,
+        "volume_order_flow_evidence": {
+            "rvol": rvol,
+            "bid_ask_imbalance_ratio": imbalance,
+            "vwap_deviation_pct": vwap_dev,
+            "cumulative_delta": cum_delta,
+            "pressure": oflow.get("pressure"),
+            "volume_summary": vol_confirm,
+            "order_flow_summary": rich_order_flow,
+        },
+        "options_suitability": options_text,
+        "decision_outcome": "ACCEPTED" if accepted else "REJECTED",
+        "decision_reason": decision_reason or setup_summary.get("reasoning", ""),
+        "sl_target_rationale": sl_target_rationale,
+        "invalidation_conditions": invalidation_conditions,
+        "market_conditions": {
+            "regime": regime,
+            "vix": vix_intel.get("vix"),
+            "vix_regime": vix_intel.get("regime"),
+            "ad_ratio": breadth_intel.get("ad_ratio"),
+            "sector_rank": (breadth_intel.get("sectors") or [{}])[0].get("sector") if breadth_intel.get("sectors") else None,
+            "fii_dii_bias": fii_intel.get("bias"),
+        },
+        "technical_indicators": ind,
+        "technical_evidence": technical_evidence,
+        "confidence_score": conf_score,
+        "final_pnl": final_pnl,
+    }
+
+
 def evaluate_setup_with_llm(
     setup_summary: Dict[str, Any],
     gemini_api_key: Optional[str] = None,
@@ -72,9 +259,14 @@ def evaluate_setup_with_llm(
 
     prompt = (
         "You are StockYari AI Research Analyst (PAPER_ONLY). Evaluate the Indian market setup below "
-        "against the playbook and lessons. Respond ONLY with a valid JSON object containing keys: "
+        "against the playbook, lessons, and market intelligence (VIX, breadth, volume, order-flow, FII/DII). "
+        "Ground every claim strictly in the provided live telemetry (EMA9/20/21/50, RSI14, VWAP, RVOL, bid/ask imbalance, "
+        "market breadth, sector strength, FII/DII bias, India VIX, and corporate news catalysts). "
+        "Respond ONLY with a valid JSON object containing keys: "
         "market_regime, decision ('TRADE' or 'NO_TRADE'), selected_strategy, asset_type, proposed_risk, "
-        "entry, stop_loss, target, reasoning, catalyst_risk, risk_flags (array).\n\n"
+        "entry, stop_loss, target, confidence_score (0-100), reasoning (covering: 1. why selected + catalyst, "
+        "2. entry/SL/targets, 3. R:R & ₹2,400/₹3,000 risk check, 4. market conditions, 5. technical values, "
+        "6. volume & order-flow evidence), catalyst_risk, risk_flags (array).\n\n"
         f"{context_text}\n\nSETUP:\n{json.dumps(setup_summary)}"
     )
 

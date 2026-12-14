@@ -6,10 +6,10 @@ cd "$(dirname "$0")"
 echo "[StockYari V4] Installing Python dependencies..."
 pip install -q -r backend/requirements.txt
 
-echo "[StockYari V4] Building React + Vite PWA..."
-if [ ! -d "frontend/dist" ]; then
-  (cd frontend && npm install --no-audit --no-fund && npm run build)
-fi
+echo "[StockYari V4] Building React + Vite PWA from current source..."
+# Always rebuild: a pre-existing tracked dist/ directory may be stale after a
+# source update and would otherwise ship an outdated frontend on Replit.
+(cd frontend && npm ci --no-audit --no-fund && npm run build)
 
 echo "[StockYari V4] Running Alembic migrations..."
 (cd backend && python3 -m alembic upgrade head)

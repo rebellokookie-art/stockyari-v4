@@ -9,7 +9,7 @@ from app.portfolio.india_charges import calculate_indian_charges
 class MarketResearchAgent:
     """1. Evaluates data freshness/completeness and classifies market regime."""
 
-    def evaluate_market(self, quotes: Dict[str, MarketDataRecord], nifty_change_pct: float, vix: Optional[float]) -> Tuple[MarketRegime, bool, str]:
+    def evaluate_market(self, quotes: Dict[str, MarketDataRecord], nifty_change_pct: Optional[float], vix: Optional[float]) -> Tuple[MarketRegime, bool, str]:
         if not quotes:
             return MarketRegime.UNCERTAIN, False, "No market quotes available."
         for sym, rec in quotes.items():
@@ -20,6 +20,8 @@ class MarketResearchAgent:
 
         if vix is None or vix <= 0:
             return MarketRegime.UNCERTAIN, False, "Live India VIX unavailable; blocking new entries."
+        if nifty_change_pct is None:
+            return MarketRegime.UNCERTAIN, False, "NIFTY change unavailable; blocking new entries."
         if vix > 22.0:
             return MarketRegime.HIGH_VOLATILITY, True, "Elevated India VIX."
         if nifty_change_pct >= 0.8:
@@ -77,7 +79,9 @@ class CapitalAllocationAgent:
         daily_setups = [s for s in ranked_setups if s["asset_type"] in (AssetType.EQUITY_INTRADAY, AssetType.OPTIONS)]
         swing_setups = [s for s in ranked_setups if s["asset_type"] == AssetType.EQUITY_SWING]
 
-        # Dynamic proportional allocation across top daily setups
+        # Dynamic proportional allocation across top daily setups (cap count so each receives >= ₹250)
+        max_slots = max(1, min(5, int(daily_left // 300.0) or 1))
+        daily_setups = daily_setups[:max_slots]
         if daily_setups and daily_left > 0:
             total_score = sum(s["quality_score"] for s in daily_setups)
             for s in daily_setups:
@@ -91,7 +95,7 @@ class CapitalAllocationAgent:
                         continue
                     alloc = max_loss
                 else:
-                    alloc = desired
+                    alloc = min(desired, s.get("max_risk_inr", desired))
                 if alloc < 250.0:
                     continue
                 proposals.append(TradeProposal(
@@ -109,6 +113,8 @@ class CapitalAllocationAgent:
                     option_legs=s.get("option_legs", []),
                     max_theoretical_loss=s.get("max_theoretical_loss"),
                     lot_size=s.get("lot_size", 1),
+                    target_2=s.get("target_2"),
+                    trade_context=s.get("trade_context") or {},
                 ))
                 daily_left -= alloc
 
@@ -128,6 +134,8 @@ class CapitalAllocationAgent:
                 proposed_risk=3000.0,
                 market_regime=regime,
                 reasoning=s.get("reasoning", "Autonomous Swing allocation"),
+                target_2=s.get("target_2"),
+                trade_context=s.get("trade_context") or {},
             ))
             swing_left -= 3000.0
 

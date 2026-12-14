@@ -10,4 +10,5 @@ frontend/android/app/build/
 frontend/android/.gradle/
 frontend/android/local.properties
 logs/*.log
+backend/logs/*.log
 !logs/.gitkeep
