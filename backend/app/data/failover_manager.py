@@ -279,7 +279,9 @@ class MarketDataFailoverManager:
                         "last_updated_at": now.isoformat(),
                         "candles": candles,
                     }
-                    self._hist_cache[f"{sym}:{returned_iv}:{days}"] = res
+                    # Cache by requested interval so an identical retry can use
+                    # this fallback result; response.interval reports the actual interval.
+                    self._hist_cache[cache_key] = res
                     return res
 
         if cache_key in self._hist_cache:
