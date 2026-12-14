@@ -330,6 +330,23 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         self.assertGreater(len(run_spy.call_args_list), 0)
         self.assertTrue(all(call.kwargs["validation_mode"] == "REAL_MARKET_DATA" for call in run_spy.call_args_list))
 
+    def test_10_partial_instrument_snapshot_does_not_delist_unseen_symbols(self):
+        ledger = PersistentLedgerStore(self.db_path)
+        im = InstrumentMasterService(ledger.SessionLocal)
+        now = datetime(2026, 12, 14, 10, 0, tzinfo=IST)
+        rows = im.parse_kotak_csv_rows(
+            [
+                {"pSymbol": "2885", "pTrdSymbol": "RELIANCE", "pExchSeg": "nse_cm", "pSymbolName": "RELIANCE INDUSTRIES LTD", "pInstType": "EQ", "pGroup": "EQ", "pISIN": "INE002A01018", "lLotSize": "1", "dTickSize": "0.05"},
+                {"pSymbol": "11536", "pTrdSymbol": "TCS", "pExchSeg": "nse_cm", "pSymbolName": "TATA CONSULTANCY SERVICES LTD", "pInstType": "EQ", "pGroup": "EQ", "pISIN": "INE467B01029", "lLotSize": "1", "dTickSize": "0.05"},
+            ],
+            "nse_cm",
+        )
+        im.ingest_segment_records(rows, exchange_segment="nse_cm", provider="KOTAK_NEO_API", now_ist=now)
+        im.ingest_segment_records([rows[0]], exchange_segment="nse_cm", provider="KOTAK_NEO_API", now_ist=now)
+        tcs = im.get_instrument("TCS", exchange="NSE")
+        self.assertIsNotNone(tcs)
+        self.assertTrue(tcs["is_active"])
+
 
 if __name__ == "__main__":
     unittest.main()
