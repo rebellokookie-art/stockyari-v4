@@ -276,7 +276,19 @@ def run_single_worker_tick(
     dynamic_syms = failover.get_active_universe(limit=500)
     if not dynamic_syms:
         dynamic_syms = list(DEFAULT_UNIVERSE)
-    remaining_scan_syms = [s for s in dynamic_syms if s not in priority_quotes][:60]
+    non_priority_syms = [s for s in dynamic_syms if s not in priority_quotes]
+    scan_cursor = int(getattr(orchestrator, "_scan_cursor", 0) or 0)
+    if non_priority_syms:
+        scan_cursor %= len(non_priority_syms)
+        scan_count = min(60, len(non_priority_syms))
+        remaining_scan_syms = [
+            non_priority_syms[(scan_cursor + offset) % len(non_priority_syms)]
+            for offset in range(scan_count)
+        ]
+        orchestrator._scan_cursor = (scan_cursor + scan_count) % len(non_priority_syms)
+    else:
+        remaining_scan_syms = []
+        orchestrator._scan_cursor = 0
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
         quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=True, batch_size=50))
