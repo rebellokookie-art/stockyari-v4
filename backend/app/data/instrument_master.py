@@ -577,6 +577,26 @@ class InstrumentMasterService:
 
             if raw_records and not seen_uids:
                 session.rollback()
+                error_message = "All rows rejected by normalization; existing catalog preserved."
+                # Persist the failed attempt so status endpoints cannot keep showing
+                # a stale SUCCESS from an earlier instrument-master sync.
+                session.add(
+                    InstrumentSyncLogModel(
+                        provider=provider,
+                        exchange_segment=seg_l,
+                        status="FAILED",
+                        total_parsed=len(raw_records),
+                        inserted_count=0,
+                        updated_count=0,
+                        newly_listed_count=0,
+                        delisted_count=0,
+                        invalid_skipped_count=invalid_skipped,
+                        deduplicated_count=dedup_count,
+                        error=error_message,
+                        synced_at=now_iso,
+                    )
+                )
+                session.commit()
                 return {
                     "status": "FAILED",
                     "provider": provider,
@@ -588,7 +608,7 @@ class InstrumentMasterService:
                     "delisted": 0,
                     "invalid_skipped": invalid_skipped,
                     "deduplicated": dedup_count,
-                    "error": "All rows rejected by normalization; existing catalog preserved.",
+                    "error": error_message,
                     "synced_at": now_iso,
                 }
 
