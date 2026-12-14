@@ -270,6 +270,8 @@ class InstrumentMasterService:
     @staticmethod
     def parse_kotak_csv_rows(rows: Iterable[Dict[str, Any]], exchange_segment: str) -> List[Dict[str, Any]]:
         seg_l = exchange_segment.strip().lower()
+        # Provider snapshots may be truncated by rate limits or partial downloads.
+        # Do not delist unseen instruments unless a caller explicitly proves a full snapshot.
         exchange = "BSE" if seg_l.startswith("bse") else "NSE"
         is_fo = seg_l.endswith("_fo")
         parsed: List[Dict[str, Any]] = []
@@ -452,7 +454,7 @@ class InstrumentMasterService:
         raw_records: List[Dict[str, Any]],
         exchange_segment: str,
         provider: str,
-        mark_missing_delisted: bool = True,
+        mark_missing_delisted: bool = False,
         now_ist: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         now = (now_ist or _now_ist()).astimezone(IST)
@@ -575,6 +577,26 @@ class InstrumentMasterService:
 
             if raw_records and not seen_uids:
                 session.rollback()
+                error_message = "All rows rejected by normalization; existing catalog preserved."
+                # Persist the failed attempt so status endpoints cannot keep showing
+                # a stale SUCCESS from an earlier instrument-master sync.
+                session.add(
+                    InstrumentSyncLogModel(
+                        provider=provider,
+                        exchange_segment=seg_l,
+                        status="FAILED",
+                        total_parsed=len(raw_records),
+                        inserted_count=0,
+                        updated_count=0,
+                        newly_listed_count=0,
+                        delisted_count=0,
+                        invalid_skipped_count=invalid_skipped,
+                        deduplicated_count=dedup_count,
+                        error=error_message,
+                        synced_at=now_iso,
+                    )
+                )
+                session.commit()
                 return {
                     "status": "FAILED",
                     "provider": provider,
@@ -586,7 +608,7 @@ class InstrumentMasterService:
                     "delisted": 0,
                     "invalid_skipped": invalid_skipped,
                     "deduplicated": dedup_count,
-                    "error": "All rows rejected by normalization; existing catalog preserved.",
+                    "error": error_message,
                     "synced_at": now_iso,
                 }
 

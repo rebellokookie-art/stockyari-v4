@@ -16,6 +16,7 @@ import { apiFetch, getApiConfig, saveApiConfig } from "./api";
 import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityCurveChart } from "./components/EquityCurveChart";
 import { IntelligenceView } from "./components/IntelligenceView";
+import { MultiAgentExplorer } from "./components/MultiAgentExplorer";
 import { TradeDetailModal } from "./components/TradeDetailModal";
 import {
   AutonomyStatus,
@@ -82,6 +83,7 @@ export default function App() {
   const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
   const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
   const chartReqRef = useRef(0);
+  const intelligenceReqRef = useRef(0);
   const tradeDetailReqRef = useRef(0);
 
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
@@ -157,6 +159,7 @@ export default function App() {
   }
 
   async function loadIntelligence() {
+    const reqId = ++intelligenceReqRef.current;
     setLoadingIntel(true);
     try {
       const [ovRes, fiiRes, newsRes] = await Promise.allSettled([
@@ -164,6 +167,7 @@ export default function App() {
         apiFetch<FiiDiiHistoryResponse>("/api/market/fii-dii?days=30"),
         apiFetch<{ items: MarketNewsItem[] }>("/api/market/news?limit=30"),
       ]);
+      if (reqId !== intelligenceReqRef.current) return;
       if (ovRes.status === "fulfilled") {
         setIntel(ovRes.value);
       } else {
@@ -176,7 +180,7 @@ export default function App() {
         setNewsItems(newsRes.value.items || []);
       }
     } finally {
-      setLoadingIntel(false);
+      if (reqId === intelligenceReqRef.current) setLoadingIntel(false);
     }
   }
 
@@ -1055,6 +1059,8 @@ export default function App() {
 
         {tab === "brain" && (
           <>
+            <MultiAgentExplorer />
+
             <div className="grid-2">
               <div className="card">
                 <div className="kpi-label">Win Rate</div>
@@ -1068,7 +1074,7 @@ export default function App() {
 
             <div className="card">
               <div className="row" style={{ marginBottom: 8 }}>
-                <div className="card-title" style={{ margin: 0 }}>Central Supervisor (4 Agents)</div>
+                <div className="card-title" style={{ margin: 0 }}>Central Supervisor Runtime Status</div>
                 <span className="badge badge-LIVE">{supervisorOverview?.capital_label || "SIMULATED_PAPER_PORTFOLIO"}</span>
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginBottom: 10 }}>
@@ -1267,16 +1273,33 @@ export default function App() {
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="API Base URL (blank = same origin)" />
                 <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key" />
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => {
-                    saveApiConfig(cfgUrl, cfgKey);
-                    notify("API settings saved to localStorage");
-                    refreshAll();
-                  }}
-                >
-                  Save API Config
-                </button>
+                <div className="grid-2">
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      saveApiConfig(cfgUrl, cfgKey);
+                      notify("API settings saved on this device");
+                      refreshAll();
+                    }}
+                  >
+                    Save API Config
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      saveApiConfig(cfgUrl, cfgKey);
+                      try {
+                        const result = await apiFetch<HealthStatus>("/api/health");
+                        setHealth(result);
+                        notify(`Backend connected · ${result.version} · ${result.execution_mode}`);
+                      } catch (e: any) {
+                        notify(`Backend connection failed: ${e.message}`);
+                      }
+                    }}
+                  >
+                    Test Connection
+                  </button>
+                </div>
                 <div className="kpi-box" style={{ fontSize: 12 }}>
                   DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
                 </div>
@@ -1293,6 +1316,7 @@ export default function App() {
         detail={selectedTradeDetail}
         loading={loadingTradeDetail}
         onClose={() => {
+          tradeDetailReqRef.current += 1;
           setSelectedTradeDetail(null);
           setLoadingTradeDetail(false);
         }}

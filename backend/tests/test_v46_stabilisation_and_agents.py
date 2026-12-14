@@ -128,6 +128,7 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         )
         self.assertEqual(bad_res["status"], "FAILED")
         self.assertIsNotNone(im.get_instrument("RELIANCE", exchange="NSE"))
+        self.assertEqual(im.get_stats()["last_sync"]["status"], "FAILED")
 
     def test_04_upstox_exact_symbol_match_prevents_mm_mmfin_collision(self):
         up = UpstoxMarketDataProvider(access_token="dummy")
@@ -295,6 +296,57 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         self.assertEqual(segs["Intraday"]["trades"], 2)
         self.assertEqual(segs["Swing"]["trades"], 1)
         self.assertIn("Options", segs)
+
+    def test_07_csv_loader_sorts_timezone_offsets_chronologically(self):
+        csv_data = (
+            "ts,open,high,low,close,volume\n"
+            "2026-12-01T04:00:00+00:00,101,102,100,101,1000\n"
+            "2026-12-01T09:16:00+05:30,100,101,99,100,1000\n"
+        )
+        candles = BacktestEngine.load_ohlcv_csv(csv_data)
+        self.assertEqual([c["close"] for c in candles], [100.0, 101.0])
+
+    def test_08_short_backtest_keeps_real_data_provenance(self):
+        engine = BacktestEngine()
+        candles = [
+            {"ts": f"2026-12-01T09:{15 + i:02d}:00+05:30", "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5, "volume": 0}
+            for i in range(5)
+        ]
+        result = engine.run("RELIANCE", candles, validation_mode="REAL_MARKET_DATA")
+        self.assertEqual(result.validation_mode, "REAL_MARKET_DATA")
+        self.assertEqual(result.dataset_start, candles[0]["ts"])
+        self.assertEqual(result.dataset_end, candles[-1]["ts"])
+        self.assertTrue(any("Insufficient history" in item for item in result.limitations))
+
+    def test_09_walk_forward_passes_real_data_validation_mode_to_each_fold(self):
+        from unittest.mock import patch
+
+        engine = BacktestEngine()
+        candles = [
+            {"ts": f"2026-12-01T09:{15 + (i % 45):02d}:00+05:30", "open": 100.0 + i, "high": 102.0 + i, "low": 99.0 + i, "close": 101.0 + i, "volume": 0}
+            for i in range(100)
+        ]
+        with patch.object(engine, "run", wraps=engine.run) as run_spy:
+            engine.run_walk_forward("RELIANCE", candles, folds=2, validation_mode="REAL_MARKET_DATA")
+        self.assertGreater(len(run_spy.call_args_list), 0)
+        self.assertTrue(all(call.kwargs["validation_mode"] == "REAL_MARKET_DATA" for call in run_spy.call_args_list))
+
+    def test_10_partial_instrument_snapshot_does_not_delist_unseen_symbols(self):
+        ledger = PersistentLedgerStore(self.db_path)
+        im = InstrumentMasterService(ledger.SessionLocal)
+        now = datetime(2026, 12, 14, 10, 0, tzinfo=IST)
+        rows = im.parse_kotak_csv_rows(
+            [
+                {"pSymbol": "2885", "pTrdSymbol": "RELIANCE", "pExchSeg": "nse_cm", "pSymbolName": "RELIANCE INDUSTRIES LTD", "pInstType": "EQ", "pGroup": "EQ", "pISIN": "INE002A01018", "lLotSize": "1", "dTickSize": "0.05"},
+                {"pSymbol": "11536", "pTrdSymbol": "TCS", "pExchSeg": "nse_cm", "pSymbolName": "TATA CONSULTANCY SERVICES LTD", "pInstType": "EQ", "pGroup": "EQ", "pISIN": "INE467B01029", "lLotSize": "1", "dTickSize": "0.05"},
+            ],
+            "nse_cm",
+        )
+        im.ingest_segment_records(rows, exchange_segment="nse_cm", provider="KOTAK_NEO_API", now_ist=now)
+        im.ingest_segment_records([rows[0]], exchange_segment="nse_cm", provider="KOTAK_NEO_API", now_ist=now)
+        tcs = im.get_instrument("TCS", exchange="NSE")
+        self.assertIsNotNone(tcs)
+        self.assertTrue(tcs["is_active"])
 
 
 if __name__ == "__main__":

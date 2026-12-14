@@ -22,6 +22,8 @@ def upgrade() -> None:
         cols = {c["name"] for c in insp.get_columns("instruments")}
         if "instrument_uid" not in cols:
             op.drop_table("instruments")
+            # Inspector caches table metadata; refresh after the destructive migration.
+            insp.clear_cache()
 
     if not insp.has_table("instruments"):
         op.create_table(
