@@ -298,9 +298,9 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
 
     def test_07_csv_loader_sorts_timezone_offsets_chronologically(self):
         csv_data = (
-            "ts,open,high,low,close,volume\\n"
-            "2026-12-01T04:00:00+00:00,101,102,100,101,1000\\n"
-            "2026-12-01T09:16:00+05:30,100,101,99,100,1000\\n"
+            "ts,open,high,low,close,volume\n"
+            "2026-12-01T04:00:00+00:00,101,102,100,101,1000\n"
+            "2026-12-01T09:16:00+05:30,100,101,99,100,1000\n"
         )
         candles = BacktestEngine.load_ohlcv_csv(csv_data)
         self.assertEqual([c["close"] for c in candles], [100.0, 101.0])
