@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { apiFetch } from "../api";
 
 interface InstrumentItem {
@@ -36,6 +36,38 @@ interface MultiAgentResponse {
   reports: AgentReportItem[];
 }
 
+
+interface AgentDashboardItem {
+  agent_id: string;
+  agent_name: string;
+  strategy_scope: string;
+  status: string;
+  last_heartbeat?: string | null;
+  last_analysis_at?: string | null;
+  cycles_run: number;
+  current_strategy: string;
+  current_market_regime: string;
+  latest_signals: Array<{ symbol: string; direction: string; confidence: number; status: string; data_status: string; evidence: string[] }>;
+  rejected_trades: Array<{ ts?: string; action: string; symbol: string; reason: string }>;
+  active_positions_count: number;
+  closed_trades: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  win_rate: number;
+  circuit_breaker_failures: number;
+  error_logs: Array<{ ts?: string; action: string }>;
+}
+
+interface AgentsDashboardResponse {
+  generated_at: string;
+  total_agents: number;
+  online_agents: number;
+  degraded_agents: number;
+  total_cycles_run: number;
+  current_regime: string;
+  agents: AgentDashboardItem[];
+}
+
 interface BacktestResponse {
   symbol: string;
   data_status: string;
@@ -61,7 +93,7 @@ interface BacktestResponse {
   };
 }
 
-export const MultiAgentExplorer: React.FC = () => {
+export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRoster = false }) => {
   const [query, setQuery] = useState("RELIANCE");
   const [exchange, setExchange] = useState("");
   const [foOnly, setFoOnly] = useState(false);
@@ -72,6 +104,24 @@ export const MultiAgentExplorer: React.FC = () => {
   const [backtestRes, setBacktestRes] = useState<BacktestResponse | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const [dashboard, setDashboard] = useState<AgentsDashboardResponse | null>(null);
+  const [expandedAgent, setExpandedAgent] = useState<string | null>(null);
+
+  const loadDashboard = async () => {
+    try {
+      const data = await apiFetch<AgentsDashboardResponse>("/api/agents/dashboard");
+      setDashboard(data);
+    } catch {
+      // handled by parent connection banner
+    }
+  };
+
+  useEffect(() => {
+    if (showRoster) {
+      loadDashboard();
+    }
+  }, [showRoster]);
+
 
   const runSearch = async () => {
     setBusy(true);
@@ -236,6 +286,69 @@ export const MultiAgentExplorer: React.FC = () => {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+
+      {showRoster && dashboard && (
+        <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+          <div className="row" style={{ marginBottom: 8 }}>
+            <strong>10 Autonomous Specialist Agents ({dashboard.online_agents}/{dashboard.total_agents} Online)</strong>
+            <button className="btn btn-secondary btn-sm" onClick={loadDashboard}>Refresh Agents</button>
+          </div>
+          <div className="grid-2">
+            {dashboard.agents.map((ag) => {
+              const isOpen = expandedAgent === ag.agent_id;
+              return (
+                <div key={ag.agent_id} className="kpi-box" style={{ cursor: "pointer" }} onClick={() => setExpandedAgent(isOpen ? null : ag.agent_id)}>
+                  <div className="row">
+                    <strong style={{ fontSize: 13 }}>{ag.agent_name}</strong>
+                    <span className={`badge ${ag.status === "ONLINE" ? "badge-LIVE" : ag.status === "DEGRADED" ? "badge-SAMPLE" : "badge-CACHED"}`}>
+                      {ag.status}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>{ag.current_strategy}</div>
+                  <div className="row tabular" style={{ fontSize: 11, marginTop: 6 }}>
+                    <span>Regime: <strong>{ag.current_market_regime}</strong></span>
+                    <span>Cycles: <strong>{ag.cycles_run}</strong></span>
+                    <span>Win: <strong>{ag.win_rate}%</strong></span>
+                  </div>
+                  <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                    <span>Open: {ag.active_positions_count}</span>
+                    <span className={ag.realized_pnl >= 0 ? "text-green" : "text-red"}>Realized: ₹{ag.realized_pnl.toFixed(0)}</span>
+                    <span className={ag.unrealized_pnl >= 0 ? "text-green" : "text-red"}>MTM: ₹{ag.unrealized_pnl.toFixed(0)}</span>
+                  </div>
+                  {isOpen && (
+                    <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 11 }}>
+                      <div>Last Heartbeat: {ag.last_heartbeat || "--"}</div>
+                      <div>Last Analysis: {ag.last_analysis_at || "Awaiting cycle"}</div>
+                      {ag.latest_signals.length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          <strong>Latest Signals:</strong>
+                          {ag.latest_signals.map((sig, i) => (
+                            <div key={i}>• {sig.symbol}: {sig.direction} ({Math.round(sig.confidence * 100)}%) — {sig.evidence[0] || sig.status}</div>
+                          ))}
+                        </div>
+                      )}
+                      {ag.rejected_trades.length > 0 && (
+                        <div style={{ marginTop: 4, color: "var(--amber)" }}>
+                          <strong>Rejections:</strong>
+                          {ag.rejected_trades.slice(0, 2).map((rej, i) => (
+                            <div key={i}>• {rej.symbol || rej.action}: {rej.reason}</div>
+                          ))}
+                        </div>
+                      )}
+                      {ag.error_logs.length > 0 && (
+                        <div style={{ marginTop: 4, color: "var(--red)" }}>
+                          <strong>Errors:</strong> {ag.error_logs.map((e) => e.action).join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

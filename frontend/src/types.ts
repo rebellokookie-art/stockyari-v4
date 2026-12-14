@@ -20,9 +20,18 @@ export interface HealthStatus {
       universe_size?: number;
       specialist_agents_count?: number;
       specialist_packets_evaluated?: number;
+      last_market_data_update?: string;
       cycle?: {status?: string; reason?: string};
     };
   } | null;
+  last_market_data_update?: string | null;
+  agent_health?: {
+    total_agents: number;
+    online_agents: number;
+    degraded_agents: number;
+    current_regime: string;
+  } | null;
+  latest_error?: string | null;
 }
 
 export interface QuoteItem {
@@ -71,14 +80,19 @@ export interface ScannerSetup {
 
 export interface OptionChainRow {
   strike: number;
+  expiry?: string;
   ce_oi: number;
   pe_oi: number;
+  ce_oi_change?: number;
+  pe_oi_change?: number;
   ce_vol: number;
   pe_vol: number;
   ce_ltp: number;
   pe_ltp: number;
   ce_iv: number;
   pe_iv: number;
+  ce_gamma?: number;
+  pe_gamma?: number;
   is_atm?: boolean;
 }
 

@@ -381,6 +381,20 @@ def run_single_worker_tick(
         reason = cal_reason if effective_holiday else "OUTSIDE_MARKET_HOURS"
         summary["cycle"] = {"status": "OUTSIDE_TRADING_SESSION", "reason": reason, "exits": [], "new_orders": []}
 
+    live_quotes_ts = [
+        q.received_timestamp.isoformat()
+        for q in quotes.values()
+        if q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0
+    ]
+    if live_quotes_ts:
+        summary["last_market_data_update"] = max(live_quotes_ts)
+    try:
+        dash = orchestrator.build_agents_dashboard(quotes=quotes, now_ist=now)
+        orchestrator.ledger.save_state("agents_dashboard_snapshot", dash)
+        summary["online_agents"] = dash.get("online_agents", 0)
+        summary["total_agents"] = dash.get("total_agents", 10)
+    except Exception:
+        pass
     orchestrator.ledger.record_worker_heartbeat("stockyari-worker", "RUNNING", summary)
     return summary
 

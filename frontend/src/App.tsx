@@ -13,7 +13,7 @@ import {
   Sun,
   type LucideIcon,
 } from "lucide-react";
-import { apiFetch, getApiConfig, saveApiConfig } from "./api";
+import { apiFetch, getApiConfig, initApiConfig, isAndroidNative, saveApiConfig } from "./api";
 import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityCurveChart } from "./components/EquityCurveChart";
 import { IntelligenceView } from "./components/IntelligenceView";
@@ -72,11 +72,18 @@ export default function App() {
   const [loadingIntel, setLoadingIntel] = useState<boolean>(false);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
+  const [optExpiry, setOptExpiry] = useState<string>("");
+  const [optExpiries, setOptExpiries] = useState<string[]>([]);
+  const [optStrikeFilter, setOptStrikeFilter] = useState<string>("ALL");
   const [optChain, setOptChain] = useState<OptionChainRow[]>([]);
   const [optDataStatus, setOptDataStatus] = useState<DataLabel>("UNAVAILABLE");
   const [optAnalytics, setOptAnalytics] = useState<Record<string, number>>({});
   const [optGreeks, setOptGreeks] = useState<Record<string, number>>({});
   const [optPayoff, setOptPayoff] = useState<Record<string, number>>({});
+  const [optPayoffCurve, setOptPayoffCurve] = useState<Array<{ spot: number; pnl: number }>>([]);
+  const [latestError, setLatestError] = useState<string>("");
+  const [lastMarketUpdate, setLastMarketUpdate] = useState<string>("");
+  const [apiLatencyMs, setApiLatencyMs] = useState<number | null>(null);
 
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
@@ -123,6 +130,7 @@ export default function App() {
 
   async function refreshAll() {
     setLoadingSync(true);
+    const t0 = performance.now();
     try {
       const [h, q, s, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
@@ -132,19 +140,30 @@ export default function App() {
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
       ]);
+      setApiLatencyMs(Math.round(performance.now() - t0));
       setHealth(h);
       setQuotes(q.quotes);
       setSetups(s.setups);
       setAnalytics(p);
       setTrades(t.trades);
       setAutonomy(a);
+      setLatestError(h.latest_error || "");
+      const quoteList = Object.values(q.quotes || {});
+      const hasLive = quoteList.some((item) => item.status === "LIVE" || item.status === "DELAYED");
+      if (h.last_market_data_update) {
+        setLastMarketUpdate(h.last_market_data_update);
+      } else if (hasLive) {
+        setLastMarketUpdate(new Date().toISOString());
+      }
     } catch (e: any) {
+      const msg = e?.message || "Connection error";
       setHealth(null);
       setQuotes({});
       setSetups([]);
       setAnalytics(null);
       setAutonomy(null);
-      notify(`Sync error: ${e.message}`);
+      setLatestError(msg);
+      notify(`Sync error: ${msg}`);
     } finally {
       setLoadingSync(false);
     }
@@ -215,23 +234,30 @@ export default function App() {
     }
   }
 
-  async function loadOptions(sym: "NIFTY" | "BANKNIFTY") {
+  async function loadOptions(sym: "NIFTY" | "BANKNIFTY", expiryOverride?: string) {
     const reqId = ++optionReqRef.current;
     setOptDataStatus("UNAVAILABLE");
     setOptChain([]);
     setOptAnalytics({});
     setOptGreeks({});
     setOptPayoff({});
+    setOptPayoffCurve([]);
     try {
-      const res = await apiFetch<any>(`/api/market/option-chain/${sym}`);
+      const exp = expiryOverride !== undefined ? expiryOverride : optExpiry;
+      const q = exp ? `?expiry=${encodeURIComponent(exp)}` : "";
+      const res = await apiFetch<any>(`/api/market/option-chain/${sym}${q}`);
       if (reqId !== optionReqRef.current) return;
       setOptChain(res.chain || []);
+      setOptExpiries(res.expiries || (res.expiry ? [res.expiry] : []));
+      if (!exp && res.expiry) setOptExpiry(res.expiry);
       if (res.data_status) setOptDataStatus(res.data_status);
       setOptAnalytics(res.analytics || {});
       setOptGreeks(res.atm_ce_greeks || {});
       setOptPayoff(res.sample_spread_payoff || {});
+      setOptPayoffCurve(res.payoff_curve || []);
     } catch (e: any) {
       if (reqId !== optionReqRef.current) return;
+      setLatestError(e.message);
       notify(`Options load error: ${e.message}`);
     }
   }
@@ -278,13 +304,6 @@ export default function App() {
   }
 
   useEffect(() => {
-    refreshAll();
-    loadIntelligence();
-    loadBrainAndControl();
-    const timer = setInterval(() => {
-      refreshAll();
-    }, 15000);
-
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
@@ -292,6 +311,7 @@ export default function App() {
     const connectWs = () => {
       if (disposed) return;
       const { apiUrl, apiKey } = getApiConfig();
+      if (!apiUrl && isAndroidNative()) return;
       const base = apiUrl || window.location.origin;
       if (!base || base === "null") return;
       const wsBase = base.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
@@ -335,7 +355,20 @@ export default function App() {
       }
     };
 
-    connectWs();
+    const timer = setInterval(() => {
+      refreshAll();
+    }, 15000);
+
+    initApiConfig().then((cfg) => {
+      if (disposed) return;
+      setCfgUrl(cfg.apiUrl);
+      setCfgKey(cfg.apiKey);
+      refreshAll();
+      loadIntelligence();
+      loadBrainAndControl();
+      connectWs();
+    });
+
     return () => {
       disposed = true;
       clearInterval(timer);
@@ -353,10 +386,10 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "options") return;
-    loadOptions(optSymbol);
-    const timer = setInterval(() => loadOptions(optSymbol), 30000);
+    loadOptions(optSymbol, optExpiry);
+    const timer = setInterval(() => loadOptions(optSymbol, optExpiry), 30000);
     return () => { clearInterval(timer); optionReqRef.current++; };
-  }, [tab, optSymbol]);
+  }, [tab, optSymbol, optExpiry]);
 
   async function proposeTrade(setup: ScannerSetup, assetType: "EQUITY_INTRADAY" | "EQUITY_SWING") {
     try {
@@ -548,6 +581,24 @@ export default function App() {
           </div>
         )}
         {toast && <div className="toast">{toast}</div>}
+        {((isAndroidNative() && !getApiConfig().apiUrl) || (!health && latestError)) && tab !== "control" && (
+          <div className="card" style={{ borderColor: "var(--amber)", background: "rgba(245, 158, 11, 0.08)" }}>
+            <div className="row" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div style={{ fontSize: 12 }}>
+                <strong>{isAndroidNative() && !getApiConfig().apiUrl ? "Backend Setup Required:" : "Backend Disconnected:"}</strong>{" "}
+                {latestError || "Enter your deployed HTTPS Backend URL and API Key in Control."}
+              </div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button className="btn btn-secondary btn-sm" onClick={refreshAll} disabled={loadingSync}>
+                  {loadingSync ? "Retrying..." : "Retry"}
+                </button>
+                <button className="btn btn-primary btn-sm" onClick={() => setTab("control")}>
+                  Connection Setup
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {tab === "radar" && (
           <>
@@ -610,6 +661,7 @@ export default function App() {
                 candles={candles}
                 symbol={chartSym}
                 interval={chartReturnedInterval || chartInterval}
+                indicators={indicators}
                 onIntervalChange={setChartInterval}
               />
               <div className="grid-3" style={{ marginTop: 10 }}>
@@ -782,16 +834,28 @@ export default function App() {
                 <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   Options Intelligence <span className={`badge badge-${optDataStatus}`}>{optDataStatus}</span>
                 </span>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   {(["NIFTY", "BANKNIFTY"] as const).map((sym) => (
                     <button
                       key={sym}
                       className={`btn btn-sm ${optSymbol === sym ? "btn-primary" : "btn-secondary"}`}
-                      onClick={() => setOptSymbol(sym)}
+                      onClick={() => { setOptExpiry(""); setOptStrikeFilter("ALL"); setOptSymbol(sym); }}
                     >
                       {sym}
                     </button>
                   ))}
+                  {optExpiries.length > 0 && (
+                    <select className="input" style={{ width: "auto", minHeight: 30, padding: "2px 8px", fontSize: 12 }} value={optExpiry} onChange={(e) => setOptExpiry(e.target.value)}>
+                      {optExpiries.map((exp) => <option key={exp} value={exp}>{exp}</option>)}
+                    </select>
+                  )}
+                  {optChain.length > 0 && (
+                    <select className="input" style={{ width: "auto", minHeight: 30, padding: "2px 8px", fontSize: 12 }} value={optStrikeFilter} onChange={(e) => setOptStrikeFilter(e.target.value)}>
+                      <option value="ALL">All Strikes</option>
+                      <option value="ATM">Near ATM (±3)</option>
+                      {optChain.map((r) => <option key={r.strike} value={String(r.strike)}>{r.strike}</option>)}
+                    </select>
+                  )}
                 </div>
               </div>
               <div className="grid-4">
@@ -810,9 +874,9 @@ export default function App() {
                   </div>
                 </div>
                 <div className="kpi-box">
-                  <div className="kpi-label">ATM CE Δ / Θ / Vega</div>
-                  <div className="kpi-value" style={{ fontSize: 14 }}>
-                    {optGreeks.delta ?? "--"} / {optGreeks.theta ?? "--"} / {optGreeks.vega ?? "--"}
+                  <div className="kpi-label">ATM CE Δ / Γ / Θ / V</div>
+                  <div className="kpi-value" style={{ fontSize: 13 }}>
+                    {optGreeks.delta ?? "--"} / {optGreeks.gamma ?? "--"} / {optGreeks.theta ?? "--"} / {optGreeks.vega ?? "--"}
                   </div>
                 </div>
               </div>
@@ -838,6 +902,25 @@ export default function App() {
                   <div className="kpi-value text-green">₹{optPayoff.max_profit ?? "--"} ({optPayoff.breakeven ?? "--"})</div>
                 </div>
               </div>
+              {optPayoffCurve.length >= 2 && (() => {
+                const pw = 480, ph = 90;
+                const pnls = optPayoffCurve.map((p) => p.pnl);
+                const maxY = Math.max(...pnls, 1);
+                const minY = Math.min(...pnls, -1);
+                const spanY = maxY - minY || 1;
+                const y0 = 10 + ((maxY - 0) / spanY) * (ph - 20);
+                const pts = optPayoffCurve.map((pt, i) => {
+                  const x = 10 + (i / (optPayoffCurve.length - 1)) * (pw - 20);
+                  const y = 10 + ((maxY - pt.pnl) / spanY) * (ph - 20);
+                  return `${x.toFixed(1)},${y.toFixed(1)}`;
+                }).join(" ");
+                return (
+                  <svg viewBox={`0 0 ${pw} ${ph}`} style={{ width: "100%", height: 95, marginTop: 10, background: "var(--chart-bg)", borderRadius: 8, border: "1px solid var(--border)" }}>
+                    <line x1={10} y1={y0} x2={pw - 10} y2={y0} stroke="var(--muted)" strokeDasharray="3 3" strokeWidth={0.9} />
+                    <polyline fill="none" stroke="var(--green)" strokeWidth={2} points={pts} />
+                  </svg>
+                );
+              })()}
             </div>
 
             <div className="card">
@@ -857,17 +940,26 @@ export default function App() {
                   </thead>
                   <tbody>
                     {!optChain.length && <tr><td colSpan={7}>No option chain available for {optSymbol}.</td></tr>}
-                    {optChain.map((row) => (
-                      <tr key={row.strike} style={row.is_atm ? { background: "var(--green-soft)" } : undefined}>
-                        <td>{(row.ce_oi / 100000).toFixed(1)}L</td>
-                        <td>{row.ce_iv == null ? "—" : `${row.ce_iv}%`}</td>
-                        <td>₹{row.ce_ltp}</td>
-                        <td style={{ fontWeight: 700 }}>{row.strike}</td>
-                        <td>₹{row.pe_ltp}</td>
-                        <td>{row.pe_iv == null ? "—" : `${row.pe_iv}%`}</td>
-                        <td>{(row.pe_oi / 100000).toFixed(1)}L</td>
-                      </tr>
-                    ))}
+                    {optChain
+                      .filter((row, idx, arr) => {
+                        if (optStrikeFilter === "ALL") return true;
+                        if (optStrikeFilter === "ATM") {
+                          const atmIdx = arr.findIndex((r) => r.is_atm);
+                          return atmIdx < 0 || Math.abs(idx - atmIdx) <= 3;
+                        }
+                        return String(row.strike) === optStrikeFilter;
+                      })
+                      .map((row) => (
+                        <tr key={row.strike} style={row.is_atm ? { background: "var(--green-soft)" } : undefined}>
+                          <td>{(row.ce_oi / 100000).toFixed(1)}L{row.ce_oi_change ? ` (${row.ce_oi_change > 0 ? "+" : ""}${(row.ce_oi_change / 1000).toFixed(0)}k)` : ""}</td>
+                          <td>{row.ce_iv == null ? "—" : `${row.ce_iv}%`}</td>
+                          <td>₹{row.ce_ltp}</td>
+                          <td style={{ fontWeight: 700 }}>{row.strike}</td>
+                          <td>₹{row.pe_ltp}</td>
+                          <td>{row.pe_iv == null ? "—" : `${row.pe_iv}%`}</td>
+                          <td>{(row.pe_oi / 100000).toFixed(1)}L{row.pe_oi_change ? ` (${row.pe_oi_change > 0 ? "+" : ""}${(row.pe_oi_change / 1000).toFixed(0)}k)` : ""}</td>
+                        </tr>
+                      ))}
                   </tbody>
                 </table>
               </div>
@@ -1109,7 +1201,7 @@ export default function App() {
               {scan?.cycle?.reason && <p>{scan.cycle.reason}</p>}
             </section>
 
-            <MultiAgentExplorer />
+            <MultiAgentExplorer showRoster={true} />
             <div className="grid-2">
               <div className="card">
                 <div className="kpi-label">Win Rate</div>
@@ -1318,20 +1410,27 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">API, Theme & System Health</div>
+              <div className="card-title">
+                <span>Connection Diagnostics & API Configuration</span>
+                <span className={`badge ${health ? "badge-LIVE" : "badge-SAMPLE"}`}>
+                  {health ? `CONNECTED${apiLatencyMs != null ? ` · ${apiLatencyMs}ms` : ""}` : "DISCONNECTED"}
+                </span>
+              </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="API Base URL (blank = same origin)" />
-                <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key" />
+                <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="HTTPS Backend URL (e.g. https://stockyari-backend.onrender.com)" />
+                <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key (stored in Android Keystore)" />
                 <div className="grid-2">
                   <button
                     className="btn btn-secondary"
-                    onClick={() => {
+                    onClick={async () => {
                       try {
-                        saveApiConfig(cfgUrl, cfgKey);
-                        notify("API settings saved on this device");
+                        await saveApiConfig(cfgUrl, cfgKey);
+                        notify("API settings saved securely on this device");
                         refreshAll();
                       } catch (error) {
-                        notify(error instanceof Error ? error.message : "Invalid API settings");
+                        const msg = error instanceof Error ? error.message : "Invalid API settings";
+                        setLatestError(msg);
+                        notify(msg);
                       }
                     }}
                   >
@@ -1340,24 +1439,52 @@ export default function App() {
                   <button
                     className="btn btn-primary"
                     onClick={async () => {
+                      const t0 = performance.now();
                       try {
-                        saveApiConfig(cfgUrl, cfgKey);
+                        await saveApiConfig(cfgUrl, cfgKey);
                         const result = await apiFetch<HealthStatus>("/api/health");
+                        setApiLatencyMs(Math.round(performance.now() - t0));
                         setHealth(result);
+                        setLatestError(result.latest_error || "");
                         notify(`Backend connected · ${result.version} · ${result.execution_mode}`);
+                        refreshAll();
                       } catch (error) {
-                        notify(`Backend connection failed: ${error instanceof Error ? error.message : String(error)}`);
+                        const msg = error instanceof Error ? error.message : String(error);
+                        setLatestError(msg);
+                        notify(`Backend connection failed: ${msg}`);
                       }
                     }}
                   >
-                    Test Connection
+                    Test & Reconnect
                   </button>
                 </div>
-                <div className="kpi-box" style={{ fontSize: 12 }}>
-                  DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
+                <div className="grid-2" style={{ fontSize: 12 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">API & Database</div>
+                    <div>API: <strong>{health ? "OK" : "UNREACHABLE"}</strong> · DB: <strong>{health?.db_healthy ? "CONNECTED" : "OFFLINE"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Market-Data Provider</div>
+                    <div>{health?.data_provider || "NONE"} · <strong>{health?.data_mode || "UNAVAILABLE"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Worker Heartbeat & WS</div>
+                    <div>Worker: <strong>{health?.worker_heartbeat?.status || "NOT_STARTED"}</strong> · WS: <strong>{wsConnected ? "CONNECTED" : "DISCONNECTED"}</strong></div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">10-Agent Health</div>
+                    <div>Online: <strong>{health?.agent_health ? `${health.agent_health.online_agents}/${health.agent_health.total_agents}` : "0/10"}</strong> · {health?.agent_health?.current_regime || "UNKNOWN"}</div>
+                  </div>
+                </div>
+                <div className="kpi-box" style={{ fontSize: 11 }}>
+                  <div>Last Market Update: <strong>{lastMarketUpdate || health?.last_market_data_update || "Never"}</strong></div>
+                  <div>Worker Beat: <strong>{health?.worker_heartbeat?.last_heartbeat || "None"}</strong></div>
+                  <div style={{ color: latestError ? "var(--red)" : "var(--muted)" }}>
+                    Latest Error: <strong>{latestError || "None"}</strong>
+                  </div>
                 </div>
                 <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                  On Android APK, enter your deployed HTTPS backend URL above.
+                  On Android APK, enter your deployed HTTPS backend URL above. API key is encrypted with Android Keystore.
                 </div>
               </div>
             </div>

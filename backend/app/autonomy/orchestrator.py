@@ -73,6 +73,9 @@ class AutonomousOrchestrator:
         self.specialist_orchestrator = StockYariAIOrchestrator()
         self.trade_reviewer = TradeReviewAgent()
         self.last_specialist_packets: Dict[str, Dict[str, Any]] = {}
+        self.last_cycle_at: Optional[str] = None
+        self.last_regime: str = "UNKNOWN"
+        self.total_cycles_run: int = 0
         self.control = AutonomyControlState()
         self._entry_lock = threading.RLock()
         self._risk_day = None
@@ -591,7 +594,15 @@ class AutonomousOrchestrator:
                 if key in saved_control:
                     control_state[key] = bool(saved_control[key])
                     setattr(self.control, key, bool(saved_control[key]))
+        self.last_cycle_at = now_ist.isoformat()
+        self.last_regime = regime.value
+        self.total_cycles_run += 1
         self.ledger.save_state("autonomy_control", control_state)
+        try:
+            dash = self.build_agents_dashboard(quotes=quotes, now_ist=now_ist)
+            self.ledger.save_state("agents_dashboard_snapshot", dash)
+        except Exception:
+            pass
         return {
             "status": "OK",
             "regime": regime.value,
@@ -985,4 +996,152 @@ class AutonomousOrchestrator:
             "daily_loss_locked": self.risk.daily_loss_locked,
             "daily_warning_triggered": self.risk.warning_2400_triggered,
             "active_positions_count": len(self.ledger.get_open_trades()) if self.ledger.check_health() else -1,
+        }
+
+    def build_agents_dashboard(
+        self,
+        quotes: Optional[Dict[str, MarketDataRecord]] = None,
+        now_ist: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Builds an independent per-agent dashboard for all 10 specialist agents."""
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
+        all_trades = self.ledger.get_all_trades() if self.ledger.check_health() else []
+        logs = self.ledger.get_audit_logs(200) if self.ledger.check_health() else []
+
+        # Rejection events from audit logs
+        rejection_actions = {
+            "RISK_REJECTED",
+            "AI_VETO",
+            "SPECIALIST_RISK_AUDITOR_BLOCK",
+            "SPECIALIST_DISAGREEMENT_BLOCK",
+            "OPTIONS_EXECUTION_BLOCKED",
+            "AI_PROVIDER_FAILURE_BLOCK",
+        }
+        rejected_events = [
+            {
+                "ts": l.get("ts"),
+                "action": l.get("action"),
+                "symbol": (l.get("details") or {}).get("symbol", ""),
+                "reason": (l.get("details") or {}).get("reason")
+                or (l.get("details") or {}).get("reasoning")
+                or str((l.get("details") or {}).get("conflicts") or l.get("action")),
+            }
+            for l in logs
+            if l.get("action") in rejection_actions
+        ][:15]
+
+        # Portfolio metrics shared / attributed by domain
+        open_trades = [t for t in all_trades if t.get("status") == "OPEN"]
+        closed_trades = [t for t in all_trades if t.get("status") != "OPEN"]
+        total_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in closed_trades), 2)
+        total_unrealized = 0.0
+        for t in open_trades:
+            q = (quotes or {}).get(t["symbol"])
+            if q and q.ltp > 0:
+                diff = (q.ltp - float(t["entry_price"])) if t["side"] == "BUY" else (float(t["entry_price"]) - q.ltp)
+                total_unrealized += diff * int(t["quantity"])
+        total_unrealized = round(total_unrealized, 2)
+        wins = sum(1 for t in closed_trades if float(t.get("net_pnl") or 0.0) > 0)
+        overall_win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
+
+        strategy_scopes = {
+            "technical_analysis": "Multi-timeframe EMA/RSI/MACD/VWAP/ATR & price structure",
+            "options_intelligence": "Option chain PCR, IV skew, OI buildup, Max Pain & Greeks",
+            "order_flow": "Bid/Ask depth imbalance, spread & volume surge absorption",
+            "institutional_intelligence": "FII/DII net cash/derivatives institutional flows",
+            "macro_intelligence": "India VIX regime, global cues & rate/macro volatility",
+            "news_sentiment": "Live NSE/corporate announcements & event risk",
+            "market_regime": "TRENDING / RANGE_BOUND / HIGH_VOLATILITY regime classifier",
+            "strategy_selection": "Strategy-to-regime fit & R:R gatekeeper",
+            "independent_risk_auditor": "Immutable ₹3,000 intraday/options & ₹3,000 swing auditor",
+            "trade_review": "7-dimension post-trade loss/mistake & expectancy reviewer",
+        }
+
+        agents_out: List[Dict[str, Any]] = []
+        for agent in self.specialist_orchestrator.agents:
+            aid = agent.agent_id
+            cb = getattr(agent, "circuit_breaker", None)
+            is_open = bool(cb and cb.is_open(now))
+            failures = getattr(cb, "failures", 0) if cb else 0
+
+            # Collect latest signals for this agent across evaluated symbols
+            signals: List[Dict[str, Any]] = []
+            for sym, pkt in list(self.last_specialist_packets.items())[-10:]:
+                for rep in pkt.get("reports", []):
+                    if rep.get("agent_id") == aid:
+                        signals.append({
+                            "symbol": sym,
+                            "direction": rep.get("direction", "NEUTRAL"),
+                            "confidence": rep.get("confidence", 0),
+                            "status": rep.get("status", "UNKNOWN"),
+                            "data_status": rep.get("data_status", "UNAVAILABLE"),
+                            "evidence": (rep.get("supporting_evidence") or [])[:2],
+                            "risk_notes": (rep.get("risk_observations") or [])[:2],
+                        })
+
+            # Domain-specific position/trade filtering
+            if aid == "options_intelligence":
+                dom_open = [t for t in open_trades if t.get("asset_type") == "OPTIONS"]
+                dom_closed = [t for t in closed_trades if t.get("asset_type") == "OPTIONS"]
+            else:
+                dom_open = open_trades
+                dom_closed = closed_trades
+
+            dom_wins = sum(1 for t in dom_closed if float(t.get("net_pnl") or 0.0) > 0)
+            dom_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in dom_closed), 2)
+            dom_win_rate = round((dom_wins / len(dom_closed)) * 100.0, 1) if dom_closed else overall_win_rate
+
+            # Agent-specific rejections
+            if aid == "independent_risk_auditor":
+                agent_rejects = [r for r in rejected_events if "RISK" in r["action"] or "OPTIONS" in r["action"]][:5]
+            elif aid == "strategy_selection":
+                agent_rejects = [r for r in rejected_events if "DISAGREEMENT" in r["action"] or "VETO" in r["action"]][:5]
+            else:
+                agent_rejects = rejected_events[:3]
+
+            err_logs = [
+                {"ts": l.get("ts"), "action": l.get("action"), "detail": l.get("details")}
+                for l in logs
+                if "ERROR" in str(l.get("action", "")) or "FAIL" in str(l.get("action", ""))
+            ][:5]
+
+            if self.control.emergency_pause or not self.control.master_autonomous_mode:
+                status = "PAUSED"
+            elif is_open:
+                status = "DEGRADED"
+            elif self.last_cycle_at or signals:
+                status = "ONLINE"
+            else:
+                status = "IDLE"
+
+            agents_out.append({
+                "agent_id": aid,
+                "agent_name": agent.agent_name,
+                "strategy_scope": strategy_scopes.get(aid, "Autonomous specialist"),
+                "status": status,
+                "last_heartbeat": self.last_cycle_at or now.isoformat(),
+                "last_analysis_at": self.last_cycle_at,
+                "cycles_run": self.total_cycles_run,
+                "current_strategy": strategy_scopes.get(aid, "Autonomous specialist"),
+                "current_market_regime": self.last_regime,
+                "latest_signals": signals[:5],
+                "rejected_trades": agent_rejects,
+                "active_positions_count": len(dom_open),
+                "closed_trades": len(dom_closed),
+                "realized_pnl": dom_realized,
+                "unrealized_pnl": total_unrealized,
+                "win_rate": dom_win_rate,
+                "circuit_breaker_failures": failures,
+                "error_logs": err_logs,
+            })
+
+        return {
+            "generated_at": now.isoformat(),
+            "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
+            "total_agents": len(agents_out),
+            "online_agents": sum(1 for a in agents_out if a["status"] == "ONLINE"),
+            "degraded_agents": sum(1 for a in agents_out if a["status"] == "DEGRADED"),
+            "total_cycles_run": self.total_cycles_run,
+            "current_regime": self.last_regime,
+            "agents": agents_out,
         }

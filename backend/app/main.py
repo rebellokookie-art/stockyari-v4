@@ -208,6 +208,10 @@ def health_system():
 def health():
     broker_status = _failover.get_status()
     heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    agents_snap = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
+    if not isinstance(agents_snap, dict):
+        agents_snap = _orchestrator.build_agents_dashboard()
+    hb_details = (heartbeat or {}).get("details") or {}
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -220,6 +224,14 @@ def health():
         "daily_warning_threshold": RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD,
         "swing_per_trade_risk_limit": RISK_POLICY.SWING_MAX_RISK_PER_TRADE,
         "worker_heartbeat": heartbeat,
+        "last_market_data_update": hb_details.get("last_market_data_update"),
+        "agent_health": {
+            "total_agents": agents_snap.get("total_agents", 10),
+            "online_agents": agents_snap.get("online_agents", 0),
+            "degraded_agents": agents_snap.get("degraded_agents", 0),
+            "current_regime": agents_snap.get("current_regime", "UNKNOWN"),
+        },
+        "latest_error": broker_status.get("last_error") or None,
     }
 
 
@@ -371,13 +383,35 @@ def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
                 OptionLeg(symbol=sym, strike=atm["strike"], option_type="CE", side=Side.BUY, premium=atm_prem, lots=1, lot_size=lot_sz),
                 OptionLeg(symbol=sym, strike=otm["strike"], option_type="CE", side=Side.SELL, premium=otm_prem, lots=1, lot_size=lot_sz),
             ])
+    expiries = sorted({str(r.get("expiry")) for r in chain if r.get("expiry")})
+    if raw.get("expiry") and raw.get("expiry") not in expiries:
+        expiries.insert(0, str(raw.get("expiry")))
+    payoff_curve = []
+    if atm and lot_sz and len(chain) >= 2:
+        atm_idx = chain.index(atm)
+        otm = chain[atm_idx + 1] if atm_idx + 1 < len(chain) else None
+        atm_prem = float(atm.get("ce_ltp") or 0.0)
+        otm_prem = float(otm.get("ce_ltp") or 0.0) if otm else 0.0
+        if atm_prem > 0 and otm is not None and otm_prem >= 0:
+            low_s = min(float(atm["strike"]), float(otm["strike"])) - 300
+            high_s = max(float(atm["strike"]), float(otm["strike"])) + 300
+            step = max(50.0, (high_s - low_s) / 12.0)
+            px = low_s
+            while px <= high_s + 1e-6:
+                long_val = max(0.0, px - float(atm["strike"])) - atm_prem
+                short_val = otm_prem - max(0.0, px - float(otm["strike"]))
+                payoff_curve.append({"spot": round(px, 0), "pnl": round((long_val + short_val) * lot_sz, 2)})
+                px += step
     return {
         **raw,
+        "spot": spot,
+        "expiries": expiries,
         "lot_size": lot_sz,
         "is_demo_sample": raw.get("data_status") == "DEMO_SAMPLE",
         "analytics": analytics,
         "atm_ce_greeks": greeks,
         "sample_spread_payoff": payoff,
+        "payoff_curve": payoff_curve,
     }
 
 
@@ -915,6 +949,15 @@ def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Option
         "count": len(contracts),
         "contracts": [_format_instrument_for_ui(c) for c in contracts],
     }
+
+
+@app.get("/api/agents/dashboard", dependencies=[Depends(verify_api_key)])
+def agents_dashboard():
+    persisted = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
+    if isinstance(persisted, dict) and persisted.get("agents"):
+        return persisted
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    return _orchestrator.build_agents_dashboard(quotes=quotes)
 
 
 @app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
