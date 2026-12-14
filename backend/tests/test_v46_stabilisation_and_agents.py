@@ -128,6 +128,7 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         )
         self.assertEqual(bad_res["status"], "FAILED")
         self.assertIsNotNone(im.get_instrument("RELIANCE", exchange="NSE"))
+        self.assertEqual(im.get_stats()["last_sync"]["status"], "FAILED")
 
     def test_04_upstox_exact_symbol_match_prevents_mm_mmfin_collision(self):
         up = UpstoxMarketDataProvider(access_token="dummy")
