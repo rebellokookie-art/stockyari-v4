@@ -1273,16 +1273,33 @@ export default function App() {
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <input className="input" value={cfgUrl} onChange={(e) => setCfgUrl(e.target.value)} placeholder="API Base URL (blank = same origin)" />
                 <input className="input" type="password" value={cfgKey} onChange={(e) => setCfgKey(e.target.value)} placeholder="X-Stockyari-API-Key" />
-                <button
-                  className="btn btn-secondary"
-                  onClick={() => {
-                    saveApiConfig(cfgUrl, cfgKey);
-                    notify("API settings saved to localStorage");
-                    refreshAll();
-                  }}
-                >
-                  Save API Config
-                </button>
+                <div className="grid-2">
+                  <button
+                    className="btn btn-secondary"
+                    onClick={() => {
+                      saveApiConfig(cfgUrl, cfgKey);
+                      notify("API settings saved on this device");
+                      refreshAll();
+                    }}
+                  >
+                    Save API Config
+                  </button>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      saveApiConfig(cfgUrl, cfgKey);
+                      try {
+                        const result = await apiFetch<HealthStatus>("/api/health");
+                        setHealth(result);
+                        notify(`Backend connected · ${result.version} · ${result.execution_mode}`);
+                      } catch (e: any) {
+                        notify(`Backend connection failed: ${e.message}`);
+                      }
+                    }}
+                  >
+                    Test Connection
+                  </button>
+                </div>
                 <div className="kpi-box" style={{ fontSize: 12 }}>
                   DB Healthy: {String(health?.db_healthy ?? false)} · Worker: {health?.worker_heartbeat?.status || "NOT_STARTED"} · WS: {wsConnected ? "CONNECTED" : "DISCONNECTED"}
                 </div>
