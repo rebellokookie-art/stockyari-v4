@@ -145,7 +145,10 @@ class TestDynamicInstrumentMasterAndScanner(unittest.TestCase):
             {"exchange": "NSE", "exchange_segment": "nse_cm", "instrument_type": "EQUITY", "trading_symbol": "ALPHA", "company_name": "Alpha Ltd", "lot_size": 1, "tick_size": 0.05},
             {"exchange": "NSE", "exchange_segment": "nse_cm", "instrument_type": "EQUITY", "trading_symbol": "NEWIPO", "company_name": "New IPO Ltd", "lot_size": 1, "tick_size": 0.05},
         ]
-        r2 = svc.ingest_segment_records(batch_2, "nse_cm", "KOTAK_NEO_API", now_ist=t2)
+        # This fixture represents a provider-confirmed complete snapshot.
+        r2 = svc.ingest_segment_records(
+            batch_2, "nse_cm", "KOTAK_NEO_API", mark_missing_delisted=True, now_ist=t2
+        )
         self.assertEqual(r2["newly_listed"], 1)
         self.assertEqual(r2["delisted"], 1)
 
