@@ -11,6 +11,7 @@ Strictly causal bar-by-bar simulation:
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from dataclasses import dataclass, field, asdict
 from typing import Any, Dict, List, Optional
 
@@ -123,7 +124,18 @@ class BacktestEngine:
             if min(o, h, l, c) > 0:
                 out.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
         if out and all(c["ts"] for c in out):
-            out.sort(key=lambda c: c["ts"])
+            def timestamp_key(candle: Dict[str, Any]) -> datetime:
+                raw_ts = candle["ts"]
+                try:
+                    parsed = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Unsupported OHLCV timestamp {raw_ts!r}; use ISO-8601.") from exc
+                # Normalize offsets before sorting; naive timestamps are treated as UTC.
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.astimezone(timezone.utc)
+
+            out.sort(key=timestamp_key)
         return out
 
     def run(
@@ -135,7 +147,12 @@ class BacktestEngine:
         validation_mode: str = "SYNTHETIC_TEST_ONLY",
     ) -> BacktestResult:
         if len(candles) <= warmup_bars + 2:
-            return BacktestResult(symbol, len(candles), 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            result = BacktestResult(symbol, len(candles), 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            result.validation_mode = validation_mode
+            result.dataset_start = str(candles[0].get("ts") or "") if candles else ""
+            result.dataset_end = str(candles[-1].get("ts") or "") if candles else ""
+            result.limitations.append("Insufficient history: more than warmup_bars + 2 candles are required.")
+            return result
 
         trades: List[BacktestTrade] = []
         i = warmup_bars
@@ -144,7 +161,10 @@ class BacktestEngine:
             closes = [float(c["close"]) for c in hist]
             highs = [float(c["high"]) for c in hist]
             lows = [float(c["low"]) for c in hist]
-            vols = [int(c.get("volume") or 1000) for c in hist]
+            vols = [
+                int(c.get("volume") if c.get("volume") is not None else (1000 if validation_mode == "SYNTHETIC_TEST_ONLY" else 0))
+                for c in hist
+            ]
 
             ltp = closes[-1]
             atr_v = max(0.5, atr(highs, lows, closes))
@@ -313,7 +333,14 @@ class BacktestEngine:
             trades=[asdict(t) for t in trades],
         )
 
-    def run_walk_forward(self, symbol: str, candles: List[Dict[str, Any]], folds: int = 3, warmup_bars: int = 30) -> WalkForwardReport:
+    def run_walk_forward(
+        self,
+        symbol: str,
+        candles: List[Dict[str, Any]],
+        folds: int = 3,
+        warmup_bars: int = 30,
+        validation_mode: str = "SYNTHETIC_TEST_ONLY",
+    ) -> WalkForwardReport:
         """Evaluates unseen out-of-sample folds sequentially without look-ahead bias."""
         n = len(candles)
         folds = min(max(1, int(folds)), 10)
@@ -330,7 +357,12 @@ class BacktestEngine:
             end = n if f_idx == folds - 1 else min(n, warmup_bars + (f_idx + 1) * fold_size)
             if end - start <= warmup_bars + 2:
                 break
-            res = self.run(symbol, candles[start:end], warmup_bars=warmup_bars)
+            res = self.run(
+                symbol,
+                candles[start:end],
+                warmup_bars=warmup_bars,
+                validation_mode=validation_mode,
+            )
             fold_results.append({
                 "fold": f_idx + 1,
                 "bars": end - start,
