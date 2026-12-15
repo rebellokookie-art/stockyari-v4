@@ -41,13 +41,19 @@ interface AgentDashboardItem {
   agent_id: string;
   agent_name: string;
   strategy_scope: string;
+  watchlist?: string[];
   status: string;
   last_heartbeat?: string | null;
   last_analysis_at?: string | null;
   cycles_run: number;
   current_strategy: string;
   current_market_regime: string;
+  allocated_capital?: number;
+  available_capital?: number;
+  open_exposure?: number;
+  equity?: number;
   latest_signals: Array<{ symbol: string; direction: string; confidence: number; status: string; data_status: string; evidence: string[] }>;
+  decision_logs?: Array<{ ts?: string; symbol: string; action: string; reason: string }>;
   rejected_trades: Array<{ ts?: string; action: string; symbol: string; reason: string }>;
   active_positions_count: number;
   closed_trades: number;
@@ -113,6 +119,32 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
       setDashboard(data);
     } catch {
       // handled by parent connection banner
+    }
+  };
+
+  const runSingleAgentCycle = async (agentId: string) => {
+    setBusy(true);
+    setErr("");
+    try {
+      await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/run-cycle`, { method: "POST" });
+      await loadDashboard();
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "Agent cycle failed");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runAllAgentCycles = async () => {
+    setBusy(true);
+    setErr("");
+    try {
+      const res = await apiFetch<{ dashboard: AgentsDashboardResponse }>("/api/agents/run-all-cycles", { method: "POST" });
+      if (res.dashboard) setDashboard(res.dashboard);
+    } catch (e: unknown) {
+      setErr(e instanceof Error ? e.message : "All-agent cycle failed");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -293,9 +325,12 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
 
       {showRoster && dashboard && (
         <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-          <div className="row" style={{ marginBottom: 8 }}>
-            <strong>10 Autonomous Specialist Agents ({dashboard.online_agents}/{dashboard.total_agents} Online)</strong>
-            <button className="btn btn-secondary btn-sm" onClick={loadDashboard}>Refresh Agents</button>
+          <div className="row" style={{ marginBottom: 8, gap: 8, flexWrap: "wrap" }}>
+            <strong>10 Independent AI Trading Agents ({dashboard.online_agents}/{dashboard.total_agents} Online)</strong>
+            <div className="row" style={{ gap: 6 }}>
+              <button className="btn btn-primary btn-sm" onClick={runAllAgentCycles} disabled={busy}>Run All 10 Cycles</button>
+              <button className="btn btn-secondary btn-sm" onClick={loadDashboard} disabled={busy}>Refresh</button>
+            </div>
           </div>
           <div className="grid-2">
             {dashboard.agents.map((ag) => {
@@ -315,14 +350,36 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                     <span>Win: <strong>{ag.win_rate}%</strong></span>
                   </div>
                   <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                    <span>Cap: <strong>₹{(ag.allocated_capital ?? 10000).toLocaleString("en-IN")}</strong></span>
+                    <span>Avail: <strong>₹{(ag.available_capital ?? 10000).toLocaleString("en-IN")}</strong></span>
                     <span>Open: {ag.active_positions_count}</span>
+                  </div>
+                  <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                    <span>Closed: {ag.closed_trades}</span>
                     <span className={ag.realized_pnl >= 0 ? "text-green" : "text-red"}>Realized: ₹{ag.realized_pnl.toFixed(0)}</span>
                     <span className={ag.unrealized_pnl >= 0 ? "text-green" : "text-red"}>MTM: ₹{ag.unrealized_pnl.toFixed(0)}</span>
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      style={{ padding: "2px 6px", fontSize: 10 }}
+                      disabled={busy}
+                      onClick={(e) => { e.stopPropagation(); runSingleAgentCycle(ag.agent_id); }}
+                    >
+                      Run Cycle
+                    </button>
                   </div>
                   {isOpen && (
                     <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 11 }}>
+                      <div>Watchlist: {(ag.watchlist || []).join(", ") || "--"}</div>
                       <div>Last Heartbeat: {ag.last_heartbeat || "--"}</div>
                       <div>Last Analysis: {ag.last_analysis_at || "Awaiting cycle"}</div>
+                      {ag.decision_logs && ag.decision_logs.length > 0 && (
+                        <div style={{ marginTop: 4 }}>
+                          <strong>Decision Log:</strong>
+                          {ag.decision_logs.slice(0, 3).map((dl, i) => (
+                            <div key={i}>• [{dl.action}] {dl.symbol}: {dl.reason}</div>
+                          ))}
+                        </div>
+                      )}
                       {ag.latest_signals.length > 0 && (
                         <div style={{ marginTop: 4 }}>
                           <strong>Latest Signals:</strong>

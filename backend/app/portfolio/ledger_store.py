@@ -263,6 +263,18 @@ class PersistentLedgerStore:
                     row.updated_at = now_str
                 session.commit()
 
+    def reset_demo_trades(self) -> int:
+        """Clear all simulated trades and daily risk lock states for a fresh demo account."""
+        if not self.db_available:
+            raise RuntimeError("Database unavailable.")
+        with self._lock:
+            with self.SessionLocal() as session:
+                cleared = session.query(TradeModel).delete()
+                session.query(RiskStateModel).delete()
+                session.query(AgentStateModel).filter(AgentStateModel.key.like("loss_lock:%")).delete(synchronize_session=False)
+                session.commit()
+                return int(cleared or 0)
+
     def load_state(self, key: str) -> Optional[Dict[str, Any]]:
         if not self.db_available:
             raise RuntimeError("Database unavailable.")

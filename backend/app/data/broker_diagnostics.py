@@ -33,6 +33,7 @@ def run_broker_diagnostics(failover: MarketDataFailoverManager, attempt_kotak_lo
         and os.getenv("KOTAK_UCC", "").strip()
         and os.getenv("KOTAK_MPIN", "").strip()
     )
+    kotak_consumer_only_ready = bool(kotak.consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "").strip())
     kotak_totp_ready = bool(os.getenv("KOTAK_TOTP_SECRET", "").strip())
 
     if attempt_kotak_login and not kotak.is_healthy() and kotak_env_ready and kotak_totp_ready:
@@ -40,7 +41,7 @@ def run_broker_diagnostics(failover: MarketDataFailoverManager, attempt_kotak_lo
         _login_kotak_from_environment(kotak, force=False)
 
     kotak_quotes: Dict[str, Any] = {}
-    if kotak.is_healthy():
+    if kotak.is_healthy() or (hasattr(kotak, "_ensure_rest_client") and kotak._ensure_rest_client()):
         for sym in ("NIFTY", "RELIANCE"):
             q = kotak.get_quote(sym)
             kotak_quotes[sym] = {
@@ -94,8 +95,11 @@ def run_broker_diagnostics(failover: MarketDataFailoverManager, attempt_kotak_lo
         "kotak_neo": {
             "role": "PRIMARY",
             "configured": kotak_env_ready,
+            "consumer_key_configured": kotak_consumer_only_ready,
             "totp_secret_configured": kotak_totp_ready,
             "session_active": kotak.session_active,
+            "rest_ready": getattr(kotak, "rest_ready", False),
+            "ws_ready": kotak.is_ws_ready() if hasattr(kotak, "is_ws_ready") else kotak.session_active,
             "healthy": kotak.is_healthy(),
             "last_login_at": kotak.last_login_at,
             "last_error": kotak.last_error,

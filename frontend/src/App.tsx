@@ -87,6 +87,15 @@ export default function App() {
 
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [analytics, setAnalytics] = useState<PortfolioAnalytics | null>(null);
+  const [demoAccount, setDemoAccount] = useState<{
+    starting_capital: number;
+    available_cash: number;
+    open_exposure: number;
+    equity: number;
+    return_pct: number;
+    reset_count: number;
+  } | null>(null);
+  const [demoCapInput, setDemoCapInput] = useState("100000");
   const [selectedTradeDetail, setSelectedTradeDetail] = useState<TradeDetail | null>(null);
   const [loadingTradeDetail, setLoadingTradeDetail] = useState<boolean>(false);
   const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
@@ -145,6 +154,10 @@ export default function App() {
       setQuotes(q.quotes);
       setSetups(s.setups);
       setAnalytics(p);
+      apiFetch<any>("/api/demo-account").then((da) => {
+        setDemoAccount(da);
+        if (da?.starting_capital) setDemoCapInput(String(da.starting_capital));
+      }).catch(() => {});
       setTrades(t.trades);
       setAutonomy(a);
       setLatestError(h.latest_error || "");
@@ -424,6 +437,57 @@ export default function App() {
       refreshAll();
     } catch (e: any) {
       notify(e.message);
+    }
+  }
+
+  async function partialCloseTrade(orderId: string, qty: number) {
+    const exitQty = Math.max(1, Math.floor(qty / 2));
+    try {
+      await apiFetch(`/api/paper/partial-close/${orderId}`, {
+        method: "POST",
+        body: JSON.stringify({ exit_qty: exitQty, reason: "PARTIAL_EXIT" }),
+      });
+      notify(`Partially exited ${exitQty} qty of ${orderId}`);
+      await refreshAll();
+    } catch (e: any) {
+      notify(e.message || "Partial close failed");
+    }
+  }
+
+  async function updateDemoCapital() {
+    const cap = Number(demoCapInput);
+    if (!Number.isFinite(cap) || cap < 1000) {
+      notify("Demo capital must be at least ₹1,000");
+      return;
+    }
+    try {
+      const res = await apiFetch<{ demo_account: any }>("/api/demo-account/config", {
+        method: "PUT",
+        body: JSON.stringify({ starting_capital: cap }),
+      });
+      setDemoAccount(res.demo_account);
+      notify(`Demo capital updated to ₹${cap.toLocaleString("en-IN")}`);
+      await refreshAll();
+    } catch (e: any) {
+      notify(e.message || "Failed to update demo capital");
+    }
+  }
+
+  async function resetDemoAccount() {
+    if (!window.confirm("Reset demo account? This clears active demo positions/trades and logs an audit entry.")) {
+      return;
+    }
+    const cap = Number(demoCapInput) || 100000;
+    try {
+      const res = await apiFetch<{ demo_account: any }>("/api/demo-account/reset", {
+        method: "POST",
+        body: JSON.stringify({ confirm: true, starting_capital: cap }),
+      });
+      setDemoAccount(res.demo_account);
+      notify(`Demo account reset with ₹${cap.toLocaleString("en-IN")} virtual capital.`);
+      await refreshAll();
+    } catch (e: any) {
+      notify(e.message || "Demo account reset failed");
     }
   }
 
@@ -981,6 +1045,44 @@ export default function App() {
 
         {tab === "trades" && analytics && (
           <>
+            {demoAccount && (
+              <div className="card">
+                <div className="card-title">
+                  <span>Demo Account (PAPER_ONLY)</span>
+                  <span className="badge badge-LIVE">Resets: {demoAccount.reset_count}</span>
+                </div>
+                <div className="grid-4" style={{ marginBottom: 10 }}>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Starting Capital</div>
+                    <div className="kpi-val">₹{demoAccount.starting_capital.toLocaleString("en-IN")}</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Available Cash</div>
+                    <div className="kpi-val text-green">₹{demoAccount.available_cash.toLocaleString("en-IN")}</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Open Exposure</div>
+                    <div className="kpi-val">₹{demoAccount.open_exposure.toLocaleString("en-IN")}</div>
+                  </div>
+                  <div className="kpi-box">
+                    <div className="kpi-label">Return %</div>
+                    <div className={`kpi-val ${demoAccount.return_pct >= 0 ? "text-green" : "text-red"}`}>{demoAccount.return_pct}%</div>
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="input"
+                    type="number"
+                    style={{ width: 140 }}
+                    value={demoCapInput}
+                    onChange={(e) => setDemoCapInput(e.target.value)}
+                    placeholder="Virtual Capital"
+                  />
+                  <button className="btn btn-secondary btn-sm" onClick={updateDemoCapital}>Set Capital</button>
+                  <button className="btn btn-danger btn-sm" onClick={resetDemoAccount}>Reset Demo Account</button>
+                </div>
+              </div>
+            )}
             <div className="card">
               <div className="card-title">
                 <span>Daily Risk Budget (Intraday + Options)</span>
@@ -1141,16 +1243,30 @@ export default function App() {
                       <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }} className="tabular">
                         Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · T1 ₹{t.target_price}
                       </div>
-                      <button
-                        className="btn btn-amber btn-sm"
-                        style={{ width: "100%" }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          closeTrade(t.order_id);
-                        }}
-                      >
-                        Close Paper Position
-                      </button>
+                      <div className="row" style={{ gap: 6 }}>
+                        {t.quantity > 1 && (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            style={{ flex: 1 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              partialCloseTrade(t.order_id, t.quantity);
+                            }}
+                          >
+                            Partial Exit ({Math.floor(t.quantity / 2)})
+                          </button>
+                        )}
+                        <button
+                          className="btn btn-amber btn-sm"
+                          style={{ flex: 1 }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closeTrade(t.order_id);
+                          }}
+                        >
+                          Close Position
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>

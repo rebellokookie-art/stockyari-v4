@@ -14,6 +14,7 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.alerts.telegram import TelegramNotifier
+from app.autonomy.independent_agents import IndependentAgentManager
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import RISK_POLICY
 from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, DEFAULT_UNIVERSE, MarketDataFailoverManager
@@ -54,8 +55,16 @@ def _login_kotak_from_environment(provider: Any, force: bool = False, timestamp:
     if provider.is_healthy() and not force:
         return True
     secret = os.getenv("KOTAK_TOTP_SECRET", "").strip()
-    if not secret or not provider.is_configured():
-        logger.warning("Kotak worker session not configured; set KOTAK_CONSUMER_KEY and KOTAK_TOTP_SECRET plus mobile/UCC/MPIN. Backup provider may be used.")
+    if not provider.is_configured():
+        logger.warning("Kotak worker session not configured; set KOTAK_CONSUMER_KEY (and optional TOTP/MPIN for WebSocket). Backup provider may be used.")
+        return False
+    if not secret:
+        if hasattr(provider, "enable_market_data_only"):
+            res = provider.enable_market_data_only()
+            if res.get("ok"):
+                logger.info("Kotak Neo consumer-key-only REST market-data mode enabled (no 2FA required).")
+                return True
+        logger.warning("Kotak TOTP secret missing and consumer-key-only init failed. Backup provider may be used.")
         return False
     try:
         code = _generate_totp_code(secret, timestamp=timestamp)
@@ -375,6 +384,14 @@ def run_single_worker_tick(
         cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
         if priority_exits:
             cycle_res["exits"] = list(dict.fromkeys([*priority_exits, *(cycle_res.get("exits") or [])]))
+        if any_live:
+            try:
+                ind_res = IndependentAgentManager(orchestrator).run_all_independent_cycles(
+                    failover=failover, now_ist=now, allow_new_entries=True
+                )
+                summary["independent_agents_cycles"] = len(ind_res.get("results", {}))
+            except Exception:
+                logger.exception("Independent 10-agent cycle failed.")
         summary["cycle"] = cycle_res
         summary["specialist_packets_evaluated"] = len(orchestrator.last_specialist_packets)
     else:

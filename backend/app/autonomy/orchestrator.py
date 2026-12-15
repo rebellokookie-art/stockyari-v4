@@ -22,6 +22,7 @@ from app.models.schemas import (
 )
 from app.risk.engine import DeterministicRiskEngine
 from app.execution.paper_gateway import PaperExecutionGateway
+from app.portfolio.demo_account import DemoAccountService
 from app.portfolio.ledger_store import PersistentLedgerStore, TradeConflict
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.specialist_agents import AgentInput, StockYariAIOrchestrator, TradeReviewAgent
@@ -60,6 +61,7 @@ class AutonomousOrchestrator:
 
     def __init__(self, ledger: PersistentLedgerStore, notifier: Optional[TelegramNotifier] = None):
         self.ledger = ledger
+        self.demo_account = DemoAccountService(ledger)
         self.notifier = notifier or TelegramNotifier(ledger=ledger)
         if self.notifier.ledger is None:
             self.notifier.ledger = ledger
@@ -347,11 +349,14 @@ class AutonomousOrchestrator:
         if not trade or trade["status"] != "OPEN":
             return None
         pnl = self.portfolio_agent.compute_closed_trade_pnl(trade, exit_price)
+        prior_gross = float(trade.get("gross_pnl") or 0.0)
+        prior_charges = float(trade.get("charges") or 0.0)
+        prior_net = float(trade.get("net_pnl") or 0.0)
         trade.update({
             "exit_price": float(exit_price),
-            "gross_pnl": pnl["gross_pnl"],
-            "charges": pnl["charges"],
-            "net_pnl": pnl["net_pnl"],
+            "gross_pnl": round(prior_gross + pnl["gross_pnl"], 2),
+            "charges": round(prior_charges + pnl["charges"], 2),
+            "net_pnl": round(prior_net + pnl["net_pnl"], 2),
             "status": reason,
             "closed_at": now.isoformat(),
         })
@@ -388,6 +393,80 @@ class AutonomousOrchestrator:
 
         self.ledger.append_audit_log("PAPER_CLOSE", {"order_id": order_id, "symbol": trade["symbol"], "reason": reason, "exit_price": float(exit_price), "net_pnl": pnl["net_pnl"]})
         self.notifier.send_trade_close(trade)
+        return trade
+
+
+    def partial_close_trade_by_id(
+        self,
+        order_id: str,
+        exit_qty: int,
+        exit_price: float,
+        reason: str = "PARTIAL_EXIT",
+        now_ist: Optional[datetime] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Partially close an open paper trade, bank proportional P&L/charges, and scale remaining risk."""
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
+        if exit_qty <= 0 or not math.isfinite(exit_price) or exit_price <= 0:
+            return None
+        trade = self.ledger.get_trade(order_id)
+        if not trade or trade["status"] != "OPEN":
+            return None
+        orig_qty = int(trade["quantity"])
+        if exit_qty >= orig_qty:
+            return self.close_trade_by_id(order_id, exit_price, reason=reason, now_ist=now)
+
+        partial_leg = dict(trade, quantity=exit_qty)
+        pnl = self.portfolio_agent.compute_closed_trade_pnl(partial_leg, exit_price)
+        rem_qty = orig_qty - exit_qty
+        risk_per_unit = float(trade["allocated_risk"]) / max(1, orig_qty)
+        released_risk = round(risk_per_unit * exit_qty, 2)
+        new_alloc_risk = round(max(0.0, float(trade["allocated_risk"]) - released_risk), 2)
+
+        ctx = dict(trade.get("trade_context") or {})
+        partials = list(ctx.get("partial_exits") or [])
+        partials.append({
+            "ts": now.isoformat(),
+            "qty": exit_qty,
+            "exit_price": float(exit_price),
+            "gross_pnl": pnl["gross_pnl"],
+            "charges": pnl["charges"],
+            "net_pnl": pnl["net_pnl"],
+            "reason": reason,
+        })
+        ctx["partial_exits"] = partials
+
+        trade.update({
+            "quantity": rem_qty,
+            "allocated_risk": new_alloc_risk,
+            "gross_pnl": round(float(trade.get("gross_pnl") or 0.0) + pnl["gross_pnl"], 2),
+            "charges": round(float(trade.get("charges") or 0.0) + pnl["charges"], 2),
+            "net_pnl": round(float(trade.get("net_pnl") or 0.0) + pnl["net_pnl"], 2),
+            "trade_context": ctx,
+        })
+        try:
+            self.ledger.save_trade(trade)
+        except TradeConflict:
+            return None
+
+        if order_id in self.gateway.open_positions:
+            self.gateway.open_positions[order_id].quantity = rem_qty
+
+        if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
+            self._refresh_risk_day(now, force=True)
+        else:
+            self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - released_risk)
+
+        self.ledger.append_audit_log(
+            "PAPER_PARTIAL_CLOSE",
+            {
+                "order_id": order_id,
+                "symbol": trade["symbol"],
+                "exit_qty": exit_qty,
+                "remaining_qty": rem_qty,
+                "exit_price": float(exit_price),
+                "net_pnl": pnl["net_pnl"],
+            },
+        )
         return trade
 
     def force_square_off_intraday(self, quotes: Dict[str, MarketDataRecord], now_ist: Optional[datetime] = None) -> List[str]:
@@ -858,10 +937,12 @@ class AutonomousOrchestrator:
         gross_loss = abs(sum(t.get("net_pnl", 0.0) for t in losses))
         profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (round(gross_profit, 2) if gross_profit > 0 else 0.0)
 
+        demo_cfg = self.demo_account.get_config() if self.ledger.check_health() else {"starting_capital": RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL}
+        base_cap = float(demo_cfg.get("starting_capital", RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL))
         return {
             "execution_mode": RISK_POLICY.EXECUTION_MODE,
-            "virtual_capital": RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL,
-            "current_equity": round(RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL + realized_net + unrealized_pnl, 2),
+            "virtual_capital": base_cap,
+            "current_equity": round(base_cap + realized_net + unrealized_pnl, 2),
             "realized_gross_pnl": round(realized_gross, 2),
             "total_charges": round(total_charges, 2),
             "realized_net_pnl": round(realized_net, 2),
@@ -910,7 +991,7 @@ class AutonomousOrchestrator:
 
         # Sort closed trades chronologically for equity curve & max drawdown
         closed_sorted = sorted(closed_trades, key=lambda t: t.get("closed_at") or t.get("opened_at") or "")
-        equity = RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL
+        equity = float(base.get('virtual_capital') or RISK_POLICY.DEFAULT_VIRTUAL_CAPITAL)
         peak = equity
         max_dd = 0.0
         max_dd_pct = 0.0
@@ -1057,47 +1138,56 @@ class AutonomousOrchestrator:
             "trade_review": "7-dimension post-trade loss/mistake & expectancy reviewer",
         }
 
+        from app.autonomy.independent_agents import AGENT_PROFILES
+
+        demo_snap = self.demo_account.reconcile(quotes=quotes)
+        wallets = demo_snap.get("agent_wallets", {})
+
         agents_out: List[Dict[str, Any]] = []
         for agent in self.specialist_orchestrator.agents:
             aid = agent.agent_id
-            cb = getattr(agent, "circuit_breaker", None)
-            is_open = bool(cb and cb.is_open(now))
-            failures = getattr(cb, "failures", 0) if cb else 0
+            profile = AGENT_PROFILES.get(aid)
+            runtime = self.ledger.load_state(f"agent_runtime:{aid}") if self.ledger.check_health() else None
+            runtime = runtime if isinstance(runtime, dict) else {}
+            wallet = wallets.get(aid, {})
 
-            # Collect latest signals for this agent across evaluated symbols
-            signals: List[Dict[str, Any]] = []
-            for sym, pkt in list(self.last_specialist_packets.items())[-10:]:
-                for rep in pkt.get("reports", []):
-                    if rep.get("agent_id") == aid:
-                        signals.append({
-                            "symbol": sym,
-                            "direction": rep.get("direction", "NEUTRAL"),
-                            "confidence": rep.get("confidence", 0),
-                            "status": rep.get("status", "UNKNOWN"),
-                            "data_status": rep.get("data_status", "UNAVAILABLE"),
-                            "evidence": (rep.get("supporting_evidence") or [])[:2],
-                            "risk_notes": (rep.get("risk_observations") or [])[:2],
-                        })
+            cb = getattr(agent, "breaker", None) or getattr(agent, "circuit_breaker", None)
+            is_open = bool(cb and cb.is_open())
+            failures = getattr(cb, "consecutive_failures", 0) if cb else 0
 
-            # Domain-specific position/trade filtering
-            if aid == "options_intelligence":
-                dom_open = [t for t in open_trades if t.get("asset_type") == "OPTIONS"]
-                dom_closed = [t for t in closed_trades if t.get("asset_type") == "OPTIONS"]
-            else:
-                dom_open = open_trades
-                dom_closed = closed_trades
+            # Collect latest signals for this agent (prefer independent runtime signals, fall back to specialist packets)
+            signals: List[Dict[str, Any]] = list(runtime.get("signals") or [])
+            if not signals:
+                for sym, pkt in list(self.last_specialist_packets.items())[-10:]:
+                    for rep in pkt.get("reports", []):
+                        if rep.get("agent_id") == aid:
+                            signals.append({
+                                "symbol": sym,
+                                "direction": rep.get("direction", "NEUTRAL"),
+                                "confidence": rep.get("confidence", 0),
+                                "status": rep.get("status", "UNKNOWN"),
+                                "data_status": rep.get("data_status", "UNAVAILABLE"),
+                                "evidence": (rep.get("supporting_evidence") or [])[:2],
+                                "risk_notes": (rep.get("risk_observations") or [])[:2],
+                            })
 
-            dom_wins = sum(1 for t in dom_closed if float(t.get("net_pnl") or 0.0) > 0)
-            dom_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in dom_closed), 2)
-            dom_win_rate = round((dom_wins / len(dom_closed)) * 100.0, 1) if dom_closed else overall_win_rate
+            # Per-agent isolated positions & trades
+            dom_open = [t for t in open_trades if self.demo_account._trade_agent_id(t) == aid]
+            dom_closed = [t for t in closed_trades if self.demo_account._trade_agent_id(t) == aid]
+            dom_realized = float(wallet.get("realized_pnl") or 0.0)
+            dom_unrealized = float(wallet.get("unrealized_pnl") or 0.0)
+            dom_win_rate = float(wallet.get("win_rate") or 0.0)
 
+            decision_logs = list(runtime.get("decision_logs") or [])
             # Agent-specific rejections
             if aid == "independent_risk_auditor":
                 agent_rejects = [r for r in rejected_events if "RISK" in r["action"] or "OPTIONS" in r["action"]][:5]
-            elif aid == "strategy_selection":
-                agent_rejects = [r for r in rejected_events if "DISAGREEMENT" in r["action"] or "VETO" in r["action"]][:5]
             else:
-                agent_rejects = rejected_events[:3]
+                agent_rejects = [
+                    {"ts": d.get("ts"), "action": d.get("action"), "symbol": d.get("symbol", ""), "reason": d.get("reason", "")}
+                    for d in decision_logs
+                    if "REJECTED" in str(d.get("action", "")) or "BLOCKED" in str(d.get("action", ""))
+                ][:5] or rejected_events[:2]
 
             err_logs = [
                 {"ts": l.get("ts"), "action": l.get("action"), "detail": l.get("details")}
@@ -1105,11 +1195,13 @@ class AutonomousOrchestrator:
                 if "ERROR" in str(l.get("action", "")) or "FAIL" in str(l.get("action", ""))
             ][:5]
 
+            agent_cycles = int(runtime.get("cycles_run") or 0) or self.total_cycles_run
+            last_analysis = runtime.get("last_cycle_at") or self.last_cycle_at
             if self.control.emergency_pause or not self.control.master_autonomous_mode:
                 status = "PAUSED"
             elif is_open:
                 status = "DEGRADED"
-            elif self.last_cycle_at or signals:
+            elif last_analysis or signals:
                 status = "ONLINE"
             else:
                 status = "IDLE"
@@ -1118,18 +1210,24 @@ class AutonomousOrchestrator:
                 "agent_id": aid,
                 "agent_name": agent.agent_name,
                 "strategy_scope": strategy_scopes.get(aid, "Autonomous specialist"),
+                "watchlist": profile.watchlist if profile else [],
                 "status": status,
-                "last_heartbeat": self.last_cycle_at or now.isoformat(),
-                "last_analysis_at": self.last_cycle_at,
-                "cycles_run": self.total_cycles_run,
-                "current_strategy": strategy_scopes.get(aid, "Autonomous specialist"),
-                "current_market_regime": self.last_regime,
+                "last_heartbeat": last_analysis or now.isoformat(),
+                "last_analysis_at": last_analysis,
+                "cycles_run": agent_cycles,
+                "current_strategy": profile.strategy_scope if profile else strategy_scopes.get(aid, "Autonomous specialist"),
+                "current_market_regime": runtime.get("last_regime") or self.last_regime,
+                "allocated_capital": float(wallet.get("allocated_capital") or 0.0),
+                "available_capital": float(wallet.get("available_capital") or 0.0),
+                "open_exposure": float(wallet.get("open_exposure") or 0.0),
+                "equity": float(wallet.get("equity") or 0.0),
                 "latest_signals": signals[:5],
+                "decision_logs": decision_logs[:8],
                 "rejected_trades": agent_rejects,
                 "active_positions_count": len(dom_open),
                 "closed_trades": len(dom_closed),
                 "realized_pnl": dom_realized,
-                "unrealized_pnl": total_unrealized,
+                "unrealized_pnl": dom_unrealized,
                 "win_rate": dom_win_rate,
                 "circuit_breaker_failures": failures,
                 "error_logs": err_logs,
