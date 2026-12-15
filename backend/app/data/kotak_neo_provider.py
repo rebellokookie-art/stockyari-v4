@@ -447,12 +447,13 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             or row.get("timestamp")
         )
         exch_ts, has_valid_ts = _parse_exchange_ts_with_status(raw_ts, now)
-        if raw_ts is not None and not has_valid_ts and str(raw_ts).strip() == "0":
-            # SDK 3.0.14 normalizes never-updated F&O timestamps to "0"; mark as delayed.
+        if not has_valid_ts or (exch_ts - now).total_seconds() > 5.0:
+            # Missing, zero, unparseable, or future timestamps must NEVER be labelled LIVE.
             exch_ts = now - timedelta(seconds=60)
-
-        delay_s = max(0.0, (now - exch_ts).total_seconds())
-        status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+            status = DataStatus.DELAYED
+        else:
+            delay_s = max(0.0, (now - exch_ts).total_seconds())
+            status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
 
         raw_pct = row.get("per_change") if row.get("per_change") is not None else row.get("percentage_change")
         change_pct = _safe_float(raw_pct) if raw_pct is not None else None
@@ -1021,14 +1022,20 @@ class KotakSFeedClient:
         sym = self._token_to_symbol.get(f"{seg}|{tok}") or self._token_to_symbol.get(tok)
         if not sym:
             return None
-        exch_ts, _ = _parse_exchange_ts_with_status(ts_raw, now)
+        exch_ts, has_valid_ts = _parse_exchange_ts_with_status(ts_raw, now)
+        if not has_valid_ts or (exch_ts - now).total_seconds() > 5.0:
+            exch_ts = now - timedelta(seconds=60)
+            ws_status = DataStatus.DELAYED
+        else:
+            delay_s = max(0.0, (now - exch_ts).total_seconds())
+            ws_status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
         rec = MarketDataRecord(
             symbol=sym,
             ltp=ltp,
             source=self.provider.provider_name(),
             exchange_timestamp=exch_ts,
             received_timestamp=now,
-            status=DataStatus.LIVE,
+            status=ws_status,
             bid=bid,
             ask=ask,
             volume=vol,
@@ -1043,26 +1050,24 @@ class KotakSFeedClient:
         symbols: List[str],
         on_tick: Optional[Callable[[MarketDataRecord], Any]] = None,
     ) -> None:
-        """Connect to SFeedWebSocket, subscribe to symbols, and auto-reconnect on drop."""
+        """Connect to SFeedWebSocket, subscribe to symbols, and enforce bounded reconnection."""
         tokens = self._build_ws_tokens(symbols)
         if not tokens:
             return
         self._running = True
+        self._stream_task = asyncio.current_task()
         attempt = 0
         while self._running and attempt <= self.max_reconnect_attempts:
-            ws = self.provider.create_websocket_feed(
-                reconnect_delay=self.reconnect_delay,
-                max_reconnect_attempts=self.max_reconnect_attempts,
-            )
+            ws = self.provider.create_websocket_feed()
             if ws is None:
                 self.last_error = "Kotak SFeedWebSocket unavailable (2FA session inactive)."
+                self._running = False
                 return
             self._ws = ws
             try:
                 async with ws as stream:
                     self.connected = True
                     await stream.subscribe_scrips(tokens)
-                    attempt = 0
                     async for msg in stream:
                         if not self._running:
                             break
@@ -1071,16 +1076,45 @@ class KotakSFeedClient:
                             res = on_tick(rec)
                             if inspect.isawaitable(res):
                                 await res
+                # Clean exit from stream (e.g. stop() called or server closed cleanly)
+                if not self._running:
+                    break
+                attempt += 1
+                self.reconnect_count += 1
+                if attempt > self.max_reconnect_attempts:
+                    break
+                await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+            except asyncio.CancelledError:
+                self._running = False
+                self.connected = False
+                raise
             except Exception as exc:
                 self.connected = False
                 self.last_error = f"SFeedWebSocket disconnected ({type(exc).__name__})"
+                if not self._running:
+                    break
                 attempt += 1
+                if attempt > self.max_reconnect_attempts:
+                    break
                 self.reconnect_count += 1
-                if self._running and attempt <= self.max_reconnect_attempts:
-                    await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
             finally:
                 self.connected = False
                 self._ws = None
+        self._running = False
+        self._stream_task = None
 
     def stop(self) -> None:
         self._running = False
+        self.connected = False
+        ws = self._ws
+        if ws is not None:
+            close_fn = getattr(ws, "close", None) or getattr(ws, "disconnect", None)
+            if callable(close_fn):
+                try:
+                    res = close_fn()
+                    if inspect.isawaitable(res):
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(res)
+                except RuntimeError:
+                    pass

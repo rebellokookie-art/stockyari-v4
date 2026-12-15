@@ -36,7 +36,7 @@ class FakeNeoClient:
     def quotes(self, instrument_tokens=None, quote_type="all"):
         if self.should_fail_quotes:
             raise RuntimeError("Kotak API 503")
-        return {"data": [{"ltp": 1315.5, "best_bid_price": 1315.0, "best_ask_price": 1316.0, "volume": 50000}]}
+        return {"data": [{"ltp": 1315.5, "best_bid_price": 1315.0, "best_ask_price": 1316.0, "volume": 50000, "lstup_time": str(int(datetime.now(IST).timestamp()))}]}
 
     def place_order(self, *args, **kwargs):
         self.place_order_called = True

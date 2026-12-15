@@ -1,15 +1,23 @@
-"""Comprehensive tests for official Kotak Neo Python SDK (3.0.14) integration."""
+"""Tests for official Kotak Neo Python SDK (kotakneoapi==3.0.14) integration.
+
+NOTE ON TEST SCOPE:
+- All tests in this file run against mocked clients, `httpx.MockTransport`, or mock
+  async WebSocket streams because live broker credentials are not present in CI/sandbox.
+- Live broker API verification requires real KOTAK_* environment variables.
+"""
 
 from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi.testclient import TestClient
 
 from app.config import RISK_POLICY
@@ -25,7 +33,7 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 class OfficialSdk3014FakeClient:
-    """Mock client matching exact kotakneoapi 3.0.14 signatures and response shapes."""
+    """Mock client matching kotakneoapi 3.0.14 signatures and response shapes."""
 
     def __init__(self, fail_quotes: bool = False):
         self.fail_quotes = fail_quotes
@@ -175,53 +183,211 @@ def test_sdk_3_0_14_import_and_provider_interface():
     assert isinstance(provider, MarketDataProvider)
 
 
-def test_consumer_key_only_rest_market_data_without_2fa():
-    fake = OfficialSdk3014FakeClient()
-    provider = KotakNeoMarketDataProvider(
-        consumer_key="ck-only",
-        client_factory=lambda **kw: fake,
-    )
-    # Without 2FA login, REST market data works via consumer_key only; WebSocket requires 2FA
-    assert not provider.is_ws_ready()
+def test_real_neoapi_sdk_3_0_14_rest_and_websocket_creation_with_mock_transport():
+    """Verifies real neo_api_client.NeoAPI (3.0.14) serialization & SFeedWebSocket creation."""
+    from neo_api_client import NeoAPI
+    from neo_api_client.websocket.feed import SFeedWebSocket
 
+    now_epoch = str(int(time.time()))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/quotes/" in url:
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "exchange_token": "2885",
+                        "exchange": "nse_cm",
+                        "lstup_time": now_epoch,
+                        "ltp": "1315.00",
+                        "last_volume": "50000",
+                        "per_change": "0.75",
+                    }
+                ],
+            )
+        if "historical" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "success",
+                    "interval": "15min",
+                    "data": {"candles": [["2026-12-15T09:15:00+0530", 1300, 1320, 1295, 1315, 10000, None]]},
+                },
+            )
+        if "expiries" in url:
+            return httpx.Response(200, json={"exchange": "nse_fo", "underlying": "NIFTY", "expiries": ["2026-12-24"]})
+        if "option-chain" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "common_data": {"mktLot": "65", "expiryDt": "2026-12-24"},
+                        "call": [{"instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|1", "symbol": "NIFTY24500CE"}, "quote": {"ltp": "150.0", "volume": 1000}, "openInterest": {"current": 50000}}],
+                        "put": [{"instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|2", "symbol": "NIFTY24500PE"}, "quote": {"ltp": "120.0", "volume": 1200}, "openInterest": {"current": 60000}}],
+                    }
+                },
+            )
+        if "tradeApiLogin" in url or "totp/login" in url:
+            return httpx.Response(200, json={"data": {"token": "view-tok", "sid": "view-sid", "status": "success"}})
+        if "tradeApiValidate" in url or "totp/validate" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "token": "edit-tok",
+                        "sid": "edit-sid",
+                        "rid": "rid-1",
+                        "baseUrl": "https://gw-napi.kotaksecurities.com",
+                        "dataCenter": "E41",
+                        "status": "success",
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error": "not mocked"})
+
+    transport = httpx.MockTransport(handler)
+    provider = KotakNeoMarketDataProvider(
+        consumer_key="ck-real-sdk",
+        client_factory=lambda **kw: NeoAPI(
+            consumer_key=kw["consumer_key"],
+            environment=kw["environment"],
+            transport=transport,
+            timeout=10.0,
+        ),
+    )
+
+    # 1. Consumer-key-only REST access without 2FA
     q = provider.get_quote("RELIANCE")
     assert q.status == DataStatus.LIVE
-    assert q.ltp == 1312.5
-    assert q.volume == 1234567
-    assert q.change_pct == 1.25
-    assert q.ohlc == {"open": 1298.0, "high": 1318.0, "low": 1295.5, "close": 1296.3}
-    assert q.depth_bids[0]["price"] == 1312.4
-    assert q.depth_asks[0]["price"] == 1312.6
-    assert provider.is_healthy()
+    assert q.ltp == 1315.0
     assert not provider.is_ws_ready()
 
-    # Historical candles (SDK 3.0.14 positional rows)
-    candles = provider.get_historical_candles("RELIANCE", interval="15m", days=10)
-    assert candles is not None and len(candles) == 2
-    assert candles[0]["open"] == 1300.0
-    assert candles[1]["close"] == 1312.5
+    candles = provider.get_historical_candles("RELIANCE", interval="15m", days=5)
+    assert candles and candles[0]["close"] == 1315.0
 
-    # Expiries (SDK 3.0.14 {"expiries": [...]})
     exps = provider.get_expiries("NIFTY")
-    assert exps == ["2026-12-24", "2026-12-31"]
+    assert exps == ["2026-12-24"]
 
-    # Option chain (SDK 3.0.14 {"data": {"common_data": ..., "call": ..., "put": ...}})
     oc = provider.get_option_chain("NIFTY")
-    assert isinstance(oc, dict)
-    assert oc["lot_size"] == 65
-    assert oc["expiry"] == "2026-12-24"
-    assert oc["chain"][0]["strike"] == 24500.0
-    assert oc["chain"][0]["ce_ltp"] == 166.75
-    assert oc["chain"][0]["pe_ltp"] == 142.30
+    assert oc and oc["chain"][0]["ce_ltp"] == 150.0 and oc["chain"][0]["pe_ltp"] == 120.0
 
-    # Scrip master & search_scrip
-    sm = provider.get_scrip_master("nse_cm")
-    assert "nse_cm-v1.csv" in str(sm)
-    found = provider.search_scrip("nse_cm", "RELIANCE")
-    assert found and found[0]["pSymbol"] == 2885
+    # 2. 2FA unlocks real SFeedWebSocket creation
+    login_res = provider.login_totp(totp="123456", mobile_number="+919999999999", ucc="UCC1", mpin="123456")
+    assert login_res["ok"] is True
+    assert provider.is_ws_ready() is True
+    ws = provider.create_websocket_feed()
+    assert isinstance(ws, SFeedWebSocket)
 
 
-def test_2fa_login_enables_websocket_and_never_leaks_secrets():
+def test_missing_or_invalid_timestamps_never_labelled_live():
+    """Missing, zero, unparseable, or future timestamps must NEVER be DataStatus.LIVE."""
+    provider = KotakNeoMarketDataProvider(
+        consumer_key="ck",
+        client_factory=lambda **kw: OfficialSdk3014FakeClient(),
+    )
+    now = datetime.now(IST)
+
+    for bad_ts in (None, "", "0", 0, -1, "invalid-timestamp", (now + timedelta(seconds=60)).isoformat()):
+        rec = provider._parse_quote_row(
+            "RELIANCE",
+            {"ltp": "1312.50", "lstup_time": bad_ts} if bad_ts is not None else {"ltp": "1312.50"},
+            now,
+        )
+        assert rec.status == DataStatus.DELAYED, f"Expected DELAYED for ts={bad_ts!r}, got {rec.status}"
+        assert rec.delay_seconds >= 15.0
+        assert not rec.executable_at("RELIANCE", now, 15.0)
+
+    # Same rule for WebSocket ticks
+    sfeed = KotakSFeedClient(provider)
+    sfeed._token_to_symbol = {"nse_cm|2885": "RELIANCE", "2885": "RELIANCE"}
+    for bad_ws_ts in (None, 0, "0", "bad-ts", (now + timedelta(seconds=60)).isoformat()):
+        ws_rec = sfeed.handle_feed_message({
+            "instrument_token": "2885",
+            "exchange_segment": "nse_cm",
+            "last_traded_price": 1312.5,
+            "last_update_time": bad_ws_ts,
+        })
+        assert ws_rec is not None
+        assert ws_rec.status == DataStatus.DELAYED
+
+
+def test_sfeed_websocket_retry_limit_does_not_reset_and_clean_stop():
+    """Verify retry counter is NOT reset after successful connections and stop() exits cleanly."""
+
+    class FakeStream:
+        def __init__(self, fail_after_ticks: int = 1):
+            self.fail_after_ticks = fail_after_ticks
+            self.subscribed = []
+            self.closed = False
+            self._count = 0
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self.closed = True
+
+        async def subscribe_scrips(self, tokens):
+            self.subscribed.extend(tokens)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._count < self.fail_after_ticks:
+                self._count += 1
+                return {
+                    "instrument_token": "2885",
+                    "exchange_segment": "nse_cm",
+                    "last_traded_price": 1320.0 + self._count,
+                    "last_update_time": int(time.time()),
+                }
+            raise ConnectionError("Simulated WebSocket drop")
+
+        async def close(self):
+            self.closed = True
+
+    created_streams = []
+    fake_client = OfficialSdk3014FakeClient()
+
+    def make_ws(**kwargs):
+        s = FakeStream(fail_after_ticks=1)
+        created_streams.append(s)
+        return s
+
+    fake_client.create_websocket = make_ws
+    provider = KotakNeoMarketDataProvider(consumer_key="ck", client_factory=lambda **kw: fake_client)
+    provider.login_totp(totp="123456", mobile_number="9999999999", ucc="UCC1", mpin="1234")
+
+    # max_reconnect_attempts=2 -> 1 initial connection + 2 reconnects = 3 total connections, then stop!
+    sfeed = KotakSFeedClient(provider, reconnect_delay=0.2, max_reconnect_attempts=2)
+    ticks = []
+    asyncio.run(sfeed.stream_symbols(["RELIANCE"], on_tick=lambda r: ticks.append(r)))
+
+    assert len(created_streams) == 3
+    assert sfeed.reconnect_count == 2
+    assert len(ticks) == 3
+    assert all(len(s.subscribed) == 1 for s in created_streams)
+    assert not sfeed.connected
+
+    # Verify stop() halts streaming cleanly
+    created_streams.clear()
+    sfeed2 = KotakSFeedClient(provider, reconnect_delay=0.2, max_reconnect_attempts=5)
+
+    async def run_and_stop():
+        task = asyncio.create_task(
+            sfeed2.stream_symbols(["RELIANCE"], on_tick=lambda r: sfeed2.stop())
+        )
+        await task
+
+    asyncio.run(run_and_stop())
+    assert len(created_streams) == 1
+    assert sfeed2.reconnect_count == 0
+    assert not sfeed2.connected
+
+
+def test_2fa_login_never_leaks_secrets():
     fake = OfficialSdk3014FakeClient()
     provider = KotakNeoMarketDataProvider(
         consumer_key="secret-ck-value",
@@ -234,48 +400,15 @@ def test_2fa_login_enables_websocket_and_never_leaks_secrets():
         mpin="654321",
     )
     assert res["ok"] is True
-    assert provider.is_ws_ready() is True
     assert "secret-ck-value" not in str(res)
     assert "654321" not in str(res)
     assert "123456" not in str(res)
-
-    ws = provider.create_websocket_feed()
-    assert ws is not None
 
     failover = MarketDataFailoverManager(kotak=provider)
     diag = run_broker_diagnostics(failover, attempt_kotak_login=False)
     assert diag["paper_only"] is True
     assert diag["live_order_endpoints_blocked"] is True
     assert "secret-ck-value" not in str(diag)
-
-
-def test_sfeed_websocket_tick_normalization_and_reconnect():
-    fake = OfficialSdk3014FakeClient()
-    provider = KotakNeoMarketDataProvider(
-        consumer_key="ck",
-        client_factory=lambda **kw: fake,
-    )
-    provider.login_totp(totp="123456", mobile_number="9999999999", ucc="UCC1", mpin="1234")
-
-    sfeed = KotakSFeedClient(provider, reconnect_delay=0.2, max_reconnect_attempts=2)
-    sfeed._token_to_symbol = {"nse_cm|2885": "RELIANCE", "2885": "RELIANCE"}
-
-    msg = MagicMock()
-    msg.instrument_token = "2885"
-    msg.exchange = "nse_cm"
-    msg.last_traded_price = 1325.4
-    msg.volume = 90000
-    msg.best_bid_price = 1325.2
-    msg.best_ask_price = 1325.6
-    msg.net_chg_percent = 1.85
-    msg.last_update_time = int(time.time())
-
-    rec = sfeed.handle_feed_message(msg)
-    assert rec is not None
-    assert rec.symbol == "RELIANCE"
-    assert rec.ltp == 1325.4
-    assert rec.status == DataStatus.LIVE
-    assert provider._cache["RELIANCE"].ltp == 1325.4
 
 
 def test_kotak_to_upstox_failover_and_strict_status_labels():

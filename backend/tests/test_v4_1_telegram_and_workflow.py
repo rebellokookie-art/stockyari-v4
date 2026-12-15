@@ -190,7 +190,8 @@ class TestStockYariV41TelegramAndWorkflow(unittest.TestCase):
                 return {"status": "ok"}
 
             def quotes(self, instrument_tokens=None, quote_type="all"):
-                return {"data": [{"ltp": 1450.0, "best_bid_price": 1449.5, "best_ask_price": 1450.5, "volume": 50000}]}
+                from app.data import kotak_neo_provider as _knp
+                return {"data": [{"ltp": 1450.0, "best_bid_price": 1449.5, "best_ask_price": 1450.5, "volume": 50000, "lstup_time": str(int(_knp.datetime.now(IST).timestamp()))}]}
 
             def historical_data(self, **kw):
                 # Rising trend to trigger momentum candidate
