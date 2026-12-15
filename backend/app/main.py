@@ -15,6 +15,7 @@ from app.data.nse_calendar import is_nse_trading_day
 from app.security import is_authorized_api_key, is_production_env
 
 from app.alerts.telegram import TelegramNotifier
+from app.autonomy.independent_agents import AGENT_PROFILES, IndependentAgentManager
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.autonomy.supervisor import CentralSupervisor
 from app.config import APP_VERSION, RISK_POLICY
@@ -73,6 +74,7 @@ _instrument_master = InstrumentMasterService(
 )
 _failover.set_instrument_master(_instrument_master)
 _multi_agent = StockYariAIOrchestrator()
+_independent_agents = IndependentAgentManager(_orchestrator)
 _backtest_engine = BacktestEngine()
 
 # Hydrate latest FII/DII & News from persistent DB on startup
@@ -138,6 +140,23 @@ class PaperTradeRequest(BaseModel):
 class CloseTradeRequest(BaseModel):
     exit_price: Optional[float] = None
     reason: Literal["MANUAL_EXIT"] = "MANUAL_EXIT"
+
+
+class PartialCloseTradeRequest(BaseModel):
+    exit_qty: int = Field(gt=0)
+    exit_price: Optional[float] = None
+    reason: str = "PARTIAL_EXIT"
+
+
+class DemoAccountConfigRequest(BaseModel):
+    starting_capital: Optional[float] = Field(default=None, ge=1000.0)
+    agent_allocations: Optional[Dict[str, float]] = None
+
+
+class DemoAccountResetRequest(BaseModel):
+    confirm: bool = False
+    starting_capital: Optional[float] = Field(default=None, ge=1000.0)
+    reason: str = "User requested demo account reset"
 
 
 class JournalRequest(BaseModel):
@@ -576,6 +595,58 @@ def close_paper_trade(order_id: str, req: CloseTradeRequest):
     return {"trade": closed}
 
 
+@app.post("/api/paper/partial-close/{order_id}", dependencies=[Depends(verify_api_key)])
+def partial_close_paper_trade(order_id: str, req: PartialCloseTradeRequest):
+    trade = _ledger.get_trade(order_id)
+    if not trade:
+        raise HTTPException(status_code=404, detail="Trade not found")
+    q = _failover.get_quote(trade["symbol"], allow_demo_preview=False)
+    now = datetime.now(IST)
+    if not q.executable_at(trade["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+        raise HTTPException(400, "Fresh LIVE or DELAYED market quote required for partial exit.")
+    if req.exit_price is not None and req.exit_price != q.ltp:
+        raise HTTPException(400, "Exit price must match the current quote.")
+    updated = _orchestrator.partial_close_trade_by_id(
+        order_id, req.exit_qty, q.ltp, reason=req.reason, now_ist=now
+    )
+    if not updated:
+        raise HTTPException(status_code=400, detail="Partial exit failed or trade already closed.")
+    return {"trade": updated, "demo_account": _orchestrator.demo_account.reconcile()}
+
+
+@app.get("/api/demo-account", dependencies=[Depends(verify_api_key)])
+def get_demo_account():
+    open_syms = [t["symbol"] for t in _ledger.get_open_trades()] if _ledger.check_health() else []
+    quotes = _failover.get_quotes(list(dict.fromkeys([*DEFAULT_UNIVERSE, *open_syms])), allow_demo_preview=False)
+    return _orchestrator.demo_account.reconcile(quotes=quotes)
+
+
+@app.put("/api/demo-account/config", dependencies=[Depends(verify_api_key)])
+def update_demo_account_config(req: DemoAccountConfigRequest):
+    try:
+        cfg = _orchestrator.demo_account.update_config(
+            starting_capital=req.starting_capital,
+            agent_allocations=req.agent_allocations,
+        )
+        return {"ok": True, "config": cfg, "demo_account": _orchestrator.demo_account.reconcile()}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/demo-account/reset", dependencies=[Depends(verify_api_key)])
+def reset_demo_account(req: DemoAccountResetRequest):
+    try:
+        snap = _orchestrator.demo_account.reset_account(
+            confirm=req.confirm,
+            starting_capital=req.starting_capital,
+            reason=req.reason,
+        )
+        _orchestrator.refresh_risk(datetime.now(IST))
+        return {"ok": True, "demo_account": snap}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
 def emergency_square_off():
     open_syms = [t["symbol"] for t in _ledger.get_open_trades()]
@@ -958,11 +1029,40 @@ def fo_contracts(underlying: str, exchange: Optional[str] = None, expiry: Option
 
 @app.get("/api/agents/dashboard", dependencies=[Depends(verify_api_key)])
 def agents_dashboard():
-    persisted = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
-    if isinstance(persisted, dict) and persisted.get("agents"):
-        return persisted
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     return _orchestrator.build_agents_dashboard(quotes=quotes)
+
+
+@app.post("/api/agents/run-all-cycles", dependencies=[Depends(verify_api_key)])
+def run_all_agent_cycles(allow_new_entries: bool = True):
+    res = _independent_agents.run_all_independent_cycles(
+        failover=_failover, now_ist=datetime.now(IST), allow_new_entries=allow_new_entries
+    )
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    dash = _orchestrator.build_agents_dashboard(quotes=quotes)
+    _ledger.save_state("agents_dashboard_snapshot", dash)
+    return {**res, "dashboard": dash}
+
+
+@app.get("/api/agents/{agent_id}", dependencies=[Depends(verify_api_key)])
+def get_single_agent(agent_id: str):
+    if agent_id not in AGENT_PROFILES:
+        raise HTTPException(status_code=404, detail=f"Unknown agent: {agent_id}")
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    return _independent_agents.get_agent_detail(agent_id, quotes=quotes)
+
+
+@app.post("/api/agents/{agent_id}/run-cycle", dependencies=[Depends(verify_api_key)])
+def run_single_agent_cycle(agent_id: str, allow_new_entries: bool = True):
+    if agent_id not in AGENT_PROFILES:
+        raise HTTPException(status_code=404, detail=f"Unknown agent: {agent_id}")
+    res = _independent_agents.run_agent_cycle(
+        agent_id, failover=_failover, now_ist=datetime.now(IST), allow_new_entries=allow_new_entries
+    )
+    quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+    dash = _orchestrator.build_agents_dashboard(quotes=quotes)
+    _ledger.save_state("agents_dashboard_snapshot", dash)
+    return {**res, "agent": _independent_agents.get_agent_detail(agent_id, quotes=quotes)}
 
 
 @app.get("/api/agents/evaluate/{symbol}", dependencies=[Depends(verify_api_key)])
