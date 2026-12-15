@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -461,7 +462,278 @@ def test_expiries_api_endpoint():
     client = TestClient(app)
     resp = client.get(
         "/api/market/expiries/NIFTY",
-        headers={"X-Stockyari-API-Key": "stockyari-v3-dev-key"},
+        headers={"X-Stockyari-API-Key": os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")},
     )
     assert resp.status_code == 200
     assert "expiries" in resp.json()
+
+
+def test_rest_remains_independent_after_failed_2fa():
+    """Failed TOTP/MPIN 2FA must disable WebSocket without permanently blocking consumer-key REST."""
+    client = OfficialSdk3014FakeClient()
+    client.totp_login = MagicMock(return_value={"error": "invalid_totp"})
+    provider = KotakNeoMarketDataProvider(consumer_key="ck-rest-ok", client_factory=lambda **kw: client)
+
+    # Failed 2FA
+    res = provider.login_totp(totp="000000", mobile_number="9999999999", ucc="UCC1", mpin="1234")
+    assert res["ok"] is False
+    assert provider.is_ws_ready() is False
+
+    # Consumer-key-only REST still works independently
+    q = provider.get_quote("RELIANCE")
+    assert q.status == DataStatus.LIVE
+    assert q.ltp == 1312.5
+    assert provider.is_ws_ready() is False
+
+
+def test_rate_limiter_acquired_on_every_retry_and_post_retry_timestamp():
+    """Rate limiter must be acquired per retry attempt, and received_timestamp captured after retries."""
+    from app.data.rate_limiter import TokenBucketRateLimiter
+
+    acquire_calls = []
+
+    class TrackingLimiter(TokenBucketRateLimiter):
+        def acquire(self, tokens: float = 1.0, timeout: float = 2.0) -> bool:
+            acquire_calls.append(time.monotonic())
+            return True
+
+    attempts = {"count": 0}
+    pre_retry_ts = datetime.now(IST)
+
+    class FlakyClient(OfficialSdk3014FakeClient):
+        def quotes(self, instrument_tokens=None, quote_type="all"):
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                time.sleep(0.05)
+                raise TimeoutError("transient timeout")
+            return super().quotes(instrument_tokens=instrument_tokens, quote_type=quote_type)
+
+    provider = KotakNeoMarketDataProvider(
+        consumer_key="ck",
+        client_factory=lambda **kw: FlakyClient(),
+        rate_limiter=TrackingLimiter(rate_per_sec=100.0, burst=100),
+        max_retries=2,
+    )
+    rec = provider.get_quote("RELIANCE")
+    assert rec.status == DataStatus.LIVE
+    assert attempts["count"] == 3
+    assert len(acquire_calls) == 3
+    assert rec.received_timestamp > pre_retry_ts
+
+
+def test_option_chain_no_fake_15_iv_and_computes_valid_iv():
+    """Never fabricate 15.0 IV; compute Black-Scholes IV only from valid inputs, reject expired chains."""
+    provider = KotakNeoMarketDataProvider(
+        consumer_key="ck",
+        client_factory=lambda **kw: OfficialSdk3014FakeClient(),
+    )
+    # 1. Missing spot & IV -> ce_iv / pe_iv must be None (never 15.0)
+    oc_no_spot = provider.get_option_chain("NIFTY", expiry="2026-12-24")
+    assert oc_no_spot is not None
+    row0 = oc_no_spot["chain"][0]
+    assert row0["ce_iv"] is None
+    assert row0["pe_iv"] is None
+
+    # 2. Valid spot + future expiry + valid premiums -> computes genuine IV & Greeks
+    future_exp = (datetime.now(IST).date() + timedelta(days=10)).isoformat()
+    norm_with_spot = KotakNeoMarketDataProvider._normalize_sdk_option_chain(
+        "NIFTY",
+        {
+            "common_data": {"mktLot": "65", "expiryDt": future_exp, "spotPrice": "24500"},
+            "call": [
+                {
+                    "instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|1", "symbol": "NIFTY24500CE"},
+                    "quote": {"ltp": "220.0", "volume": 1000, "bidPrice": "219.5", "askPrice": "220.5"},
+                    "openInterest": {"current": 50000},
+                }
+            ],
+            "put": [
+                {
+                    "instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|2", "symbol": "NIFTY24500PE"},
+                    "quote": {"ltp": "175.0", "volume": 1200, "bidPrice": "174.5", "askPrice": "175.5"},
+                    "openInterest": {"current": 60000},
+                }
+            ],
+        },
+        future_exp,
+    )
+    assert norm_with_spot is not None
+    r = norm_with_spot["chain"][0]
+    assert isinstance(r["ce_iv"], float) and r["ce_iv"] != 15.0
+    assert isinstance(r["pe_iv"], float) and r["pe_iv"] != 15.0
+    assert r["ce_bid"] == 219.5 and r["ce_ask"] == 220.5
+    assert "ce_greeks" in r and "delta" in r["ce_greeks"]
+
+    # 3. Expired option chain must be rejected
+    past_exp = (datetime.now(IST).date() - timedelta(days=1)).isoformat()
+    assert (
+        KotakNeoMarketDataProvider._normalize_sdk_option_chain(
+            "NIFTY",
+            {
+                "common_data": {"mktLot": "65", "expiryDt": past_exp, "spotPrice": "24500"},
+                "call": [{"instrument": {"strikePrice": "24500"}, "quote": {"ltp": "10"}}],
+                "put": [],
+            },
+            past_exp,
+        )
+        is None
+    )
+
+
+def test_sfeed_real_sdk_models_and_silent_stream_stop():
+    """Test KotakSFeedClient with concrete SDK 3.0.14 SFeed models, deduplication, and silent-stream stop()."""
+    from neo_api_client.websocket.feed.models import DepthLevel, SFeedIndex, SFeedScrip, SFeedScripLite
+
+    provider = KotakNeoMarketDataProvider(
+        consumer_key="ck",
+        client_factory=lambda **kw: OfficialSdk3014FakeClient(),
+    )
+    provider.login_totp(totp="123456", mobile_number="9999999999", ucc="UCC1", mpin="1234")
+    sfeed = KotakSFeedClient(provider, reconnect_delay=0.2, max_reconnect_attempts=2)
+
+    # Deduplicated WsToken build
+    tokens = sfeed._build_ws_tokens(["RELIANCE", "RELIANCE", "NIFTY"])
+    assert len(tokens) == 2
+
+    now_epoch = int(time.time())
+    scrip_msg = SFeedScrip(
+        exchange_segment="nse_cm",
+        instrument_token="2885",
+        trading_symbol="RELIANCE-EQ",
+        level=1,
+        last_traded_price=1325.5,
+        open_price=1310.0,
+        high_price=1330.0,
+        low_price=1305.0,
+        close_price=1307.0,
+        average_trade_price=1318.0,
+        last_trade_time=now_epoch,
+        last_update_time=now_epoch,
+        last_trade_qty=25,
+        total_buy_quantity=10000,
+        total_sell_quantity=12000,
+        volume_traded_today=456789,
+        open_interest=0,
+        net_change=18.5,
+        net_change_percent=1.42,
+        upper_circuit_limit=1450.0,
+        lower_circuit_limit=1175.0,
+        yearly_high=1600.0,
+        yearly_low=1100.0,
+        total_traded_value=600000000.0,
+        market_lot=1,
+        precision=2,
+        multiplier=1,
+        buy=[DepthLevel(price=1325.25, quantity=100, orders=2)],
+        sell=[DepthLevel(price=1325.75, quantity=150, orders=3)],
+    )
+    rec = sfeed.handle_feed_message(scrip_msg)
+    assert rec is not None
+    assert rec.status == DataStatus.LIVE
+    assert rec.ltp == 1325.5
+    assert rec.volume == 456789
+    assert rec.change_pct == 1.42
+    assert rec.bid == 1325.25
+    assert rec.ask == 1325.75
+
+    lite_msg = SFeedScripLite(
+        exchange_segment="nse_cm",
+        instrument_token="2885",
+        trading_symbol="RELIANCE-EQ",
+        last_traded_price=1326.0,
+        last_trade_time=now_epoch,
+        last_trade_qty=10,
+        close_price=1307.0,
+        net_change=19.0,
+        net_change_percent=1.46,
+        market_lot=1,
+        precision=2,
+        multiplier=1,
+    )
+    rec_lite = sfeed.handle_feed_message(lite_msg)
+    assert rec_lite is not None and rec_lite.ltp == 1326.0 and rec_lite.status == DataStatus.LIVE
+
+    idx_msg = SFeedIndex(
+        exchange_segment="nse_cm",
+        instrument_token="Nifty 50",
+        trading_symbol="Nifty 50",
+        name="Nifty 50",
+        last_traded_price=24510.25,
+        open_price=24450.0,
+        high_price=24550.0,
+        low_price=24400.0,
+        close_price=24425.0,
+        change=85.25,
+        net_change_percent=0.35,
+        yearly_high=26277.0,
+        yearly_low=21000.0,
+        last_trade_time=now_epoch,
+        precision=2,
+        multiplier=1,
+    )
+    rec_idx = sfeed.handle_feed_message(idx_msg)
+    assert rec_idx is not None and rec_idx.symbol == "NIFTY" and rec_idx.ltp == 24510.25
+
+    # Silent/blocked stream must terminate cleanly when stop() / astop() is called
+    class SilentStream:
+        def __init__(self):
+            self.closed = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            self.closed = True
+
+        async def subscribe_scrips(self, tokens):
+            return None
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(60.0)
+            raise StopAsyncIteration
+
+        async def close(self):
+            self.closed = True
+
+    silent_ws = SilentStream()
+    provider.client.create_websocket = lambda **kw: silent_ws
+    sfeed_silent = KotakSFeedClient(provider, reconnect_delay=0.2, max_reconnect_attempts=3)
+
+    async def run_silent_and_stop():
+        task = asyncio.create_task(sfeed_silent.stream_symbols(["RELIANCE"]))
+        await asyncio.sleep(0.05)
+        await asyncio.wait_for(sfeed_silent.astop(), timeout=1.0)
+        await asyncio.wait_for(task, timeout=1.0)
+
+    asyncio.run(run_silent_and_stop())
+    assert silent_ws.closed is True
+    assert sfeed_silent.connected is False
+
+
+def test_expiry_provenance_preserves_instrument_master_vs_live():
+    """InstrumentMaster DB expiries must be labelled CACHED/INSTRUMENT_MASTER, never LIVE/KOTAK_NEO_API."""
+    mock_master = MagicMock()
+    mock_master.has_instruments.return_value = True
+    mock_master.get_expiries.return_value = ["2026-12-24", "2026-12-31"]
+
+    # Case 1: Kotak REST expiries returns None -> fallback to InstrumentMaster must be CACHED
+    unconfigured_kotak = KotakNeoMarketDataProvider(consumer_key="", instrument_master=mock_master)
+    failover = MarketDataFailoverManager(kotak=unconfigured_kotak, instrument_master=mock_master)
+    res_db = failover.get_expiries("NIFTY")
+    assert res_db["data_status"] == "CACHED"
+    assert res_db["provider"] == "INSTRUMENT_MASTER"
+    assert res_db["expiries"] == ["2026-12-24", "2026-12-31"]
+
+    # Case 2: Live Kotak REST expiries -> LIVE/KOTAK_NEO_API
+    live_kotak = KotakNeoMarketDataProvider(
+        consumer_key="ck",
+        client_factory=lambda **kw: OfficialSdk3014FakeClient(),
+        instrument_master=mock_master,
+    )
+    failover_live = MarketDataFailoverManager(kotak=live_kotak, instrument_master=mock_master)
+    res_live = failover_live.get_expiries("NIFTY")
+    assert res_live["data_status"] == "LIVE"
+    assert res_live["provider"] == "KOTAK_NEO_API"

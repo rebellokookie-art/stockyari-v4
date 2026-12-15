@@ -17,7 +17,8 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.data.data_validator import MarketDataValidator
-from app.data.kotak_neo_provider import KotakNeoMarketDataProvider
+from app.data.kotak_neo_provider import KotakNeoMarketDataProvider, _parse_expiry_date
+from app.strategies.options import black_scholes_greeks, implied_volatility
 from app.data.providers import DemoMarketDataProvider
 from app.data.upstox_provider import UpstoxMarketDataProvider
 from app.models.schemas import DataStatus, MarketDataRecord
@@ -345,6 +346,28 @@ class MarketDataFailoverManager:
             "last_updated_at": now.isoformat(),
             "chain": chain,
         }
+        expiry_dt = _parse_expiry_date(resolved_expiry) if resolved_expiry else None
+        if resolved_expiry and (expiry_dt is None or expiry_dt < now.date()):
+            raise ValueError(f"Invalid or expired option-chain expiry: {resolved_expiry}")
+        if spot > 0 and expiry_dt is not None:
+            T = max(1, (expiry_dt - now.date()).days) / 365.0
+            for row in chain:
+                if not isinstance(row, dict):
+                    continue
+                strike = float(row.get("strike") or 0.0)
+                if strike <= 0:
+                    continue
+                for side_key in ("ce", "pe"):
+                    ltp = float(row.get(f"{side_key}_ltp") or 0.0)
+                    iv_val = row.get(f"{side_key}_iv")
+                    if iv_val is None and ltp > 0:
+                        iv_val = implied_volatility(ltp, spot, strike, T, 0.07, side_key.upper())
+                        if iv_val is not None:
+                            row[f"{side_key}_iv"] = iv_val
+                    if isinstance(iv_val, (int, float)) and 0.5 <= float(iv_val) <= 300.0 and f"{side_key}_greeks" not in row:
+                        row[f"{side_key}_greeks"] = black_scholes_greeks(
+                            spot, strike, T, 0.07, float(iv_val) / 100.0, side_key.upper()
+                        )
         if spot > 0:
             res["spot"] = spot
         if resolved_expiry:

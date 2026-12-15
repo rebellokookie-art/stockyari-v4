@@ -13,16 +13,22 @@ import logging
 import math
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from app.data.providers import MarketDataProvider
 from app.data.rate_limiter import TokenBucketRateLimiter
 from app.models.schemas import DataStatus, MarketDataRecord
+from app.strategies.options import black_scholes_greeks, implied_volatility
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.kotak")
+
+
+class RateLimitExceeded(RuntimeError):
+    """Raised when the Kotak Neo token-bucket rate limiter cannot acquire a token."""
+
 
 # Minimal benchmark index fallback used ONLY before instrument master DB is synced.
 CORE_INDEX_FALLBACK: Dict[str, Dict[str, str]] = {
@@ -98,6 +104,21 @@ def _parse_exchange_ts_with_status(raw_ts: Any, fallback: datetime) -> Tuple[dat
     return fallback, False
 
 
+def _parse_expiry_date(raw_expiry: Any) -> Optional[date]:
+    if not raw_expiry:
+        return None
+    s = str(raw_expiry).strip()
+    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt).date()
+        except ValueError:
+            continue
+    try:
+        return datetime.fromisoformat(s).date()
+    except ValueError:
+        return None
+
+
 def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
         if val is None or val == "":
@@ -115,6 +136,19 @@ def _safe_int(val: Any, default: int = 0) -> int:
         return int(float(val))
     except (TypeError, ValueError):
         return default
+
+
+def _extract_depth_level_price(levels: Any, fallback: float) -> float:
+    """Extract top-of-book price from SDK DepthLevel list or dict list."""
+    if isinstance(levels, list) and levels:
+        top = levels[0]
+        if isinstance(top, dict):
+            p = _safe_float(top.get("price"), 0.0)
+        else:
+            p = _safe_float(getattr(top, "price", None), 0.0)
+        if p > 0:
+            return p
+    return fallback
 
 
 class KotakNeoMarketDataProvider(MarketDataProvider):
@@ -196,7 +230,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         try:
             self.client = self._build_client()
             self.rest_ready = True
-            self._login_failed = False
             self._failure_count = 0
             self._circuit_open_until = 0.0
             self.last_error = None
@@ -214,12 +247,12 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             return {"ok": False, "error": self.last_error}
 
     def _ensure_rest_client(self) -> bool:
-        """Ensure REST client is available for consumer-key-only market-data calls."""
+        """Ensure REST client is available for consumer-key-only market-data calls (independent of 2FA)."""
         if time.time() < self._circuit_open_until:
             return False
         if self.client is not None and (self.session_active or self.rest_ready):
             return True
-        if self.is_configured() and not self._login_failed:
+        if self.is_configured():
             res = self.enable_market_data_only()
             return bool(res.get("ok"))
         return False
@@ -286,8 +319,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     totp_code = ""
 
         if not self.consumer_key or not mobile or not client_ucc or not totp_code or not client_mpin:
+            # Failed 2FA must disable WebSocket/session status without blocking consumer-key REST.
             self.session_active = False
-            self.rest_ready = False
             self._login_failed = True
             self.last_error = (
                 "Missing Kotak Neo credentials (consumer_key, mobile_number, ucc, totp, or mpin)."
@@ -320,8 +353,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 "validate_status": "validated",
             }
         except Exception as exc:
+            # Keep consumer-key-only REST independent of 2FA session failure.
             self.session_active = False
-            self.rest_ready = False
             self._login_failed = True
             self.last_error = f"Kotak Neo TOTP login failed ({type(exc).__name__})"
             log.warning(self.last_error)
@@ -337,9 +370,18 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 self._failure_count,
             )
 
-    def _call_with_retry(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def _call_with_retry(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        rate_timeout: float = 2.0,
+        **kwargs: Any,
+    ) -> Any:
         last_exc: Optional[Exception] = None
         for attempt in range(self.max_retries + 1):
+            if not self.rate_limiter.acquire(timeout=rate_timeout):
+                self.last_error = "Kotak Neo rate limit reached"
+                raise RateLimitExceeded(self.last_error)
             try:
                 resp = fn(*args, **kwargs)
                 if isinstance(resp, dict) and (resp.get("Error") or resp.get("error")):
@@ -352,6 +394,10 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         time.sleep(0.15 * (2**attempt))
                         continue
                 return resp
+            except RateLimitExceeded:
+                raise
+            except TypeError:
+                raise
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
@@ -500,10 +546,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         if not self._ensure_rest_client() or self.client is None:
             return self._cached_or_unavailable(sym, now)
 
-        if not self.rate_limiter.acquire(timeout=2.0):
-            self.last_error = "Kotak Neo rate limit reached"
-            return self._cached_or_unavailable(sym, now)
-
         try:
             resp = self._call_with_retry(
                 self.client.quotes,
@@ -514,18 +556,22 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     }
                 ],
                 quote_type="all",
+                rate_timeout=2.0,
             )
+            resp_now = datetime.now(IST)
             if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
                 raise ValueError(str(resp.get("error") or resp.get("Error")))
             data_list = resp.get("data") if isinstance(resp, dict) else resp
             if not data_list or not isinstance(data_list, list):
                 raise ValueError(f"Empty Kotak quote response for {sym}")
-            rec = self._parse_quote_row(sym, data_list[0], now)
+            rec = self._parse_quote_row(sym, data_list[0], resp_now)
             self._failure_count = 0
             return rec
+        except RateLimitExceeded:
+            return self._cached_or_unavailable(sym, datetime.now(IST))
         except Exception as exc:
             self._record_failure(str(exc))
-            return self._cached_or_unavailable(sym, now)
+            return self._cached_or_unavailable(sym, datetime.now(IST))
 
     def get_quotes_batch(self, symbols: List[str], batch_size: int = 50) -> Dict[str, MarketDataRecord]:
         """Batch-fetch quotes for many symbols respecting Kotak Neo 50-token & 25 req/s limits."""
@@ -550,12 +596,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         step = max(1, min(50, int(batch_size)))
         for idx in range(0, len(valid_items), step):
             chunk = valid_items[idx : idx + step]
-            if not self.rate_limiter.acquire(timeout=3.0):
-                self.last_error = "Kotak Neo batch rate limit reached"
-                for sym, _ in chunk:
-                    results[sym] = self._cached_or_unavailable(sym, now)
-                continue
-
             tokens_payload = [
                 {"instrument_token": meta["instrument_token"], "exchange_segment": meta["exchange_segment"]}
                 for _, meta in chunk
@@ -575,6 +615,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     self.client.quotes,
                     instrument_tokens=tokens_payload,
                     quote_type="all",
+                    rate_timeout=3.0,
                 )
                 resp_now = datetime.now(IST)
                 if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
@@ -612,12 +653,17 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         results[sym] = self._cached_or_unavailable(sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
-                        results[sym] = self._cached_or_unavailable(sym, now)
+                        results[sym] = self._cached_or_unavailable(sym, resp_now)
                 self._failure_count = 0
+            except RateLimitExceeded:
+                err_now = datetime.now(IST)
+                for sym, _ in chunk:
+                    results[sym] = self._cached_or_unavailable(sym, err_now)
             except Exception as exc:
                 self._record_failure(str(exc))
+                err_now = datetime.now(IST)
                 for sym, _ in chunk:
-                    results[sym] = self._cached_or_unavailable(sym, now)
+                    results[sym] = self._cached_or_unavailable(sym, err_now)
 
         return results
 
@@ -694,8 +740,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         meta, is_valid = self._resolve_symbol_meta(sym)
         if not is_valid or meta is None:
             return None
-        if not self.rate_limiter.acquire(timeout=2.0):
-            return None
         try:
             kotak_interval = self._map_kotak_interval(interval)
             max_days = HISTORICAL_MAX_DAYS.get(kotak_interval, 30)
@@ -710,6 +754,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     interval=kotak_interval,
                     from_date=from_dt,
                     to_date=to_dt,
+                    rate_timeout=2.0,
                 )
             except TypeError:
                 resp = self._call_with_retry(
@@ -719,6 +764,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     interval=interval,
                     from_date=from_dt,
                     to_date=to_dt,
+                    rate_timeout=2.0,
                 )
             if isinstance(resp, dict):
                 if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
@@ -737,20 +783,16 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             else:
                 raw_candles = None
             return self._normalize_candles(raw_candles)
+        except RateLimitExceeded:
+            return None
         except Exception as exc:
             self._record_failure(f"Kotak historical error: {exc}")
             return None
 
     def get_expiries(self, symbol: str, instrument_type: str = "option") -> Optional[List[str]]:
-        """Fetch available F&O expiry dates via dynamic DB or Kotak Neo expiries() endpoint."""
+        """Fetch live F&O expiry dates from Kotak Neo expiries() REST endpoint (no DB fallback)."""
         sym = symbol.upper()
-        if self.instrument_master is not None and self.instrument_master.has_instruments():
-            db_exp = self.instrument_master.get_expiries(sym)
-            if db_exp:
-                return db_exp
         if not self._ensure_rest_client() or self.client is None or not hasattr(self.client, "expiries"):
-            return None
-        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
             resp = self._call_with_retry(
@@ -758,6 +800,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 exchange="nse_fo",
                 underlying=sym,
                 instrument_type=instrument_type,
+                rate_timeout=2.0,
             )
             if isinstance(resp, dict):
                 if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
@@ -771,6 +814,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 cleaned = [str(x).strip() for x in data if str(x).strip()]
                 return sorted(set(cleaned)) if cleaned else None
             return None
+        except RateLimitExceeded:
+            return None
         except Exception as exc:
             self._record_failure(f"Kotak expiries error: {exc}")
             return None
@@ -779,10 +824,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         """Download scrip master CSV URL / file via official Kotak Neo scrip_master()."""
         if not self._ensure_rest_client() or self.client is None or not hasattr(self.client, "scrip_master"):
             return None
-        if not self.rate_limiter.acquire(timeout=2.0):
-            return None
         try:
-            return self._call_with_retry(self.client.scrip_master, exchange_segment=exchange_segment)
+            return self._call_with_retry(
+                self.client.scrip_master,
+                exchange_segment=exchange_segment,
+                rate_timeout=2.0,
+            )
+        except RateLimitExceeded:
+            return None
         except Exception as exc:
             self._record_failure(f"Kotak scrip_master error: {exc}")
             return None
@@ -801,8 +850,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             return None
         if not hasattr(self.client, "search_scrip"):
             return None
-        if not self.rate_limiter.acquire(timeout=2.0):
-            return None
         try:
             resp = self._call_with_retry(
                 self.client.search_scrip,
@@ -812,11 +859,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 option_type=option_type,
                 strike_price=strike_price,
                 ignore_50multiple=ignore_50multiple,
+                rate_timeout=2.0,
             )
             if isinstance(resp, list):
                 return resp
             if isinstance(resp, dict) and isinstance(resp.get("data"), list):
                 return resp["data"]
+            return None
+        except RateLimitExceeded:
             return None
         except Exception as exc:
             self._record_failure(f"Kotak search_scrip error: {exc}")
@@ -852,7 +902,12 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
     def _normalize_sdk_option_chain(
         sym: str, data_obj: Dict[str, Any], target_expiry: Optional[str]
     ) -> Optional[Dict[str, Any]]:
-        """Normalize SDK 3.0.14 option_chain() dict {common_data, call, put} into strike rows."""
+        """Normalize SDK 3.0.14 option_chain() dict {common_data, call, put} into strike rows.
+
+        Never fabricates artificial IVs (such as 15.0) or expired chains.
+        Computes Black-Scholes IV only when valid spot, expiry, and option price inputs exist.
+        """
+        now_ist = datetime.now(IST)
         common = data_obj.get("common_data") if isinstance(data_obj.get("common_data"), dict) else {}
         calls = data_obj.get("call") if isinstance(data_obj.get("call"), list) else []
         puts = data_obj.get("put") if isinstance(data_obj.get("put"), list) else []
@@ -861,6 +916,31 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
 
         lot_size = _safe_int(common.get("mktLot"), 0)
         resolved_expiry = str(common.get("expiryDt") or target_expiry or "").strip() or None
+        expiry_dt = _parse_expiry_date(resolved_expiry) if resolved_expiry else None
+        if resolved_expiry and (expiry_dt is None or expiry_dt < now_ist.date()):
+            return None
+
+        spot = _safe_float(
+            common.get("spotPrice")
+            or common.get("underlyingPrice")
+            or common.get("underlyingValue")
+            or common.get("ltp")
+            or common.get("spot"),
+            0.0,
+        )
+        T = max(1, (expiry_dt - now_ist.date()).days) / 365.0 if expiry_dt is not None else 0.0
+
+        raw_ts = (
+            common.get("lstup_time")
+            or common.get("last_update_time")
+            or common.get("timestamp")
+        )
+        data_status = "LIVE"
+        if raw_ts is not None:
+            exch_ts, has_valid_ts = _parse_exchange_ts_with_status(raw_ts, now_ist)
+            if not has_valid_ts or (exch_ts - now_ist).total_seconds() > 5.0 or (now_ist - exch_ts).total_seconds() > 5.0:
+                data_status = "DELAYED"
+
         by_strike: Dict[float, Dict[str, Any]] = {}
 
         def _ensure_row(strike_val: float) -> Dict[str, Any]:
@@ -873,9 +953,11 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     "pe_oi": 0,
                     "ce_vol": 0,
                     "pe_vol": 0,
-                    "ce_iv": 15.0,
-                    "pe_iv": 15.0,
+                    "ce_iv": None,
+                    "pe_iv": None,
                 }
+                if spot > 0:
+                    by_strike[strike_val]["spot"] = spot
                 if lot_size > 0:
                     by_strike[strike_val]["lot_size"] = lot_size
                 if resolved_expiry:
@@ -883,21 +965,50 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             return by_strike[strike_val]
 
         for side_key, items in (("ce", calls), ("pe", puts)):
+            opt_type = side_key.upper()
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
                 inst = entry.get("instrument") if isinstance(entry.get("instrument"), dict) else {}
                 quote = entry.get("quote") if isinstance(entry.get("quote"), dict) else {}
                 oi_obj = entry.get("openInterest") if isinstance(entry.get("openInterest"), dict) else {}
+                greeks_obj = entry.get("greeks") if isinstance(entry.get("greeks"), dict) else {}
                 strike = _safe_float(inst.get("strikePrice"))
                 if strike <= 0:
                     continue
                 row = _ensure_row(strike)
-                row[f"{side_key}_ltp"] = _safe_float(quote.get("ltp"))
+                ltp = _safe_float(quote.get("ltp"))
+                row[f"{side_key}_ltp"] = ltp
                 row[f"{side_key}_vol"] = _safe_int(quote.get("volume"))
                 row[f"{side_key}_oi"] = _safe_int(oi_obj.get("current"))
                 row[f"{side_key}_oi_change"] = _safe_int(oi_obj.get("change"))
                 row[f"{side_key}_symbol"] = str(inst.get("symbol") or "")
+
+                bid_val = _safe_float(
+                    quote.get("bidPrice") or quote.get("bestBidPrice") or quote.get("bid"),
+                    0.0,
+                )
+                ask_val = _safe_float(
+                    quote.get("askPrice") or quote.get("bestAskPrice") or quote.get("ask"),
+                    0.0,
+                )
+                if bid_val > 0 and ask_val > 0 and bid_val <= ask_val:
+                    row[f"{side_key}_bid"] = bid_val
+                    row[f"{side_key}_ask"] = ask_val
+
+                raw_iv = quote.get("iv") or entry.get("iv") or greeks_obj.get("iv")
+                iv_val = _safe_float(raw_iv, 0.0) if raw_iv is not None else 0.0
+                if iv_val <= 0 and spot > 0 and T > 0 and ltp > 0:
+                    computed_iv = implied_volatility(ltp, spot, strike, T, 0.07, opt_type)
+                    if computed_iv is not None:
+                        iv_val = computed_iv
+                if 0.5 <= iv_val <= 300.0:
+                    row[f"{side_key}_iv"] = round(iv_val, 2)
+                    if spot > 0 and T > 0:
+                        row[f"{side_key}_greeks"] = black_scholes_greeks(
+                            spot, strike, T, 0.07, iv_val / 100.0, opt_type
+                        )
+
                 neo_sym = str(inst.get("neoSymbol") or "")
                 if "|" in neo_sym:
                     row[f"{side_key}_token"] = neo_sym.split("|", 1)[1]
@@ -907,7 +1018,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         rows = [by_strike[k] for k in sorted(by_strike.keys())]
         if not rows:
             return None
-        res: Dict[str, Any] = {"symbol": sym, "chain": rows, "data_status": "LIVE"}
+        res: Dict[str, Any] = {
+            "symbol": sym,
+            "chain": rows,
+            "data_status": data_status,
+            "last_updated_at": now_ist.isoformat(),
+        }
+        if spot > 0:
+            res["spot"] = spot
         if resolved_expiry:
             res["expiry"] = resolved_expiry
         if lot_size > 0:
@@ -918,8 +1036,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         self, symbol: str, expiry: Optional[str] = None, count: int = 40
     ) -> Optional[Any]:
         if not self._ensure_rest_client() or self.client is None:
-            return None
-        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
             sym = symbol.upper()
@@ -935,12 +1051,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     expiry=target_expiry,
                     instrument_type="option",
                     count=count,
+                    rate_timeout=2.0,
                 )
             except TypeError:
                 resp = self._call_with_retry(
                     self.client.option_chain,
                     symbol=sym,
                     expiry=target_expiry,
+                    rate_timeout=2.0,
                 )
 
             if isinstance(resp, dict):
@@ -954,13 +1072,15 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             if isinstance(resp, list) and resp:
                 return resp
             return None
+        except RateLimitExceeded:
+            return None
         except Exception as exc:
             self._record_failure(f"Kotak option_chain error: {exc}")
             return None
 
 
 class KotakSFeedClient:
-    """Async SFeedWebSocket manager with automatic reconnection and MarketDataRecord cache updates."""
+    """Async SFeedWebSocket manager with bounded reconnection and MarketDataRecord cache updates."""
 
     def __init__(
         self,
@@ -973,6 +1093,8 @@ class KotakSFeedClient:
         self.max_reconnect_attempts = max(1, int(max_reconnect_attempts))
         self._running = False
         self._ws: Optional[Any] = None
+        self._stream_task: Optional[asyncio.Task[Any]] = None
+        self._stop_event: Optional[asyncio.Event] = None
         self.connected: bool = False
         self.reconnect_count: int = 0
         self.last_error: Optional[str] = None
@@ -982,6 +1104,7 @@ class KotakSFeedClient:
         from neo_api_client.websocket.feed import WsToken
 
         tokens: List[Any] = []
+        seen: set[Tuple[str, str]] = set()
         self._token_to_symbol.clear()
         for sym in symbols:
             s_u = sym.strip().upper()
@@ -990,32 +1113,74 @@ class KotakSFeedClient:
                 continue
             seg = meta["exchange_segment"]
             tok = str(meta["instrument_token"])
+            key = (seg, tok)
+            if key in seen:
+                continue
+            seen.add(key)
             tokens.append(WsToken(seg, tok))
             self._token_to_symbol[f"{seg}|{tok}"] = s_u
             self._token_to_symbol[tok] = s_u
         return tokens
 
     def handle_feed_message(self, msg: Any) -> Optional[MarketDataRecord]:
-        """Normalize an SFeedMessage / SFeedIndex (or dict) into MarketDataRecord & cache it."""
+        """Normalize an SFeedScrip / SFeedScripLite / SFeedIndex (or dict) into MarketDataRecord & cache it."""
         now = datetime.now(IST)
         if isinstance(msg, dict):
             tok = str(msg.get("instrument_token") or msg.get("tk") or "")
             seg = str(msg.get("exchange_segment") or msg.get("e") or "")
             ltp = _safe_float(msg.get("last_traded_price") or msg.get("ltp"))
-            vol = _safe_int(msg.get("volume") or msg.get("v"))
-            bid = _safe_float(msg.get("best_bid_price") or msg.get("bp"), ltp)
-            ask = _safe_float(msg.get("best_ask_price") or msg.get("sp"), ltp)
-            pct = _safe_float(msg.get("net_chg_percent")) if msg.get("net_chg_percent") is not None else None
-            ts_raw = msg.get("last_update_time") or msg.get("exchange_timestamp")
+            vol = _safe_int(msg.get("volume_traded_today") or msg.get("volume") or msg.get("v"))
+            bid = _safe_float(
+                msg.get("buy_price_1")
+                or msg.get("best_bid_price")
+                or msg.get("bp")
+                or _extract_depth_level_price(msg.get("buy"), 0.0),
+                ltp,
+            )
+            ask = _safe_float(
+                msg.get("sell_price_1")
+                or msg.get("best_ask_price")
+                or msg.get("sp")
+                or _extract_depth_level_price(msg.get("sell"), 0.0),
+                ltp,
+            )
+            raw_pct = (
+                msg.get("net_change_percent")
+                if msg.get("net_change_percent") is not None
+                else msg.get("net_chg_percent")
+            )
+            pct = _safe_float(raw_pct) if raw_pct is not None else None
+            ts_raw = (
+                msg.get("last_update_time")
+                or msg.get("last_trade_time")
+                or msg.get("exchange_timestamp")
+            )
         else:
             tok = str(getattr(msg, "instrument_token", "") or getattr(msg, "token", "") or "")
-            seg = str(getattr(msg, "exchange", "") or getattr(msg, "exchange_segment", "") or "")
-            ltp = _safe_float(getattr(msg, "last_traded_price", None) or getattr(msg, "index_value", None))
-            vol = _safe_int(getattr(msg, "volume", 0))
-            bid = _safe_float(getattr(msg, "best_bid_price", None), ltp)
-            ask = _safe_float(getattr(msg, "best_ask_price", None), ltp)
-            pct = getattr(msg, "net_chg_percent", None)
-            ts_raw = getattr(msg, "last_update_time", None)
+            seg = str(getattr(msg, "exchange_segment", "") or getattr(msg, "exchange", "") or "")
+            ltp = _safe_float(
+                getattr(msg, "last_traded_price", None) or getattr(msg, "index_value", None)
+            )
+            vol = _safe_int(
+                getattr(msg, "volume_traded_today", None) or getattr(msg, "volume", 0)
+            )
+            bid = _safe_float(
+                getattr(msg, "buy_price_1", None)
+                or getattr(msg, "best_bid_price", None)
+                or _extract_depth_level_price(getattr(msg, "buy", None), 0.0),
+                ltp,
+            )
+            ask = _safe_float(
+                getattr(msg, "sell_price_1", None)
+                or getattr(msg, "best_ask_price", None)
+                or _extract_depth_level_price(getattr(msg, "sell", None), 0.0),
+                ltp,
+            )
+            raw_pct = getattr(msg, "net_change_percent", None)
+            if raw_pct is None:
+                raw_pct = getattr(msg, "net_chg_percent", None)
+            pct = _safe_float(raw_pct) if raw_pct is not None else None
+            ts_raw = getattr(msg, "last_update_time", None) or getattr(msg, "last_trade_time", None)
 
         if ltp <= 0:
             return None
@@ -1040,10 +1205,19 @@ class KotakSFeedClient:
             ask=ask,
             volume=vol,
             last_updated_at=now,
-            change_pct=float(pct) if pct is not None else None,
+            change_pct=pct,
         )
         self.provider._cache[sym] = rec
         return rec
+
+    async def _sleep_or_stop(self, delay: float) -> None:
+        if self._stop_event is None:
+            await asyncio.sleep(delay)
+            return
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            return
 
     async def stream_symbols(
         self,
@@ -1055,58 +1229,69 @@ class KotakSFeedClient:
         if not tokens:
             return
         self._running = True
+        self._stop_event = asyncio.Event()
         self._stream_task = asyncio.current_task()
         attempt = 0
-        while self._running and attempt <= self.max_reconnect_attempts:
-            ws = self.provider.create_websocket_feed()
-            if ws is None:
-                self.last_error = "Kotak SFeedWebSocket unavailable (2FA session inactive)."
-                self._running = False
-                return
-            self._ws = ws
-            try:
-                async with ws as stream:
-                    self.connected = True
-                    await stream.subscribe_scrips(tokens)
-                    async for msg in stream:
-                        if not self._running:
-                            break
-                        rec = self.handle_feed_message(msg)
-                        if rec is not None and on_tick is not None:
-                            res = on_tick(rec)
-                            if inspect.isawaitable(res):
-                                await res
-                # Clean exit from stream (e.g. stop() called or server closed cleanly)
-                if not self._running:
-                    break
-                attempt += 1
-                self.reconnect_count += 1
-                if attempt > self.max_reconnect_attempts:
-                    break
-                await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
-            except asyncio.CancelledError:
-                self._running = False
-                self.connected = False
-                raise
-            except Exception as exc:
-                self.connected = False
-                self.last_error = f"SFeedWebSocket disconnected ({type(exc).__name__})"
-                if not self._running:
-                    break
-                attempt += 1
-                if attempt > self.max_reconnect_attempts:
-                    break
-                self.reconnect_count += 1
-                await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
-            finally:
-                self.connected = False
-                self._ws = None
-        self._running = False
-        self._stream_task = None
+        try:
+            while self._running and attempt <= self.max_reconnect_attempts:
+                ws = self.provider.create_websocket_feed()
+                if ws is None:
+                    self.last_error = "Kotak SFeedWebSocket unavailable (2FA session inactive)."
+                    self._running = False
+                    return
+                self._ws = ws
+                try:
+                    async with ws as stream:
+                        self.connected = True
+                        await stream.subscribe_scrips(tokens)
+                        async for msg in stream:
+                            if not self._running:
+                                break
+                            rec = self.handle_feed_message(msg)
+                            if rec is not None and on_tick is not None:
+                                res = on_tick(rec)
+                                if inspect.isawaitable(res):
+                                    await res
+                    # Clean exit from stream (e.g. stop() called or server closed cleanly)
+                    if not self._running:
+                        break
+                    attempt += 1
+                    if attempt > self.max_reconnect_attempts:
+                        break
+                    self.reconnect_count += 1
+                    await self._sleep_or_stop(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                except asyncio.CancelledError:
+                    self.connected = False
+                    if not self._running:
+                        # Cancelled intentionally by stop()
+                        break
+                    self._running = False
+                    raise
+                except Exception as exc:
+                    self.connected = False
+                    self.last_error = f"SFeedWebSocket disconnected ({type(exc).__name__})"
+                    if not self._running:
+                        break
+                    attempt += 1
+                    if attempt > self.max_reconnect_attempts:
+                        break
+                    self.reconnect_count += 1
+                    await self._sleep_or_stop(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                finally:
+                    self.connected = False
+                    self._ws = None
+        finally:
+            self._running = False
+            self.connected = False
+            self._ws = None
+            self._stream_task = None
+            self._stop_event = None
 
     def stop(self) -> None:
         self._running = False
         self.connected = False
+        if self._stop_event is not None:
+            self._stop_event.set()
         ws = self._ws
         if ws is not None:
             close_fn = getattr(ws, "close", None) or getattr(ws, "disconnect", None)
@@ -1118,3 +1303,19 @@ class KotakSFeedClient:
                         loop.create_task(res)
                 except RuntimeError:
                     pass
+        task = self._stream_task
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not None and not task.done() and task is not current:
+            task.cancel()
+
+    async def astop(self) -> None:
+        task = self._stream_task
+        self.stop()
+        if task is not None and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
