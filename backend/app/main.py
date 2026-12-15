@@ -360,6 +360,11 @@ def market_history(symbol: str, interval: str = "15m", days: int = 10):
     }
 
 
+@app.get("/api/market/expiries/{symbol}", dependencies=[Depends(verify_api_key)])
+def market_expiries(symbol: str = "NIFTY"):
+    return _failover.get_expiries(symbol.upper())
+
+
 @app.get("/api/market/option-chain/{symbol}", dependencies=[Depends(verify_api_key)])
 def option_chain(symbol: str = "NIFTY", expiry: Optional[str] = None):
     sym = symbol.upper()

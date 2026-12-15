@@ -54,8 +54,16 @@ def _login_kotak_from_environment(provider: Any, force: bool = False, timestamp:
     if provider.is_healthy() and not force:
         return True
     secret = os.getenv("KOTAK_TOTP_SECRET", "").strip()
-    if not secret or not provider.is_configured():
-        logger.warning("Kotak worker session not configured; set KOTAK_CONSUMER_KEY and KOTAK_TOTP_SECRET plus mobile/UCC/MPIN. Backup provider may be used.")
+    if not provider.is_configured():
+        logger.warning("Kotak worker session not configured; set KOTAK_CONSUMER_KEY (and optional TOTP/MPIN for WebSocket). Backup provider may be used.")
+        return False
+    if not secret:
+        if hasattr(provider, "enable_market_data_only"):
+            res = provider.enable_market_data_only()
+            if res.get("ok"):
+                logger.info("Kotak Neo consumer-key-only REST market-data mode enabled (no 2FA required).")
+                return True
+        logger.warning("Kotak TOTP secret missing and consumer-key-only init failed. Backup provider may be used.")
         return False
     try:
         code = _generate_totp_code(secret, timestamp=timestamp)

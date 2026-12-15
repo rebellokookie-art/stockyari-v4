@@ -694,7 +694,10 @@ class InstrumentMasterService:
     # Download & Sync from Kotak Neo (Primary) + Upstox (Backup)
     # ------------------------------------------------------------------
     def _fetch_kotak_segment(self, exchange_segment: str) -> Optional[List[Dict[str, Any]]]:
-        if self.kotak is None or not self.kotak.is_healthy():
+        if self.kotak is None:
+            return None
+        ensure_fn = getattr(self.kotak, '_ensure_rest_client', None)
+        if not self.kotak.is_healthy() and not (callable(ensure_fn) and ensure_fn()):
             return None
         if not self.kotak_limiter.acquire(timeout=5.0):
             raise RuntimeError("Kotak Neo rate limit reached while fetching scrip master.")

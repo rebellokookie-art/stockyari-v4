@@ -120,8 +120,8 @@ class MarketDataFailoverManager:
         cached_candidates: List[MarketDataRecord] = []
         invalid_seen = False
 
-        # 1. Try Primary: Kotak Neo
-        if self.kotak.is_healthy() or sym in self.kotak._cache:
+        # 1. Try Primary: Kotak Neo (2FA or consumer-key-only REST)
+        if self.kotak.is_healthy() or self.kotak._ensure_rest_client() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
             if rec.executable_at(sym, rec.received_timestamp, 15):
                 self.active_provider = self.kotak.provider_name()
@@ -204,7 +204,7 @@ class MarketDataFailoverManager:
         results: Dict[str, MarketDataRecord] = {}
         remaining = list(dict.fromkeys(norm_syms))
 
-        if self.kotak.is_healthy():
+        if self.kotak.is_healthy() or self.kotak._ensure_rest_client():
             k_res = self.kotak.get_quotes_batch(remaining, batch_size=batch_size)
             next_rem: List[str] = []
             for sym in remaining:
@@ -250,7 +250,7 @@ class MarketDataFailoverManager:
         sym = symbol.upper()
         cache_key = f"{sym}:{interval}:{days}"
         now = datetime.now(IST)
-        if self.kotak.is_healthy():
+        if self.kotak.is_healthy() or self.kotak._ensure_rest_client():
             candles = self.kotak.get_historical_candles(sym, interval=interval, days=days)
             if candles:
                 res = {
@@ -353,11 +353,42 @@ class MarketDataFailoverManager:
             res["lot_size"] = lot_size
         return res
 
+    def get_expiries(self, symbol: str = "NIFTY") -> Dict[str, Any]:
+        sym = symbol.upper()
+        now = datetime.now(IST)
+        if self.kotak.is_healthy() or self.kotak._ensure_rest_client():
+            exps = self.kotak.get_expiries(sym)
+            if exps:
+                return {
+                    "symbol": sym,
+                    "expiries": exps,
+                    "data_status": "LIVE",
+                    "provider": self.kotak.provider_name(),
+                    "last_updated_at": now.isoformat(),
+                }
+        if self.instrument_master is not None and self.instrument_master.has_instruments():
+            db_exp = self.instrument_master.get_expiries(sym)
+            if db_exp:
+                return {
+                    "symbol": sym,
+                    "expiries": db_exp,
+                    "data_status": "CACHED",
+                    "provider": "INSTRUMENT_MASTER",
+                    "last_updated_at": now.isoformat(),
+                }
+        return {
+            "symbol": sym,
+            "expiries": [],
+            "data_status": "UNAVAILABLE",
+            "provider": "NONE",
+            "last_updated_at": None,
+        }
+
     def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = False) -> Dict[str, Any]:
         sym = symbol.upper()
         key = f"{sym}:{expiry or 'nearest'}"
         for provider, expiry_arg in ((self.kotak, "expiry"), (self.upstox, "expiry_date")):
-            if not provider.is_healthy():
+            if not provider.is_healthy() and not (isinstance(provider, KotakNeoMarketDataProvider) and provider._ensure_rest_client()):
                 continue
             try:
                 raw = provider.get_option_chain(sym, **{expiry_arg: expiry})
@@ -424,6 +455,8 @@ class MarketDataFailoverManager:
             "kotak_neo": {
                 "configured": self.kotak.is_configured(),
                 "session_active": self.kotak.session_active,
+                "rest_ready": getattr(self.kotak, "rest_ready", False),
+                "ws_ready": self.kotak.is_ws_ready() if hasattr(self.kotak, "is_ws_ready") else self.kotak.session_active,
                 "healthy": self.kotak.is_healthy(),
                 "last_login_at": self.kotak.last_login_at,
                 "last_error": self.kotak.last_error,

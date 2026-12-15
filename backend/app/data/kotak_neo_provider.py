@@ -1,19 +1,23 @@
-"""Kotak Neo Primary Market Data Provider (kotakneoapi / neo_api_client).
+"""Kotak Neo Primary Market Data Provider (kotakneoapi 3.0.14 / neo_api_client).
 
 STRICT SAFETY RULE:
-- Used EXCLUSIVELY for market data, scrip master, historical candles, and option chains.
-- NEVER calls place_order, modify_order, or cancel_order.
+- Used EXCLUSIVELY for market data, scrip master, historical candles, option chains, and SFeed WebSocket.
+- NEVER executes or routes broker orders. PAPER_ONLY mode is immutable.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
+import math
 import os
 import time
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from app.data.providers import MarketDataProvider
 from app.data.rate_limiter import TokenBucketRateLimiter
 from app.models.schemas import DataStatus, MarketDataRecord
 
@@ -29,31 +33,92 @@ CORE_INDEX_FALLBACK: Dict[str, Dict[str, str]] = {
     "MIDCPNIFTY": {"exchange_segment": "nse_cm", "instrument_token": "NIFTY MID SELECT", "fo_segment": "nse_fo"},
 }
 
+# Kotak Neo historical_data max date range limits per interval (days)
+HISTORICAL_MAX_DAYS: Dict[str, int] = {
+    "1min": 30,
+    "3min": 30,
+    "5min": 30,
+    "10min": 60,
+    "15min": 60,
+    "30min": 90,
+    "60min": 90,
+    "D": 180,
+    "W": 180,
+}
+
+VALID_EXCHANGE_SEGMENTS = {
+    "nse_cm",
+    "bse_cm",
+    "nse_fo",
+    "bse_fo",
+    "mcx_fo",
+    "nse_com",
+    "cde_fo",
+}
+
 
 def _parse_exchange_ts(raw_ts: Any, fallback: datetime) -> datetime:
-    if not raw_ts:
-        return fallback
+    dt, _ = _parse_exchange_ts_with_status(raw_ts, fallback)
+    return dt
+
+
+def _parse_exchange_ts_with_status(raw_ts: Any, fallback: datetime) -> Tuple[datetime, bool]:
+    """Parse exchange timestamp. Returns (dt_ist, is_valid_exchange_ts)."""
+    if raw_ts is None or raw_ts == "" or str(raw_ts).strip() == "0":
+        return fallback, False
     if isinstance(raw_ts, (int, float)):
+        if raw_ts <= 0:
+            return fallback, False
         sec = raw_ts / 1000.0 if raw_ts > 1e12 else float(raw_ts)
-        return datetime.fromtimestamp(sec, tz=IST)
+        return datetime.fromtimestamp(sec, tz=IST), True
     if isinstance(raw_ts, str):
         s = raw_ts.strip()
-        for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        if s.isdigit():
+            val = int(s)
+            if val <= 0:
+                return fallback, False
+            sec = val / 1000.0 if val > 1e12 else float(val)
+            return datetime.fromtimestamp(sec, tz=IST), True
+        for fmt in (
+            "%Y-%m-%dT%H:%M:%S%z",
+            "%Y-%m-%dT%H:%M:%S",
+            "%d-%m-%Y %H:%M:%S",
+            "%Y-%m-%d %H:%M:%S",
+        ):
             try:
                 dt = datetime.strptime(s, fmt)
-                return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+                return (dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)), True
             except ValueError:
                 continue
         try:
             dt = datetime.fromisoformat(s)
-            return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+            return (dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)), True
         except ValueError:
-            return fallback
-    return fallback
+            return fallback, False
+    return fallback, False
 
 
-class KotakNeoMarketDataProvider:
-    """Primary market-data provider backed by Kotak-Neo/kotak-neo-python (NeoAPI)."""
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None or val == "":
+            return default
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        if val is None or val == "":
+            return default
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+class KotakNeoMarketDataProvider(MarketDataProvider):
+    """Primary market-data provider backed by official kotakneoapi >= 3.0.14 (NeoAPI)."""
 
     def __init__(
         self,
@@ -62,19 +127,26 @@ class KotakNeoMarketDataProvider:
         client_factory: Optional[Any] = None,
         instrument_master: Optional[Any] = None,
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
+        timeout: float = 10.0,
+        max_retries: int = 2,
     ):
-        self.consumer_key = consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "")
+        self.consumer_key = (consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "")).strip()
         self.environment = environment
         self._client_factory = client_factory
         self.instrument_master = instrument_master
-        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=8.0, burst=15)
+        self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=15.0, burst=25)
+        self.timeout = max(1.0, float(timeout))
+        self.max_retries = max(0, int(max_retries))
         self.client: Optional[Any] = None
         self.session_active: bool = False
+        self.rest_ready: bool = False
+        self._login_failed: bool = False
         self.last_login_at: Optional[str] = None
         self.last_error: Optional[str] = None
         self._failure_count: int = 0
         self._circuit_open_until: float = 0.0
         self._cache: Dict[str, MarketDataRecord] = {}
+        self._ws_client: Optional[Any] = None
 
     def set_instrument_master(self, instrument_master: Any) -> None:
         self.instrument_master = instrument_master
@@ -86,13 +158,71 @@ class KotakNeoMarketDataProvider:
         return bool(self.consumer_key)
 
     def is_healthy(self) -> bool:
-        return self.session_active and time.time() >= self._circuit_open_until
+        return (self.session_active or self.rest_ready) and time.time() >= self._circuit_open_until
+
+    def is_ws_ready(self) -> bool:
+        """SFeedWebSocket requires a completed 2FA session (edit_token & edit_sid)."""
+        return self.session_active and self.client is not None and time.time() >= self._circuit_open_until
 
     def _build_client(self) -> Any:
         if self._client_factory is not None:
-            return self._client_factory(consumer_key=self.consumer_key, environment=self.environment)
+            try:
+                return self._client_factory(
+                    consumer_key=self.consumer_key,
+                    environment=self.environment,
+                    timeout=self.timeout,
+                )
+            except TypeError:
+                return self._client_factory(
+                    consumer_key=self.consumer_key,
+                    environment=self.environment,
+                )
         from neo_api_client import NeoAPI
-        return NeoAPI(consumer_key=self.consumer_key, environment=self.environment)
+
+        return NeoAPI(
+            consumer_key=self.consumer_key,
+            environment=self.environment,
+            timeout=self.timeout,
+        )
+
+    def enable_market_data_only(self, consumer_key: str = "") -> Dict[str, Any]:
+        """Initialize REST market-data client using consumer_key only (no 2FA required)."""
+        if consumer_key:
+            self.consumer_key = consumer_key.strip()
+        if not self.consumer_key:
+            self.rest_ready = False
+            self.last_error = "Missing Kotak Neo consumer_key."
+            return {"ok": False, "error": self.last_error}
+        try:
+            self.client = self._build_client()
+            self.rest_ready = True
+            self._login_failed = False
+            self._failure_count = 0
+            self._circuit_open_until = 0.0
+            self.last_error = None
+            return {
+                "ok": True,
+                "provider": self.provider_name(),
+                "mode": "CONSUMER_KEY_REST",
+                "session_active": self.session_active,
+                "rest_ready": True,
+            }
+        except Exception as exc:
+            self.rest_ready = False
+            self.last_error = f"Kotak Neo REST client init failed ({type(exc).__name__})"
+            log.warning(self.last_error)
+            return {"ok": False, "error": self.last_error}
+
+    def _ensure_rest_client(self) -> bool:
+        """Ensure REST client is available for consumer-key-only market-data calls."""
+        if time.time() < self._circuit_open_until:
+            return False
+        if self.client is not None and (self.session_active or self.rest_ready):
+            return True
+        if self.is_configured() and not self._login_failed:
+            res = self.enable_market_data_only()
+            return bool(res.get("ok"))
+        return False
 
     def _resolve_symbol_meta(self, sym: str) -> Tuple[Optional[Dict[str, str]], bool]:
         """Resolve symbol via dynamic InstrumentMasterService first; return (meta, is_valid)."""
@@ -100,10 +230,12 @@ class KotakNeoMarketDataProvider:
         if self.instrument_master is not None and self.instrument_master.has_instruments():
             resolved = self.instrument_master.resolve_for_kotak(s_u)
             if resolved is not None and resolved.get("is_valid"):
-                return {
-                    "exchange_segment": resolved["exchange_segment"],
-                    "instrument_token": resolved["instrument_token"],
-                }, True
+                seg = str(resolved["exchange_segment"]).strip().lower()
+                if seg in VALID_EXCHANGE_SEGMENTS:
+                    return {
+                        "exchange_segment": seg,
+                        "instrument_token": str(resolved["instrument_token"]).strip(),
+                    }, True
             if s_u in CORE_INDEX_FALLBACK:
                 return CORE_INDEX_FALLBACK[s_u], True
             return None, False
@@ -115,37 +247,56 @@ class KotakNeoMarketDataProvider:
         return {"exchange_segment": "nse_cm", "instrument_token": s_u}, True
 
     @staticmethod
-    def _accepted(response):
+    def _accepted(response: Any) -> bool:
         if not isinstance(response, dict) or response.get("error") or response.get("Error"):
+            return False
+        if str(response.get("status", "")).upper() == "ERROR":
             return False
         data = response.get("data", response)
         if not isinstance(data, dict):
             return False
         status = str(data.get("status", "")).lower()
-        return status in {"ok", "success", "validated"} or (not status and bool(data.get("token") and data.get("sid")))
+        return status in {"ok", "success", "validated"} or (
+            not status and bool(data.get("token") and data.get("sid"))
+        )
 
     def login_totp(
         self,
-        totp: str,
+        totp: str = "",
         mobile_number: str = "",
         ucc: str = "",
         mpin: str = "",
         consumer_key: str = "",
     ) -> Dict[str, Any]:
         if consumer_key:
-            self.consumer_key = consumer_key
-        mobile = mobile_number or os.getenv("KOTAK_MOBILE_NUMBER", "")
-        client_ucc = ucc or os.getenv("KOTAK_UCC", "")
-        client_mpin = mpin or os.getenv("KOTAK_MPIN", "")
+            self.consumer_key = consumer_key.strip()
+        mobile = (mobile_number or os.getenv("KOTAK_MOBILE_NUMBER", "")).strip()
+        client_ucc = (ucc or os.getenv("KOTAK_UCC", "")).strip()
+        client_mpin = (mpin or os.getenv("KOTAK_MPIN", "")).strip()
+        totp_code = (totp or "").strip()
 
-        if not self.consumer_key or not mobile or not client_ucc or not totp or not client_mpin:
+        if not totp_code:
+            totp_secret = os.getenv("KOTAK_TOTP_SECRET", "").strip()
+            if totp_secret:
+                try:
+                    import pyotp
+
+                    totp_code = pyotp.TOTP(totp_secret.replace(" ", "")).now()
+                except Exception:
+                    totp_code = ""
+
+        if not self.consumer_key or not mobile or not client_ucc or not totp_code or not client_mpin:
             self.session_active = False
-            self.last_error = "Missing Kotak Neo credentials (consumer_key, mobile_number, ucc, totp, or mpin)."
+            self.rest_ready = False
+            self._login_failed = True
+            self.last_error = (
+                "Missing Kotak Neo credentials (consumer_key, mobile_number, ucc, totp, or mpin)."
+            )
             return {"ok": False, "error": self.last_error}
 
         try:
             client = self._build_client()
-            login_resp = client.totp_login(mobile_number=mobile, ucc=client_ucc, totp=totp.strip())
+            login_resp = client.totp_login(mobile_number=mobile, ucc=client_ucc, totp=totp_code)
             if not self._accepted(login_resp):
                 raise ValueError("Login rejected")
             validate_resp = client.totp_validate(mpin=client_mpin)
@@ -153,6 +304,8 @@ class KotakNeoMarketDataProvider:
                 raise ValueError("Validation rejected")
             self.client = client
             self.session_active = True
+            self.rest_ready = True
+            self._login_failed = False
             self._failure_count = 0
             self._circuit_open_until = 0.0
             self.last_login_at = datetime.now(IST).isoformat()
@@ -162,11 +315,14 @@ class KotakNeoMarketDataProvider:
                 "provider": self.provider_name(),
                 "logged_in_at": self.last_login_at,
                 "session_active": True,
+                "rest_ready": True,
                 "login_status": "ok",
                 "validate_status": "validated",
             }
         except Exception as exc:
             self.session_active = False
+            self.rest_ready = False
+            self._login_failed = True
             self.last_error = f"Kotak Neo TOTP login failed ({type(exc).__name__})"
             log.warning(self.last_error)
             return {"ok": False, "error": self.last_error}
@@ -176,7 +332,35 @@ class KotakNeoMarketDataProvider:
         self.last_error = reason
         if self._failure_count >= 3:
             self._circuit_open_until = time.time() + 60.0
-            log.warning("Kotak Neo circuit breaker opened for 60s after %d failures.", self._failure_count)
+            log.warning(
+                "Kotak Neo circuit breaker opened for 60s after %d failures.",
+                self._failure_count,
+            )
+
+    def _call_with_retry(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                resp = fn(*args, **kwargs)
+                if isinstance(resp, dict) and (resp.get("Error") or resp.get("error")):
+                    err_val = resp.get("Error") or resp.get("error")
+                    if attempt < self.max_retries and (
+                        "rate" in str(err_val).lower()
+                        or "429" in str(err_val)
+                        or "timeout" in str(err_val).lower()
+                    ):
+                        time.sleep(0.15 * (2**attempt))
+                        continue
+                return resp
+            except Exception as exc:
+                last_exc = exc
+                if attempt < self.max_retries:
+                    time.sleep(0.15 * (2**attempt))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
 
     def _cached_or_unavailable(self, sym: str, now: datetime) -> MarketDataRecord:
         cached = self._cache.get(sym)
@@ -191,38 +375,98 @@ class KotakNeoMarketDataProvider:
                 bid=cached.bid,
                 ask=cached.ask,
                 volume=cached.volume,
+                bid_qty=cached.bid_qty,
+                ask_qty=cached.ask_qty,
+                depth_bids=cached.depth_bids,
+                depth_asks=cached.depth_asks,
                 last_updated_at=cached.last_updated_at or cached.received_timestamp,
+                change_pct=cached.change_pct,
+                ohlc=cached.ohlc,
             )
         return MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.UNAVAILABLE)
 
     def _parse_quote_row(self, sym: str, row: Dict[str, Any], now: datetime) -> MarketDataRecord:
-        ltp = float(row.get("ltp") or row.get("last_traded_price") or 0.0)
+        ltp = _safe_float(row.get("ltp") or row.get("last_traded_price"), 0.0)
         if ltp <= 0:
             raise ValueError(f"Invalid LTP ({ltp}) for {sym}")
+
         depth_obj = row.get("depth") if isinstance(row.get("depth"), dict) else {}
         raw_buys = depth_obj.get("buy") or row.get("buy_depth") or []
         raw_sells = depth_obj.get("sell") or row.get("sell_depth") or []
         depth_bids = [
-            {"price": float(b.get("price") or 0.0), "qty": int(b.get("quantity") or b.get("qty") or 0)}
+            {
+                "price": _safe_float(b.get("price")),
+                "qty": _safe_int(b.get("quantity") or b.get("qty")),
+                "orders": _safe_int(b.get("orders")),
+            }
             for b in (raw_buys[:5] if isinstance(raw_buys, list) else [])
-            if float(b.get("price") or 0.0) > 0
+            if _safe_float(b.get("price")) > 0
         ]
         depth_asks = [
-            {"price": float(a.get("price") or 0.0), "qty": int(a.get("quantity") or a.get("qty") or 0)}
+            {
+                "price": _safe_float(a.get("price")),
+                "qty": _safe_int(a.get("quantity") or a.get("qty")),
+                "orders": _safe_int(a.get("orders")),
+            }
             for a in (raw_sells[:5] if isinstance(raw_sells, list) else [])
-            if float(a.get("price") or 0.0) > 0
+            if _safe_float(a.get("price")) > 0
         ]
-        bid = float(row.get("best_bid_price") or row.get("bid") or (depth_bids[0]["price"] if depth_bids else ltp))
-        ask = float(row.get("best_ask_price") or row.get("ask") or (depth_asks[0]["price"] if depth_asks else ltp))
-        bid_qty = int(row.get("best_bid_size") or row.get("total_buy_quantity") or sum(d["qty"] for d in depth_bids) or 0)
-        ask_qty = int(row.get("best_ask_size") or row.get("total_sell_quantity") or sum(d["qty"] for d in depth_asks) or 0)
-        vol = int(row.get("volume") or row.get("last_traded_quantity") or 0)
-        exch_ts = _parse_exchange_ts(
-            row.get("exchange_timestamp") or row.get("ltt") or row.get("last_traded_time") or row.get("timestamp"),
-            now,
+
+        bid = _safe_float(
+            row.get("best_bid_price") or row.get("bid") or (depth_bids[0]["price"] if depth_bids else ltp),
+            ltp,
         )
+        ask = _safe_float(
+            row.get("best_ask_price") or row.get("ask") or (depth_asks[0]["price"] if depth_asks else ltp),
+            ltp,
+        )
+        if bid > 0 and ask > 0 and bid > ask:
+            raise ValueError(f"Crossed bid/ask ({bid} > {ask}) for {sym}")
+
+        bid_qty = _safe_int(
+            row.get("best_bid_size")
+            or row.get("total_buy")
+            or row.get("total_buy_quantity")
+            or sum(d["qty"] for d in depth_bids)
+        )
+        ask_qty = _safe_int(
+            row.get("best_ask_size")
+            or row.get("total_sell")
+            or row.get("total_sell_quantity")
+            or sum(d["qty"] for d in depth_asks)
+        )
+        vol = _safe_int(
+            row.get("last_volume") or row.get("volume") or row.get("last_traded_quantity")
+        )
+
+        raw_ts = (
+            row.get("lstup_time")
+            or row.get("exchange_timestamp")
+            or row.get("ltt")
+            or row.get("last_traded_time")
+            or row.get("timestamp")
+        )
+        exch_ts, has_valid_ts = _parse_exchange_ts_with_status(raw_ts, now)
+        if raw_ts is not None and not has_valid_ts and str(raw_ts).strip() == "0":
+            # SDK 3.0.14 normalizes never-updated F&O timestamps to "0"; mark as delayed.
+            exch_ts = now - timedelta(seconds=60)
+
         delay_s = max(0.0, (now - exch_ts).total_seconds())
         status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+
+        raw_pct = row.get("per_change") if row.get("per_change") is not None else row.get("percentage_change")
+        change_pct = _safe_float(raw_pct) if raw_pct is not None else None
+
+        ohlc_parsed: Optional[Dict[str, float]] = None
+        if isinstance(row.get("ohlc"), dict):
+            o_raw = row["ohlc"]
+            o_val = _safe_float(o_raw.get("open"))
+            h_val = _safe_float(o_raw.get("high"))
+            l_val = _safe_float(o_raw.get("low"))
+            c_val = _safe_float(o_raw.get("close"))
+            if h_val > 0 or c_val > 0 or o_val > 0:
+                ohlc_parsed = {"open": o_val, "high": h_val, "low": l_val, "close": c_val}
+
         rec = MarketDataRecord(
             symbol=sym,
             ltp=ltp,
@@ -233,12 +477,13 @@ class KotakNeoMarketDataProvider:
             bid=bid,
             ask=ask,
             volume=vol,
-            change_pct=float(row["percentage_change"]) if row.get("percentage_change") is not None else None,
             bid_qty=bid_qty,
             ask_qty=ask_qty,
             depth_bids=depth_bids,
             depth_asks=depth_asks,
             last_updated_at=now,
+            change_pct=change_pct,
+            ohlc=ohlc_parsed,
         )
         self._cache[sym] = rec
         return rec
@@ -251,7 +496,7 @@ class KotakNeoMarketDataProvider:
         if not is_valid or meta is None:
             return MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
 
-        if not self.is_healthy() or self.client is None:
+        if not self._ensure_rest_client() or self.client is None:
             return self._cached_or_unavailable(sym, now)
 
         if not self.rate_limiter.acquire(timeout=2.0):
@@ -259,7 +504,8 @@ class KotakNeoMarketDataProvider:
             return self._cached_or_unavailable(sym, now)
 
         try:
-            resp = self.client.quotes(
+            resp = self._call_with_retry(
+                self.client.quotes,
                 instrument_tokens=[
                     {
                         "instrument_token": meta["instrument_token"],
@@ -268,6 +514,8 @@ class KotakNeoMarketDataProvider:
                 ],
                 quote_type="all",
             )
+            if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
+                raise ValueError(str(resp.get("error") or resp.get("Error")))
             data_list = resp.get("data") if isinstance(resp, dict) else resp
             if not data_list or not isinstance(data_list, list):
                 raise ValueError(f"Empty Kotak quote response for {sym}")
@@ -279,7 +527,7 @@ class KotakNeoMarketDataProvider:
             return self._cached_or_unavailable(sym, now)
 
     def get_quotes_batch(self, symbols: List[str], batch_size: int = 50) -> Dict[str, MarketDataRecord]:
-        """Batch-fetch quotes for many symbols respecting Kotak Neo API rate limits."""
+        """Batch-fetch quotes for many symbols respecting Kotak Neo 50-token & 25 req/s limits."""
         now = datetime.now(IST)
         results: Dict[str, MarketDataRecord] = {}
         valid_items: List[Tuple[str, Dict[str, str]]] = []
@@ -292,12 +540,13 @@ class KotakNeoMarketDataProvider:
             else:
                 valid_items.append((sym, meta))
 
-        if not self.is_healthy() or self.client is None:
+        if not self._ensure_rest_client() or self.client is None:
             for sym, _ in valid_items:
                 results[sym] = self._cached_or_unavailable(sym, now)
             return results
 
-        step = max(1, min(100, int(batch_size)))
+        # Kotak Neo backend enforces max 50 instrument tokens per quotes() call
+        step = max(1, min(50, int(batch_size)))
         for idx in range(0, len(valid_items), step):
             chunk = valid_items[idx : idx + step]
             if not self.rate_limiter.acquire(timeout=3.0):
@@ -310,25 +559,46 @@ class KotakNeoMarketDataProvider:
                 {"instrument_token": meta["instrument_token"], "exchange_segment": meta["exchange_segment"]}
                 for _, meta in chunk
             ]
-            seg_tok_to_sym = {(meta["exchange_segment"], meta["instrument_token"]): sym for sym, meta in chunk}
+            seg_tok_to_sym = {
+                (meta["exchange_segment"].lower(), str(meta["instrument_token"])): sym
+                for sym, meta in chunk
+            }
             tok_counts: Dict[str, int] = {}
             tok_to_sym: Dict[str, str] = {}
             for sym, meta in chunk:
-                t = meta["instrument_token"]
+                t = str(meta["instrument_token"])
                 tok_counts[t] = tok_counts.get(t, 0) + 1
                 tok_to_sym[t] = sym
             try:
-                resp = self.client.quotes(instrument_tokens=tokens_payload, quote_type="all")
+                resp = self._call_with_retry(
+                    self.client.quotes,
+                    instrument_tokens=tokens_payload,
+                    quote_type="all",
+                )
                 resp_now = datetime.now(IST)
+                if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
+                    raise ValueError(str(resp.get("error") or resp.get("Error")))
                 data_list = resp.get("data") if isinstance(resp, dict) else resp
                 if not isinstance(data_list, list):
                     raise ValueError("Invalid batch quote response from Kotak Neo")
                 matched_syms = set()
                 for row_idx, row in enumerate(data_list):
-                    tok = str(row.get("instrument_token") or row.get("exchange_token") or row.get("pSymbol") or "")
-                    seg = str(row.get("exchange_segment") or row.get("eSeg") or "")
+                    if not isinstance(row, dict):
+                        continue
+                    tok = str(
+                        row.get("instrument_token")
+                        or row.get("exchange_token")
+                        or row.get("pSymbol")
+                        or ""
+                    ).strip()
+                    seg = str(
+                        row.get("exchange_segment")
+                        or row.get("exchange")
+                        or row.get("eSeg")
+                        or ""
+                    ).strip().lower()
                     sym = seg_tok_to_sym.get((seg, tok)) if (seg and tok) else None
-                    if not sym and not seg and tok and tok_counts.get(tok, 0) == 1:
+                    if not sym and tok and tok_counts.get(tok, 0) == 1:
                         sym = tok_to_sym.get(tok)
                     if not sym and not tok and not seg and len(data_list) == len(chunk) == 1:
                         sym = chunk[row_idx][0]
@@ -364,11 +634,60 @@ class KotakNeoMarketDataProvider:
             "1d": "D",
             "day": "D",
             "D": "D",
+            "1w": "W",
+            "W": "W",
         }
         return mapping.get(interval, interval)
 
-    def get_historical_candles(self, symbol: str, interval: str = "15m", days: int = 30) -> Optional[List[Dict[str, Any]]]:
-        if not self.is_healthy() or self.client is None:
+    @staticmethod
+    def _normalize_candles(raw_candles: Any) -> Optional[List[Dict[str, Any]]]:
+        """Normalize SDK 3.0.14 positional rows [ts, o, h, l, c, v, oi?] and legacy dict rows."""
+        if not isinstance(raw_candles, list) or not raw_candles:
+            return None
+        normalized: List[Dict[str, Any]] = []
+        for item in raw_candles:
+            if isinstance(item, (list, tuple)) and len(item) >= 5:
+                ts = str(item[0])
+                o = _safe_float(item[1])
+                h = _safe_float(item[2])
+                l = _safe_float(item[3])
+                c = _safe_float(item[4])
+                v = _safe_int(item[5]) if len(item) > 5 else 0
+                if c <= 0 or h < l:
+                    continue
+                row_dict: Dict[str, Any] = {
+                    "ts": ts,
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v,
+                }
+                if len(item) > 6 and item[6] is not None:
+                    row_dict["oi"] = _safe_int(item[6])
+                normalized.append(row_dict)
+            elif isinstance(item, dict):
+                c = _safe_float(item.get("close"))
+                o = _safe_float(item.get("open"), c)
+                h = _safe_float(item.get("high"), max(o, c))
+                l = _safe_float(item.get("low"), min(o, c))
+                v = _safe_int(item.get("volume"))
+                if c <= 0 or h < l:
+                    continue
+                normalized.append({
+                    "ts": str(item.get("ts") or item.get("timestamp") or ""),
+                    "open": o,
+                    "high": h,
+                    "low": l,
+                    "close": c,
+                    "volume": v,
+                })
+        return normalized if normalized else None
+
+    def get_historical_candles(
+        self, symbol: str, interval: str = "15m", days: int = 30
+    ) -> Optional[List[Dict[str, Any]]]:
+        if not self._ensure_rest_client() or self.client is None:
             return None
         sym = symbol.upper()
         meta, is_valid = self._resolve_symbol_meta(sym)
@@ -377,58 +696,129 @@ class KotakNeoMarketDataProvider:
         if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
-            from_dt = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
-            to_dt = datetime.now(IST).strftime("%Y-%m-%d")
             kotak_interval = self._map_kotak_interval(interval)
+            max_days = HISTORICAL_MAX_DAYS.get(kotak_interval, 30)
+            clamped_days = max(1, min(int(days), max_days))
+            from_dt = (datetime.now(IST) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
+            to_dt = datetime.now(IST).strftime("%Y-%m-%d")
             neosymbol = f"{meta['exchange_segment']}|{meta['instrument_token']}"
             try:
-                resp = self.client.historical_data(
+                resp = self._call_with_retry(
+                    self.client.historical_data,
                     neosymbol=neosymbol,
                     interval=kotak_interval,
                     from_date=from_dt,
                     to_date=to_dt,
                 )
             except TypeError:
-                resp = self.client.historical_data(
+                resp = self._call_with_retry(
+                    self.client.historical_data,
                     exchange_segment=meta["exchange_segment"],
                     instrument_token=meta["instrument_token"],
                     interval=interval,
                     from_date=from_dt,
                     to_date=to_dt,
                 )
-            candles = resp.get("data") if isinstance(resp, dict) else (resp if isinstance(resp, list) else None)
-            return candles if isinstance(candles, list) and candles else None
+            if isinstance(resp, dict):
+                if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
+                    return None
+                data_obj = resp.get("data")
+                if isinstance(data_obj, dict) and isinstance(data_obj.get("candles"), list):
+                    raw_candles = data_obj["candles"]
+                elif isinstance(data_obj, list):
+                    raw_candles = data_obj
+                elif isinstance(resp.get("candles"), list):
+                    raw_candles = resp["candles"]
+                else:
+                    raw_candles = None
+            elif isinstance(resp, list):
+                raw_candles = resp
+            else:
+                raw_candles = None
+            return self._normalize_candles(raw_candles)
         except Exception as exc:
             self._record_failure(f"Kotak historical error: {exc}")
             return None
 
-    def get_expiries(self, symbol: str) -> Optional[List[str]]:
-        """Fetch available F&O expiry dates via dynamic DB or Kotak Neo v2 expiries() endpoint."""
+    def get_expiries(self, symbol: str, instrument_type: str = "option") -> Optional[List[str]]:
+        """Fetch available F&O expiry dates via dynamic DB or Kotak Neo expiries() endpoint."""
         sym = symbol.upper()
         if self.instrument_master is not None and self.instrument_master.has_instruments():
             db_exp = self.instrument_master.get_expiries(sym)
             if db_exp:
                 return db_exp
-        if not self.is_healthy() or self.client is None or not hasattr(self.client, "expiries"):
+        if not self._ensure_rest_client() or self.client is None or not hasattr(self.client, "expiries"):
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
-            resp = self.client.expiries(exchange="nse_fo", underlying=sym, instrument_type="option")
-            data = resp.get("data") if isinstance(resp, dict) else resp
+            resp = self._call_with_retry(
+                self.client.expiries,
+                exchange="nse_fo",
+                underlying=sym,
+                instrument_type=instrument_type,
+            )
+            if isinstance(resp, dict):
+                if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
+                    return None
+                data = resp.get("expiries") if isinstance(resp.get("expiries"), list) else resp.get("data")
+            elif isinstance(resp, list):
+                data = resp
+            else:
+                data = None
             if isinstance(data, list) and data:
-                return [str(x) for x in data]
+                cleaned = [str(x).strip() for x in data if str(x).strip()]
+                return sorted(set(cleaned)) if cleaned else None
             return None
         except Exception as exc:
             self._record_failure(f"Kotak expiries error: {exc}")
             return None
 
-    def get_scrip_master(self, exchange_segment: str = "nse_cm") -> Optional[Any]:
-        """Download scrip master CSV URL / file via official Kotak Neo v2 scrip_master()."""
-        if not self.is_healthy() or self.client is None or not hasattr(self.client, "scrip_master"):
+    def get_scrip_master(self, exchange_segment: Optional[str] = "nse_cm") -> Optional[Any]:
+        """Download scrip master CSV URL / file via official Kotak Neo scrip_master()."""
+        if not self._ensure_rest_client() or self.client is None or not hasattr(self.client, "scrip_master"):
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
-            return self.client.scrip_master(exchange_segment=exchange_segment)
+            return self._call_with_retry(self.client.scrip_master, exchange_segment=exchange_segment)
         except Exception as exc:
             self._record_failure(f"Kotak scrip_master error: {exc}")
+            return None
+
+    def search_scrip(
+        self,
+        exchange_segment: str,
+        symbol: str = "",
+        expiry: Optional[str] = None,
+        option_type: Optional[str] = None,
+        strike_price: Optional[str] = None,
+        ignore_50multiple: bool = True,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Search scrips via official Kotak Neo search_scrip() (consumer_key-only)."""
+        if not exchange_segment or not self._ensure_rest_client() or self.client is None:
+            return None
+        if not hasattr(self.client, "search_scrip"):
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
+            return None
+        try:
+            resp = self._call_with_retry(
+                self.client.search_scrip,
+                exchange_segment=exchange_segment,
+                symbol=symbol,
+                expiry=expiry,
+                option_type=option_type,
+                strike_price=strike_price,
+                ignore_50multiple=ignore_50multiple,
+            )
+            if isinstance(resp, list):
+                return resp
+            if isinstance(resp, dict) and isinstance(resp.get("data"), list):
+                return resp["data"]
+            return None
+        except Exception as exc:
+            self._record_failure(f"Kotak search_scrip error: {exc}")
             return None
 
     def create_websocket_feed(
@@ -437,23 +827,98 @@ class KotakNeoMarketDataProvider:
         on_error: Optional[Any] = None,
         on_open: Optional[Any] = None,
         on_close: Optional[Any] = None,
+        **kwargs: Any,
     ) -> Optional[Any]:
-        """Create read-only market data WebSocket stream via official Kotak Neo v2 SDK."""
-        if not self.is_healthy() or self.client is None or not hasattr(self.client, "create_websocket"):
+        """Create read-only SFeedWebSocket stream via official Kotak Neo 3.0.14 SDK (requires 2FA)."""
+        if not self.is_ws_ready() or not hasattr(self.client, "create_websocket"):
             return None
         try:
-            return self.client.create_websocket(
-                on_message=on_message,
-                on_error=on_error,
-                on_open=on_open,
-                on_close=on_close,
-            )
+            sig = inspect.signature(self.client.create_websocket)
+            params = sig.parameters
+            if "on_message" in params:
+                return self.client.create_websocket(
+                    on_message=on_message,
+                    on_error=on_error,
+                    on_open=on_open,
+                    on_close=on_close,
+                )
+            return self.client.create_websocket(**kwargs)
         except Exception as exc:
             self._record_failure(f"Kotak websocket init error: {exc}")
             return None
 
-    def get_option_chain(self, symbol: str, expiry: Optional[str] = None, count: int = 40) -> Optional[List[Dict[str, Any]]]:
-        if not self.is_healthy() or self.client is None:
+    @staticmethod
+    def _normalize_sdk_option_chain(
+        sym: str, data_obj: Dict[str, Any], target_expiry: Optional[str]
+    ) -> Optional[Dict[str, Any]]:
+        """Normalize SDK 3.0.14 option_chain() dict {common_data, call, put} into strike rows."""
+        common = data_obj.get("common_data") if isinstance(data_obj.get("common_data"), dict) else {}
+        calls = data_obj.get("call") if isinstance(data_obj.get("call"), list) else []
+        puts = data_obj.get("put") if isinstance(data_obj.get("put"), list) else []
+        if not calls and not puts:
+            return None
+
+        lot_size = _safe_int(common.get("mktLot"), 0)
+        resolved_expiry = str(common.get("expiryDt") or target_expiry or "").strip() or None
+        by_strike: Dict[float, Dict[str, Any]] = {}
+
+        def _ensure_row(strike_val: float) -> Dict[str, Any]:
+            if strike_val not in by_strike:
+                by_strike[strike_val] = {
+                    "strike": strike_val,
+                    "ce_ltp": 0.0,
+                    "pe_ltp": 0.0,
+                    "ce_oi": 0,
+                    "pe_oi": 0,
+                    "ce_vol": 0,
+                    "pe_vol": 0,
+                    "ce_iv": 15.0,
+                    "pe_iv": 15.0,
+                }
+                if lot_size > 0:
+                    by_strike[strike_val]["lot_size"] = lot_size
+                if resolved_expiry:
+                    by_strike[strike_val]["expiry"] = resolved_expiry
+            return by_strike[strike_val]
+
+        for side_key, items in (("ce", calls), ("pe", puts)):
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                inst = entry.get("instrument") if isinstance(entry.get("instrument"), dict) else {}
+                quote = entry.get("quote") if isinstance(entry.get("quote"), dict) else {}
+                oi_obj = entry.get("openInterest") if isinstance(entry.get("openInterest"), dict) else {}
+                strike = _safe_float(inst.get("strikePrice"))
+                if strike <= 0:
+                    continue
+                row = _ensure_row(strike)
+                row[f"{side_key}_ltp"] = _safe_float(quote.get("ltp"))
+                row[f"{side_key}_vol"] = _safe_int(quote.get("volume"))
+                row[f"{side_key}_oi"] = _safe_int(oi_obj.get("current"))
+                row[f"{side_key}_oi_change"] = _safe_int(oi_obj.get("change"))
+                row[f"{side_key}_symbol"] = str(inst.get("symbol") or "")
+                neo_sym = str(inst.get("neoSymbol") or "")
+                if "|" in neo_sym:
+                    row[f"{side_key}_token"] = neo_sym.split("|", 1)[1]
+                if inst.get("moneyness") == "ATM":
+                    row["is_atm"] = True
+
+        rows = [by_strike[k] for k in sorted(by_strike.keys())]
+        if not rows:
+            return None
+        res: Dict[str, Any] = {"symbol": sym, "chain": rows, "data_status": "LIVE"}
+        if resolved_expiry:
+            res["expiry"] = resolved_expiry
+        if lot_size > 0:
+            res["lot_size"] = lot_size
+        return res
+
+    def get_option_chain(
+        self, symbol: str, expiry: Optional[str] = None, count: int = 40
+    ) -> Optional[Any]:
+        if not self._ensure_rest_client() or self.client is None:
+            return None
+        if not self.rate_limiter.acquire(timeout=2.0):
             return None
         try:
             sym = symbol.upper()
@@ -462,7 +927,8 @@ class KotakNeoMarketDataProvider:
                 exps = self.get_expiries(sym)
                 target_expiry = exps[0] if exps else None
             try:
-                resp = self.client.option_chain(
+                resp = self._call_with_retry(
+                    self.client.option_chain,
                     exchange="nse_fo",
                     underlying=sym,
                     expiry=target_expiry,
@@ -470,9 +936,151 @@ class KotakNeoMarketDataProvider:
                     count=count,
                 )
             except TypeError:
-                resp = self.client.option_chain(symbol=sym, expiry=target_expiry)
-            data = resp.get("data") if isinstance(resp, dict) else (resp if isinstance(resp, list) else None)
-            return data if isinstance(data, list) and data else None
+                resp = self._call_with_retry(
+                    self.client.option_chain,
+                    symbol=sym,
+                    expiry=target_expiry,
+                )
+
+            if isinstance(resp, dict):
+                if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
+                    return None
+                data = resp.get("data")
+                if isinstance(data, dict) and ("call" in data or "put" in data):
+                    return self._normalize_sdk_option_chain(sym, data, target_expiry)
+                if isinstance(data, list) and data:
+                    return data
+            if isinstance(resp, list) and resp:
+                return resp
+            return None
         except Exception as exc:
             self._record_failure(f"Kotak option_chain error: {exc}")
             return None
+
+
+class KotakSFeedClient:
+    """Async SFeedWebSocket manager with automatic reconnection and MarketDataRecord cache updates."""
+
+    def __init__(
+        self,
+        provider: KotakNeoMarketDataProvider,
+        reconnect_delay: float = 2.0,
+        max_reconnect_attempts: int = 5,
+    ):
+        self.provider = provider
+        self.reconnect_delay = max(0.2, float(reconnect_delay))
+        self.max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._running = False
+        self._ws: Optional[Any] = None
+        self.connected: bool = False
+        self.reconnect_count: int = 0
+        self.last_error: Optional[str] = None
+        self._token_to_symbol: Dict[str, str] = {}
+
+    def _build_ws_tokens(self, symbols: List[str]) -> List[Any]:
+        from neo_api_client.websocket.feed import WsToken
+
+        tokens: List[Any] = []
+        self._token_to_symbol.clear()
+        for sym in symbols:
+            s_u = sym.strip().upper()
+            meta, is_valid = self.provider._resolve_symbol_meta(s_u)
+            if not is_valid or not meta:
+                continue
+            seg = meta["exchange_segment"]
+            tok = str(meta["instrument_token"])
+            tokens.append(WsToken(seg, tok))
+            self._token_to_symbol[f"{seg}|{tok}"] = s_u
+            self._token_to_symbol[tok] = s_u
+        return tokens
+
+    def handle_feed_message(self, msg: Any) -> Optional[MarketDataRecord]:
+        """Normalize an SFeedMessage / SFeedIndex (or dict) into MarketDataRecord & cache it."""
+        now = datetime.now(IST)
+        if isinstance(msg, dict):
+            tok = str(msg.get("instrument_token") or msg.get("tk") or "")
+            seg = str(msg.get("exchange_segment") or msg.get("e") or "")
+            ltp = _safe_float(msg.get("last_traded_price") or msg.get("ltp"))
+            vol = _safe_int(msg.get("volume") or msg.get("v"))
+            bid = _safe_float(msg.get("best_bid_price") or msg.get("bp"), ltp)
+            ask = _safe_float(msg.get("best_ask_price") or msg.get("sp"), ltp)
+            pct = _safe_float(msg.get("net_chg_percent")) if msg.get("net_chg_percent") is not None else None
+            ts_raw = msg.get("last_update_time") or msg.get("exchange_timestamp")
+        else:
+            tok = str(getattr(msg, "instrument_token", "") or getattr(msg, "token", "") or "")
+            seg = str(getattr(msg, "exchange", "") or getattr(msg, "exchange_segment", "") or "")
+            ltp = _safe_float(getattr(msg, "last_traded_price", None) or getattr(msg, "index_value", None))
+            vol = _safe_int(getattr(msg, "volume", 0))
+            bid = _safe_float(getattr(msg, "best_bid_price", None), ltp)
+            ask = _safe_float(getattr(msg, "best_ask_price", None), ltp)
+            pct = getattr(msg, "net_chg_percent", None)
+            ts_raw = getattr(msg, "last_update_time", None)
+
+        if ltp <= 0:
+            return None
+        sym = self._token_to_symbol.get(f"{seg}|{tok}") or self._token_to_symbol.get(tok)
+        if not sym:
+            return None
+        exch_ts, _ = _parse_exchange_ts_with_status(ts_raw, now)
+        rec = MarketDataRecord(
+            symbol=sym,
+            ltp=ltp,
+            source=self.provider.provider_name(),
+            exchange_timestamp=exch_ts,
+            received_timestamp=now,
+            status=DataStatus.LIVE,
+            bid=bid,
+            ask=ask,
+            volume=vol,
+            last_updated_at=now,
+            change_pct=float(pct) if pct is not None else None,
+        )
+        self.provider._cache[sym] = rec
+        return rec
+
+    async def stream_symbols(
+        self,
+        symbols: List[str],
+        on_tick: Optional[Callable[[MarketDataRecord], Any]] = None,
+    ) -> None:
+        """Connect to SFeedWebSocket, subscribe to symbols, and auto-reconnect on drop."""
+        tokens = self._build_ws_tokens(symbols)
+        if not tokens:
+            return
+        self._running = True
+        attempt = 0
+        while self._running and attempt <= self.max_reconnect_attempts:
+            ws = self.provider.create_websocket_feed(
+                reconnect_delay=self.reconnect_delay,
+                max_reconnect_attempts=self.max_reconnect_attempts,
+            )
+            if ws is None:
+                self.last_error = "Kotak SFeedWebSocket unavailable (2FA session inactive)."
+                return
+            self._ws = ws
+            try:
+                async with ws as stream:
+                    self.connected = True
+                    await stream.subscribe_scrips(tokens)
+                    attempt = 0
+                    async for msg in stream:
+                        if not self._running:
+                            break
+                        rec = self.handle_feed_message(msg)
+                        if rec is not None and on_tick is not None:
+                            res = on_tick(rec)
+                            if inspect.isawaitable(res):
+                                await res
+            except Exception as exc:
+                self.connected = False
+                self.last_error = f"SFeedWebSocket disconnected ({type(exc).__name__})"
+                attempt += 1
+                self.reconnect_count += 1
+                if self._running and attempt <= self.max_reconnect_attempts:
+                    await asyncio.sleep(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+            finally:
+                self.connected = False
+                self._ws = None
+
+    def stop(self) -> None:
+        self._running = False
