@@ -182,6 +182,45 @@ class IndependentAgentManager:
             "trade_review": TradeReviewAgent(),
         }
 
+    def _symbols_for_cycle(self, profile: AgentProfile, failover: Any, runtime: Dict[str, Any]) -> List[str]:
+        """Use a rotating slice of the validated instrument master for equity agents.
+
+        Options remain limited to supported index underlyings because option-chain
+        analysis needs an index/underlying contract rather than arbitrary cash symbols.
+        The six-symbol slice bounds provider load while cycling through the full
+        active universe over repeated worker ticks.
+        """
+        if profile.eligible_asset_types == [AssetType.OPTIONS]:
+            return list(profile.watchlist)
+
+        page_size = 6
+        agent_index = TEN_AGENT_IDS.index(profile.agent_id) if profile.agent_id in TEN_AGENT_IDS else 0
+        offset = int(runtime.get("universe_offset", agent_index * page_size) or 0)
+        try:
+            symbols = failover.get_active_universe(limit=page_size, offset=offset)
+            if not symbols and offset:
+                offset = 0
+                symbols = failover.get_active_universe(limit=page_size, offset=0)
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            log.warning("Dynamic instrument universe unavailable for %s: %s", profile.agent_id, exc)
+            symbols = []
+
+        normalized = list(dict.fromkeys(
+            str(symbol).strip().upper()
+            for symbol in (symbols or [])
+            if str(symbol).strip()
+        ))
+        if normalized:
+            runtime["universe_offset"] = offset + len(normalized) if len(normalized) >= page_size else 0
+            runtime["scan_universe_source"] = "DYNAMIC_INSTRUMENT_MASTER"
+            return normalized
+
+        # Fall back to profile seeds only if the master cannot supply a valid page.
+        # This fallback does not create or use SAMPLE market data.
+        runtime["scan_universe_source"] = "PROFILE_FALLBACK"
+        runtime["universe_offset"] = 0
+        return list(profile.watchlist)
+
     def _load_runtime(self, agent_id: str) -> Dict[str, Any]:
         key = f"{self.STATE_PREFIX}{agent_id}"
         saved = self.ledger.load_state(key) if self.ledger.check_health() else None
@@ -598,7 +637,8 @@ class IndependentAgentManager:
         signals: List[Dict[str, Any]] = []
         opened_trade: Optional[Dict[str, Any]] = None
 
-        for sym in profile.watchlist:
+        scan_symbols = self._symbols_for_cycle(profile, failover, runtime)
+        for sym in scan_symbols:
             prop, q, sig = self._build_proposal_for_symbol(
                 profile, sym, failover, regime, macro, now, avail_cap
             )
@@ -655,7 +695,7 @@ class IndependentAgentManager:
             self._record_decision(
                 runtime,
                 now.isoformat(),
-                profile.watchlist[0],
+                scan_symbols[0] if scan_symbols else "-",
                 "WAIT",
                 "No qualifying high-conviction setup passed entry & risk filters.",
             )
@@ -671,6 +711,8 @@ class IndependentAgentManager:
             "closed_positions": closed_ids,
             "trailed_positions": trailed_ids,
             "opened_trade": opened_trade,
+            "scan_symbols": scan_symbols,
+            "scan_universe_source": runtime.get("scan_universe_source", "PROFILE_FALLBACK"),
             "signals": signals,
         }
 
