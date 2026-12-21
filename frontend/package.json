@@ -1,7 +1,7 @@
 {
-  "name": "stockyari-v4-pwa",
+  "name": "stockyari-v5-pwa",
   "private": true,
-  "version": "4.0.0",
+  "version": "5.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0 --port 5173",
