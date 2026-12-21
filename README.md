@@ -1,6 +1,8 @@
-# MY STOCK YAARI AI (StockYari V4.6)
+# MY STOCK YAARI AI (StockYari V5.0.0)
 
 Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PAPER_ONLY` permanently enforced).
+
+Release version: **5.0.0** across backend, PWA, Android, and CI release metadata. Independent equity agents rotate through the active instrument master in bounded six-symbol pages; the options specialist stays on supported index underlyings.
 
 ## Non-Negotiable Safety Rules
 - **100% PAPER_ONLY**: Never places real broker orders or calls `place_order()`.
