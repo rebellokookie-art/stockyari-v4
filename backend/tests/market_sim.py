@@ -107,7 +107,9 @@ def build_stack(market, db=":memory:"):
     """The worker's real object graph on top of the simulated broker."""
     ledger = PersistentLedgerStore(db)
     unlimited = TokenBucketRateLimiter(rate_per_sec=1e6, burst=10**6)  # it paces on real time, not simulated time
-    kotak = KotakNeoMarketDataProvider(consumer_key="ck", client_factory=lambda **kw: market, rate_limiter=unlimited)
+    kotak = KotakNeoMarketDataProvider(
+        consumer_key="ck", client_factory=lambda **kw: market, rate_limiter=unlimited, history_limiter=unlimited
+    )
     master = InstrumentMasterService(ledger.SessionLocal)
     master.ingest_segment_records([listing(sym, tok) for tok, sym in market.tokens.items()], "nse_cm", "KOTAK_NEO_API")
     failover = MarketDataFailoverManager(

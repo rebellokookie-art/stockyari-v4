@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from app.alerts.telegram import TelegramNotifier, format_inr
 from app.autonomy.orchestrator import AutonomousOrchestrator
+from app.data.instrument_master import InstrumentMasterService
 from app.data.failover_manager import MarketDataFailoverManager
 from app.data.kotak_neo_provider import KotakNeoMarketDataProvider
 from app.main import app, _failover
@@ -222,6 +223,12 @@ class TestStockYariV41TelegramAndWorkflow(unittest.TestCase):
         mock_http.post.return_value = MagicMock(status_code=200)
         notifier = TelegramNotifier(bot_token="tok", chat_id="123", enabled=True, http_client=mock_http)
         orch = AutonomousOrchestrator(ledger, notifier=notifier)
+        master = InstrumentMasterService(ledger.SessionLocal)
+        master.ingest_segment_records(
+            [{"exchange": "NSE", "instrument_type": "EQUITY", "trading_symbol": "RELIANCE", "kotak_token": "2885"}],
+            "nse_cm", "KOTAK_NEO_API",
+        )
+        failover.set_instrument_master(master)
 
         now = datetime(2026, 12, 11, 10, 30, tzinfo=IST)
         with patch("app.data.kotak_neo_provider.datetime", wraps=datetime) as clock:

@@ -16,8 +16,8 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.alerts.telegram import TelegramNotifier
 from app.autonomy.independent_agents import IndependentAgentManager
 from app.autonomy.orchestrator import AutonomousOrchestrator
-from app.config import RISK_POLICY
-from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, DEFAULT_UNIVERSE, MarketDataFailoverManager
+from app.config import APP_VERSION, RISK_POLICY
+from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, MarketDataFailoverManager
 from app.data.instrument_master import InstrumentMasterService
 from app.data.nse_calendar import is_nse_trading_day
 from app.intelligence.fii_dii_collector import FiiDiiCollector
@@ -32,6 +32,11 @@ from app.strategies.options_engine import generate_options_candidates
 from app.strategies.swing import evaluate_swing_setup
 
 IST = ZoneInfo("Asia/Kolkata")
+
+# Brokers serve about one candle request per second, so each tick analyses only the page's biggest movers.
+SCAN_CANDLE_LIMIT = 25
+POSITION_CHECK_SECONDS = 10
+INSTRUMENT_SYNC_TIME = time(8, 45)
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("stockyari-worker")
 
@@ -141,15 +146,20 @@ def build_scanner_candidates(
 
     # 2. Equity Intraday & Swing Candidates
     inst_master = getattr(failover, "instrument_master", None)
+    tradable = []
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
+            continue
+        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.delay_seconds > 15:
             continue
         if inst_master is not None and inst_master.has_instruments():
             inst = inst_master.get_instrument(sym)
             if inst is None or not inst.get("is_active", True) or not inst.get("is_valid", True):
                 continue
-        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.delay_seconds > 15:
-            continue
+        tradable.append((sym, q))
+    tradable.sort(key=lambda item: abs(item[1].change_pct or 0.0), reverse=True)
+    broker_has_delivery_data = True
+    for sym, q in tradable[:SCAN_CANDLE_LIMIT]:
         hist = failover.get_historical_candles(sym, interval="15m", days=10)
         candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
 
@@ -237,6 +247,8 @@ def build_scanner_candidates(
                         "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%, Flow={oflow.get('pressure', 'BALANCED')}",
                     })
     
+        if not broker_has_delivery_data:
+            continue
         swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
         sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
         if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
@@ -248,6 +260,8 @@ def build_scanner_candidates(
                 if delivery_qty is not None and traded_qty:
                     delivery_pct_raw = (float(delivery_qty) / float(traded_qty)) * 100.0
 
+            # This scan needs delivery volumes. A feed that lacks them for one stock lacks them for all.
+            broker_has_delivery_data = delivery_pct_raw is not None
             stock_base = float(sw_candles[-20]["close"])
             nifty_base = float(nifty_closes[-20])
             stock_last = float(sw_candles[-1]["close"])
@@ -289,6 +303,50 @@ def build_scanner_candidates(
     return candidates
 
 
+def _reprice_candidates(candidates: List[Dict[str, Any]], quotes: Dict[str, Any], now: datetime) -> List[Dict[str, Any]]:
+    """Move equity entries to the current price; the scan that found them may have taken a minute."""
+    current = []
+    for cand in candidates:
+        if cand["asset_type"] != AssetType.OPTIONS:
+            quote = quotes.get(cand["symbol"])
+            if quote is None or not quote.executable_at(cand["symbol"], now, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+                continue
+            cand["entry_price"] = quote.ltp
+            direction = 1 if cand["side"] == Side.BUY else -1
+            reward = (cand["target_price"] - quote.ltp) * direction
+            risk = (quote.ltp - cand["stop_loss"]) * direction
+            if risk <= 0 or reward < risk:
+                continue  # the move has already happened, or already failed
+        current.append(cand)
+    return current
+
+
+def run_position_monitor(
+    orchestrator: AutonomousOrchestrator, failover: MarketDataFailoverManager, now_ist: Optional[datetime] = None
+) -> List[str]:
+    """Check stops and targets between scans, which can take a minute because candles are rate-limited."""
+    now = (now_ist or datetime.now(IST)).astimezone(IST)
+    if not is_nse_market_hours(now) or not is_nse_trading_day(now)[0] or not orchestrator.ledger.check_health():
+        return []
+    open_syms = list(dict.fromkeys(t["symbol"] for t in orchestrator.ledger.get_open_trades()))
+    if not open_syms:
+        return []
+    quotes = failover.get_quotes_batch(open_syms)
+    return orchestrator._monitor_open_positions(now_ist or datetime.now(IST), quotes)
+
+
+def sync_missing_instruments(master: InstrumentMasterService, now_ist: Optional[datetime] = None) -> List[str]:
+    """Sync the segments that lack today's catalogue; a failed or missed 08:45 sync is retried this way."""
+    now = (now_ist or datetime.now(IST)).astimezone(IST)
+    due = datetime.combine(now.date(), INSTRUMENT_SYNC_TIME, tzinfo=IST)
+    if master.has_instruments() and (now < due or now.weekday() >= 5):
+        return []
+    missing = master.segments_not_synced_since(due if now >= due else now)
+    if missing:
+        master.sync_all(segments=missing)
+    return missing
+
+
 def run_single_worker_tick(
     orchestrator: AutonomousOrchestrator,
     failover: MarketDataFailoverManager,
@@ -320,8 +378,6 @@ def run_single_worker_tick(
         dynamic_syms = failover.get_active_universe(limit=60)
     if dynamic_syms and is_nse_market_hours(now) and not effective_holiday:
         orchestrator.ledger.save_state("scan_cursor", {"offset": offset + 60 if len(dynamic_syms) == 60 else 0})
-    if not dynamic_syms:
-        dynamic_syms = list(DEFAULT_UNIVERSE)
     non_priority_syms = [s for s in dynamic_syms if s not in priority_quotes]
     scan_cursor = int(getattr(orchestrator, "_scan_cursor", 0) or 0)
     if non_priority_syms:
@@ -382,6 +438,7 @@ def run_single_worker_tick(
             now = datetime.now(IST)
             vix_quote = quotes.get("INDIAVIX")
             vix = vix_quote.ltp if vix_quote and vix_quote.executable_at("INDIAVIX", now, 15) else None
+            candidates = _reprice_candidates(candidates, quotes, now)
         cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
         if priority_exits:
             cycle_res["exits"] = list(dict.fromkeys([*priority_exits, *(cycle_res.get("exits") or [])]))
@@ -480,11 +537,16 @@ def run_worker_forever(poll_seconds: int = 30):
     )
     failover.set_instrument_master(instrument_master)
     _login_kotak_from_environment(failover.kotak, force=True)
-    if not instrument_master.has_instruments():
+
+    def _job_instrument_sync():
         try:
-            instrument_master.sync_all()
+            synced = sync_missing_instruments(instrument_master)
+            if synced:
+                logger.info("Instrument master synced: %s", ", ".join(synced))
         except Exception:
-            logger.exception("Initial instrument master sync failed.")
+            logger.exception("Instrument master sync failed; retrying in 5 minutes.")
+
+    _job_instrument_sync()
 
     scheduler = BlockingScheduler(timezone=IST)
     scheduler.add_job(
@@ -497,6 +559,13 @@ def run_worker_forever(poll_seconds: int = 30):
         lambda: run_single_worker_tick(orchestrator, failover),
         trigger=IntervalTrigger(seconds=poll_seconds),
         id="market_scan_heartbeat",
+        max_instances=1,
+        coalesce=True,
+    )
+    scheduler.add_job(
+        lambda: run_position_monitor(orchestrator, failover),
+        trigger=IntervalTrigger(seconds=POSITION_CHECK_SECONDS),
+        id="open_position_monitor",
         max_instances=1,
         coalesce=True,
     )
@@ -518,7 +587,6 @@ def run_worker_forever(poll_seconds: int = 30):
 
     fii_collector = FiiDiiCollector()
     news_service = MarketNewsService()
-    tracked_news_syms = {s for s in DEFAULT_UNIVERSE if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")}
 
     def _job_fii_dii():
         now = datetime.now(IST)
@@ -531,7 +599,7 @@ def run_worker_forever(poll_seconds: int = 30):
         now = datetime.now(IST)
         trading_day, _ = is_nse_trading_day(now)
         if trading_day and is_nse_market_hours(now):
-            res = news_service.poll_and_store(ledger, tracked_symbols=tracked_news_syms)
+            res = news_service.poll_and_store(ledger)  # the agents scan every listed symbol
             logger.info("Market news poll: ok=%s fetched=%s inserted=%s", res.get("ok"), res.get("fetched"), res.get("inserted"))
 
     scheduler.add_job(
@@ -541,10 +609,11 @@ def run_worker_forever(poll_seconds: int = 30):
         max_instances=1,
     )
     scheduler.add_job(
-        lambda: instrument_master.sync_all(),
-        trigger=CronTrigger(day_of_week="mon-fri", hour=8, minute=45, timezone=IST),
+        _job_instrument_sync,
+        trigger=IntervalTrigger(minutes=5),
         id="instrument_master_daily_sync",
         max_instances=1,
+        coalesce=True,
     )
     scheduler.add_job(
         _job_news_poll,
@@ -554,7 +623,7 @@ def run_worker_forever(poll_seconds: int = 30):
         coalesce=True,
     )
 
-    logger.info("StockYari V4.3 APScheduler Worker started (PAPER_ONLY=%s).", RISK_POLICY.EXECUTION_MODE)
+    logger.info("StockYari %s worker started (%s).", APP_VERSION, RISK_POLICY.EXECUTION_MODE)
     ledger.record_worker_heartbeat("stockyari-worker", "STARTED", {"mode": RISK_POLICY.EXECUTION_MODE})
     scheduler.start()
 

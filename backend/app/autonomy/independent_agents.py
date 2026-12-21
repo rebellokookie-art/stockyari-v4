@@ -46,6 +46,7 @@ from app.config import RISK_POLICY
 from app.data.nse_calendar import is_nse_trading_day
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
 from app.portfolio.demo_account import TEN_AGENT_IDS
+from app.portfolio.ledger_store import TradeConflict
 from app.strategies.indicators import market_features
 from app.strategies.options_engine import generate_options_candidates
 from app.strategies.strategy_suite import run_strategy_suite
@@ -266,7 +267,10 @@ class IndependentAgentManager:
                 )
                 continue
             if self.orchestrator._apply_trailing_sl(t, q.ltp):
-                self.ledger.save_trade(t)
+                try:
+                    self.ledger.save_trade(t)
+                except TradeConflict:
+                    continue  # the position monitor closed it a moment ago
                 trailed_ids.append(t["order_id"])
                 self._record_decision(
                     runtime,

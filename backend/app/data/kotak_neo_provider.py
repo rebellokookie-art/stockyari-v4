@@ -30,13 +30,25 @@ class RateLimitExceeded(RuntimeError):
     """Raised when the Kotak Neo token-bucket rate limiter cannot acquire a token."""
 
 
-# Minimal benchmark index fallback used ONLY before instrument master DB is synced.
+class SymbolUnavailable(ValueError):
+    """The provider answered but has no usable data for this one symbol."""
+
+
+# Limits measured against the live API in September 2026 by the OpenAlgo project (broker/kotak/api/data.py).
+# The official docs say 50 quotes per call, which the API rejects with HTTP 400, and give no history limit.
+MAX_QUOTES_PER_CALL = 40
+HISTORY_REQUESTS_PER_SEC = 1.0
+
+# The quotes API takes indices by exact name; the numeric tokens in the instrument file do not work there.
 CORE_INDEX_FALLBACK: Dict[str, Dict[str, str]] = {
     "NIFTY": {"exchange_segment": "nse_cm", "instrument_token": "Nifty 50", "fo_segment": "nse_fo"},
     "BANKNIFTY": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Bank", "fo_segment": "nse_fo"},
     "INDIAVIX": {"exchange_segment": "nse_cm", "instrument_token": "India VIX", "fo_segment": "nse_fo"},
     "FINNIFTY": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Fin Service", "fo_segment": "nse_fo"},
     "MIDCPNIFTY": {"exchange_segment": "nse_cm", "instrument_token": "NIFTY MID SELECT", "fo_segment": "nse_fo"},
+    "NIFTYNXT50": {"exchange_segment": "nse_cm", "instrument_token": "Nifty Next 50", "fo_segment": "nse_fo"},
+    "SENSEX": {"exchange_segment": "bse_cm", "instrument_token": "SENSEX", "fo_segment": "bse_fo"},
+    "BANKEX": {"exchange_segment": "bse_cm", "instrument_token": "BANKEX", "fo_segment": "bse_fo"},
 }
 
 # Kotak Neo historical_data max date range limits per interval (days)
@@ -163,12 +175,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         timeout: float = 10.0,
         max_retries: int = 2,
+        history_limiter: Optional[TokenBucketRateLimiter] = None,
     ):
         self.consumer_key = (consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "")).strip()
         self.environment = environment
         self._client_factory = client_factory
         self.instrument_master = instrument_master
         self.rate_limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=15.0, burst=25)
+        self.history_limiter = history_limiter or TokenBucketRateLimiter(rate_per_sec=HISTORY_REQUESTS_PER_SEC, burst=1)
         self.timeout = max(1.0, float(timeout))
         self.max_retries = max(0, int(max_retries))
         self.client: Optional[Any] = None
@@ -258,8 +272,10 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         return False
 
     def _resolve_symbol_meta(self, sym: str) -> Tuple[Optional[Dict[str, str]], bool]:
-        """Resolve symbol via dynamic InstrumentMasterService first; return (meta, is_valid)."""
+        """Resolve an index by name and anything else via the InstrumentMasterService; return (meta, is_valid)."""
         s_u = sym.strip().upper()
+        if s_u in CORE_INDEX_FALLBACK:
+            return CORE_INDEX_FALLBACK[s_u], True
         if self.instrument_master is not None and self.instrument_master.has_instruments():
             resolved = self.instrument_master.resolve_for_kotak(s_u)
             if resolved is not None and resolved.get("is_valid"):
@@ -269,12 +285,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         "exchange_segment": seg,
                         "instrument_token": str(resolved["instrument_token"]).strip(),
                     }, True
-            if s_u in CORE_INDEX_FALLBACK:
-                return CORE_INDEX_FALLBACK[s_u], True
             return None, False
 
-        if s_u in CORE_INDEX_FALLBACK:
-            return CORE_INDEX_FALLBACK[s_u], True
         if self.instrument_master is None and s_u == "RELIANCE":
             return {"exchange_segment": "nse_cm", "instrument_token": "2885"}, True
         return {"exchange_segment": "nse_cm", "instrument_token": s_u}, True
@@ -375,24 +387,23 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         fn: Callable[..., Any],
         *args: Any,
         rate_timeout: float = 2.0,
+        limiter: Optional[TokenBucketRateLimiter] = None,
+        backoff: float = 0.15,
         **kwargs: Any,
     ) -> Any:
         last_exc: Optional[Exception] = None
         for attempt in range(self.max_retries + 1):
-            if not self.rate_limiter.acquire(timeout=rate_timeout):
+            if not (limiter or self.rate_limiter).acquire(timeout=rate_timeout):
                 self.last_error = "Kotak Neo rate limit reached"
                 raise RateLimitExceeded(self.last_error)
             try:
                 resp = fn(*args, **kwargs)
-                if isinstance(resp, dict) and (resp.get("Error") or resp.get("error")):
-                    err_val = resp.get("Error") or resp.get("error")
-                    if attempt < self.max_retries and (
-                        "rate" in str(err_val).lower()
-                        or "429" in str(err_val)
-                        or "timeout" in str(err_val).lower()
-                    ):
-                        time.sleep(0.15 * (2**attempt))
-                        continue
+                err_val = self._error_text(resp).lower()
+                if attempt < self.max_retries and any(
+                    word in err_val for word in ("rate", "429", "timeout", "too many", "throttl")
+                ):
+                    time.sleep(backoff * (2**attempt))
+                    continue
                 return resp
             except RateLimitExceeded:
                 raise
@@ -401,12 +412,19 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
-                    time.sleep(0.15 * (2**attempt))
+                    time.sleep(backoff * (2**attempt))
                     continue
                 raise
         if last_exc is not None:
             raise last_exc
         return None
+
+    @staticmethod
+    def _error_text(resp: Any) -> str:
+        """Error text of a response; the market-data endpoints put theirs under `fault`."""
+        if not isinstance(resp, dict):
+            return ""
+        return str(resp.get("Error") or resp.get("error") or resp.get("fault") or "")
 
     def _cached_or_unavailable(self, sym: str, now: datetime) -> MarketDataRecord:
         cached = self._cache.get(sym)
@@ -434,7 +452,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
     def _parse_quote_row(self, sym: str, row: Dict[str, Any], now: datetime) -> MarketDataRecord:
         ltp = _safe_float(row.get("ltp") or row.get("last_traded_price"), 0.0)
         if ltp <= 0:
-            raise ValueError(f"Invalid LTP ({ltp}) for {sym}")
+            raise SymbolUnavailable(f"Invalid LTP ({ltp}) for {sym}")
 
         depth_obj = row.get("depth") if isinstance(row.get("depth"), dict) else {}
         raw_buys = depth_obj.get("buy") or row.get("buy_depth") or []
@@ -467,7 +485,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             ltp,
         )
         if bid > 0 and ask > 0 and bid > ask:
-            raise ValueError(f"Crossed bid/ask ({bid} > {ask}) for {sym}")
+            raise SymbolUnavailable(f"Crossed bid/ask ({bid} > {ask}) for {sym}")
 
         bid_qty = _safe_int(
             row.get("best_bid_size")
@@ -559,22 +577,28 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 rate_timeout=2.0,
             )
             resp_now = datetime.now(IST)
-            if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
-                raise ValueError(str(resp.get("error") or resp.get("Error")))
+            error = self._error_text(resp)
+            if error:
+                raise SymbolUnavailable(error) if "neosymbol" in error.lower() else ValueError(error)
             data_list = resp.get("data") if isinstance(resp, dict) else resp
-            if not data_list or not isinstance(data_list, list):
-                raise ValueError(f"Empty Kotak quote response for {sym}")
-            rec = self._parse_quote_row(sym, data_list[0], resp_now)
+            if not isinstance(data_list, list):
+                raise ValueError(f"Invalid Kotak quote response for {sym}")
             self._failure_count = 0
-            return rec
+            if not data_list:
+                raise SymbolUnavailable(f"Empty Kotak quote response for {sym}")
+            return self._parse_quote_row(sym, data_list[0], resp_now)
         except RateLimitExceeded:
+            return self._cached_or_unavailable(sym, datetime.now(IST))
+        except SymbolUnavailable as exc:
+            # An illiquid or suspended stock is not an outage and must not open the circuit breaker.
+            self.last_error = str(exc)
             return self._cached_or_unavailable(sym, datetime.now(IST))
         except Exception as exc:
             self._record_failure(str(exc))
             return self._cached_or_unavailable(sym, datetime.now(IST))
 
     def get_quotes_batch(self, symbols: List[str], batch_size: int = 50) -> Dict[str, MarketDataRecord]:
-        """Batch-fetch quotes for many symbols respecting Kotak Neo 50-token & 25 req/s limits."""
+        """Batch-fetch quotes for many symbols within Kotak Neo's per-call and per-second limits."""
         now = datetime.now(IST)
         results: Dict[str, MarketDataRecord] = {}
         valid_items: List[Tuple[str, Dict[str, str]]] = []
@@ -592,8 +616,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 results[sym] = self._cached_or_unavailable(sym, now)
             return results
 
-        # Kotak Neo backend enforces max 50 instrument tokens per quotes() call
-        step = max(1, min(50, int(batch_size)))
+        step = max(1, min(MAX_QUOTES_PER_CALL, int(batch_size)))
         for idx in range(0, len(valid_items), step):
             chunk = valid_items[idx : idx + step]
             tokens_payload = [
@@ -618,8 +641,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     rate_timeout=3.0,
                 )
                 resp_now = datetime.now(IST)
-                if isinstance(resp, dict) and (resp.get("error") or resp.get("Error")):
-                    raise ValueError(str(resp.get("error") or resp.get("Error")))
+                if self._error_text(resp):
+                    raise ValueError(self._error_text(resp))
                 data_list = resp.get("data") if isinstance(resp, dict) else resp
                 if not isinstance(data_list, list):
                     raise ValueError("Invalid batch quote response from Kotak Neo")
@@ -699,9 +722,11 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 h = _safe_float(item[2])
                 l = _safe_float(item[3])
                 c = _safe_float(item[4])
-                v = _safe_int(item[5]) if len(item) > 5 else 0
+                v = max(0, _safe_int(item[5])) if len(item) > 5 else 0
                 if c <= 0 or h < l:
                     continue
+                # Kotak's opening bar can take its open from the pre-open auction, outside the bar's own range.
+                h, l = max(h, o, c), min(l, c) if o <= 0 else min(l, o, c)
                 row_dict: Dict[str, Any] = {
                     "ts": ts,
                     "open": o,
@@ -746,48 +771,59 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             clamped_days = max(1, min(int(days), max_days))
             from_dt = (datetime.now(IST) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
             to_dt = datetime.now(IST).strftime("%Y-%m-%d")
-            neosymbol = f"{meta['exchange_segment']}|{meta['instrument_token']}"
-            try:
-                resp = self._call_with_retry(
-                    self.client.historical_data,
-                    neosymbol=neosymbol,
-                    interval=kotak_interval,
-                    from_date=from_dt,
-                    to_date=to_dt,
-                    rate_timeout=2.0,
-                )
-            except TypeError:
-                resp = self._call_with_retry(
-                    self.client.historical_data,
-                    exchange_segment=meta["exchange_segment"],
-                    instrument_token=meta["instrument_token"],
-                    interval=interval,
-                    from_date=from_dt,
-                    to_date=to_dt,
-                    rate_timeout=2.0,
-                )
-            if isinstance(resp, dict):
-                if resp.get("error") or resp.get("Error") or str(resp.get("status", "")).upper() == "ERROR":
-                    return None
-                data_obj = resp.get("data")
-                if isinstance(data_obj, dict) and isinstance(data_obj.get("candles"), list):
-                    raw_candles = data_obj["candles"]
-                elif isinstance(data_obj, list):
-                    raw_candles = data_obj
-                elif isinstance(resp.get("candles"), list):
-                    raw_candles = resp["candles"]
-                else:
-                    raw_candles = None
-            elif isinstance(resp, list):
-                raw_candles = resp
-            else:
-                raw_candles = None
-            return self._normalize_candles(raw_candles)
+            pacing = {"rate_timeout": 5.0, "limiter": self.history_limiter, "backoff": 1.0}
+            for token in self._history_tokens(sym, meta):
+                try:
+                    resp = self._call_with_retry(
+                        self.client.historical_data,
+                        neosymbol=f"{meta['exchange_segment']}|{token}",
+                        interval=kotak_interval,
+                        from_date=from_dt,
+                        to_date=to_dt,
+                        **pacing,
+                    )
+                except TypeError:
+                    resp = self._call_with_retry(
+                        self.client.historical_data,
+                        exchange_segment=meta["exchange_segment"],
+                        instrument_token=token,
+                        interval=interval,
+                        from_date=from_dt,
+                        to_date=to_dt,
+                        **pacing,
+                    )
+                candles = self._normalize_candles(self._raw_candles(resp))
+                if candles:
+                    return candles
+            return None
         except RateLimitExceeded:
             return None
         except Exception as exc:
-            self._record_failure(f"Kotak historical error: {exc}")
+            # Quotes use another endpoint and must keep flowing, so a history problem never opens the breaker.
+            self.last_error = f"Kotak historical error: {exc}"
             return None
+
+    def _history_tokens(self, sym: str, meta: Dict[str, str]) -> List[str]:
+        """Identifiers to try for candles. History wants an index's file token or upper-case name, unlike quotes."""
+        name = meta["instrument_token"]
+        if sym not in CORE_INDEX_FALLBACK:
+            return [name]
+        listed = self.instrument_master.get_instrument(sym) if self.instrument_master is not None else None
+        file_token = (listed or {}).get("kotak_token")
+        return list(dict.fromkeys(token for token in (file_token, name, name.upper()) if token))
+
+    @staticmethod
+    def _raw_candles(resp: Any) -> Any:
+        if isinstance(resp, list):
+            return resp
+        if not isinstance(resp, dict) or str(resp.get("status", "")).upper() == "ERROR":
+            return None
+        data = resp.get("data")
+        return data.get("candles") if isinstance(data, dict) else data or resp.get("candles")
+
+    @staticmethod
+    def _fo_segment(sym: str) -> str:
+        return CORE_INDEX_FALLBACK.get(sym, {}).get("fo_segment", "nse_fo")
 
     def get_expiries(self, symbol: str, instrument_type: str = "option") -> Optional[List[str]]:
         """Fetch live F&O expiry dates from Kotak Neo expiries() REST endpoint (no DB fallback)."""
@@ -797,7 +833,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         try:
             resp = self._call_with_retry(
                 self.client.expiries,
-                exchange="nse_fo",
+                exchange=self._fo_segment(sym),
                 underlying=sym,
                 instrument_type=instrument_type,
                 rate_timeout=2.0,
@@ -936,7 +972,9 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             or common.get("timestamp")
         )
         data_status = "LIVE"
-        if raw_ts is not None:
+        if raw_ts is None:
+            data_status = "DELAYED"  # Kotak sends no chain timestamp, so freshness cannot be proven
+        else:
             exch_ts, has_valid_ts = _parse_exchange_ts_with_status(raw_ts, now_ist)
             if not has_valid_ts or (exch_ts - now_ist).total_seconds() > 5.0 or (now_ist - exch_ts).total_seconds() > 5.0:
                 data_status = "DELAYED"
@@ -1046,7 +1084,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             try:
                 resp = self._call_with_retry(
                     self.client.option_chain,
-                    exchange="nse_fo",
+                    exchange=self._fo_segment(sym),
                     underlying=sym,
                     expiry=target_expiry,
                     instrument_type="option",

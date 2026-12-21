@@ -62,10 +62,11 @@ VALID_NSE_EQ_SERIES = {"EQ", "BE", "SM", "ST", "BZ", "ETF"}
 VALID_BSE_EQ_SERIES = {"EQ", "A", "B", "T", "X", "XT", "M", "MT", "Z", "P", "ETF", "IF", "F"}
 DEBT_SERIES_PREFIXES = ("SG", "GS", "TB", "GB", "IV", "RR", "IT", "D1", "E1", "W1")
 
-# NSE-origin files have also carried expiries as seconds since 1980 instead of 1970.
-NSE_1980_EPOCH_OFFSET = 315_511_200
+# NSE-origin files also carry expiries as seconds since 1 January 1980 IST instead of 1970 UTC.
+NSE_1980_EPOCH_OFFSET = 315_513_000
 
 INGEST_BATCH_SIZE = 5000
+SEGMENTS = ("nse_cm", "nse_fo", "bse_cm", "bse_fo")
 
 
 def _now_ist() -> datetime:
@@ -780,7 +781,7 @@ class InstrumentMasterService:
         prefer_provider: str = "KOTAK",
         now_ist: Optional[datetime] = None,
     ) -> Dict[str, Any]:
-        target_segments = segments or ["nse_cm", "bse_cm", "nse_fo", "bse_fo"]
+        target_segments = segments or list(SEGMENTS)
         results: List[Dict[str, Any]] = []
         upstox_cache: Dict[str, List[Dict[str, Any]]] = {}
         now = (now_ist or _now_ist()).astimezone(IST)
@@ -885,6 +886,18 @@ class InstrumentMasterService:
             "delisted_at": row.delisted_at,
         }
 
+    def segments_not_synced_since(self, since: datetime) -> List[str]:
+        """Segments without a successful sync at or after `since`."""
+        with self.SessionLocal() as session:
+            done = {
+                row[0]
+                for row in session.query(InstrumentSyncLogModel.exchange_segment).filter(
+                    InstrumentSyncLogModel.status == "SUCCESS",
+                    InstrumentSyncLogModel.synced_at >= since.astimezone(IST).isoformat(),
+                )
+            }
+        return [segment for segment in SEGMENTS if segment not in done]
+
     def has_instruments(self) -> bool:
         with self.SessionLocal() as session:
             return session.query(InstrumentModel.instrument_uid).filter(InstrumentModel.is_active == True).first() is not None  # noqa: E712
@@ -943,7 +956,7 @@ class InstrumentMasterService:
         inst = self.get_instrument(symbol, exchange=exchange)
         if not inst:
             return None
-        # Kotak addresses indices by name ("Nifty 50"), never by another provider's numeric token.
+        # Kotak quotes indices by name ("Nifty IT"), never by another provider's numeric token.
         fallback = inst["company_name"] if inst["instrument_type"] == "INDEX" else inst.get("exchange_token")
         token = inst.get("kotak_token") or fallback or inst["trading_symbol"]
         return {
