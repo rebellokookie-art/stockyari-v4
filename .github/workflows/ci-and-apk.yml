@@ -74,12 +74,12 @@ jobs:
           APK_PATH="frontend/android/app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK_PATH"
           cp "$APK_PATH" StockYari_V5_Debug.apk
-          unzip -tq StockYari_V4_Debug.apk
+          unzip -tq StockYari_V5_Debug.apk
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: StockYari_V5_Debug
-          path: StockYari_V4_Debug.apk
+          path: StockYari_V5_Debug.apk
           retention-days: 90
       - name: Publish APK to GitHub Release
         if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
@@ -87,7 +87,7 @@ jobs:
         with:
           tag_name: v5.0.0-latest
           name: StockYari V5 Debug APK (Latest)
-          files: StockYari_V4_Debug.apk
+          files: StockYari_V5_Debug.apk
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
