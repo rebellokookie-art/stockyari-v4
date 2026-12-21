@@ -572,7 +572,7 @@ def execute_paper_trade(req: PaperTradeRequest):
     is_trading_day, _ = is_nse_trading_day(now)
     if is_trading_day and _orchestrator.risk.check_session_window(now):
         raise HTTPException(400, "Outside regular market session.")
-    res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day)
+    res = _orchestrator.execute_validated_proposal(prop, quote, now, is_holiday=not is_trading_day, manual=True)
     if not res.get("approved"):
         raise HTTPException(status_code=400, detail=res.get("reason", "Rejected by DeterministicRiskEngine"))
     return res
@@ -1036,7 +1036,7 @@ def agents_dashboard():
 @app.post("/api/agents/run-all-cycles", dependencies=[Depends(verify_api_key)])
 def run_all_agent_cycles(allow_new_entries: bool = True):
     res = _independent_agents.run_all_independent_cycles(
-        failover=_failover, now_ist=datetime.now(IST), allow_new_entries=allow_new_entries
+        failover=_failover, allow_new_entries=allow_new_entries
     )
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     dash = _orchestrator.build_agents_dashboard(quotes=quotes)
@@ -1057,7 +1057,7 @@ def run_single_agent_cycle(agent_id: str, allow_new_entries: bool = True):
     if agent_id not in AGENT_PROFILES:
         raise HTTPException(status_code=404, detail=f"Unknown agent: {agent_id}")
     res = _independent_agents.run_agent_cycle(
-        agent_id, failover=_failover, now_ist=datetime.now(IST), allow_new_entries=allow_new_entries
+        agent_id, failover=_failover, allow_new_entries=allow_new_entries
     )
     quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
     dash = _orchestrator.build_agents_dashboard(quotes=quotes)

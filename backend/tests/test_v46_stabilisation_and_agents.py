@@ -166,6 +166,7 @@ class TestV46StabilisationAndIndependentAgents(unittest.TestCase):
         orch.recover_and_reconcile_on_restart()
         orch.control.provider_connected = True
         orch.control.instrument_master_valid = True
+        orch.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
         now = datetime(2026, 12, 14, 10, 30, tzinfo=IST)
 
         quotes = {

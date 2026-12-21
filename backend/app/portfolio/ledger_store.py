@@ -158,7 +158,7 @@ class PersistentLedgerStore:
         else:
             used = sum(t.allocated_risk for t in daily)
             cap = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK
-            if sum(t.net_pnl or 0 for t in daily if t.status != "OPEN") <= -cap:
+            if sum(t.net_pnl or 0 for t in daily) <= -cap:  # open trades carry the P&L of partial exits
                 raise TradeConflict("Daily loss lock active.")
             if session.get(AgentStateModel, f"loss_lock:{day}"):
                 raise TradeConflict("Daily loss lock active.")

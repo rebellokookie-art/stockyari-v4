@@ -338,6 +338,7 @@ def run_single_worker_tick(
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
         quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50))
+    orchestrator.update_market_breadth(quotes)
     scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
         orchestrator.control.instrument_master_valid = failover.instrument_master.has_instruments()
@@ -387,7 +388,7 @@ def run_single_worker_tick(
         if any_live:
             try:
                 ind_res = IndependentAgentManager(orchestrator).run_all_independent_cycles(
-                    failover=failover, now_ist=now, allow_new_entries=True
+                    failover=failover, now_ist=now_ist, allow_new_entries=True
                 )
                 summary["independent_agents_cycles"] = len(ind_res.get("results", {}))
             except Exception:

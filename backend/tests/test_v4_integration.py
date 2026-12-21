@@ -136,6 +136,7 @@ class TestStockYariV4Integration(unittest.TestCase):
             ledger1 = PersistentLedgerStore(tmp.name)
             orch1 = AutonomousOrchestrator(ledger1)
             orch1.recover_and_reconcile_on_restart()
+            orch1.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
 
             now = datetime(2026, 12, 11, 10, 15, tzinfo=IST)
             live_q = MarketDataRecord("RELIANCE", 1300.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
@@ -273,6 +274,7 @@ class TestStockYariV4Integration(unittest.TestCase):
             ledger1 = PersistentLedgerStore(tmp.name)
             orch1 = AutonomousOrchestrator(ledger1)
             orch1.recover_and_reconcile_on_restart()
+            orch1.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
             now = datetime.now(IST).replace(hour=10, minute=15, second=0, microsecond=0)
             live_q = MarketDataRecord("RELIANCE", 1300.0, "KOTAK_NEO_API", now, now, DataStatus.LIVE)
             prop = TradeProposal(

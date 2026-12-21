@@ -12,6 +12,8 @@ Each of the 10 agents operates its own independent cycle:
 9. independent_risk_auditor  - Central risk audit across all agents + defensive capital preservation
 10. trade_review             - Post-trade 7-dimension review, expectancy attribution & weight tuning
 
+Every agent scans rotating pages of the validated instrument master; no symbol is hard-coded.
+
 Invariants:
 - Agents never spend another agent's allocated virtual capital.
 - Every trade executes ONLY in PAPER_ONLY mode via AutonomousOrchestrator -> DeterministicRiskEngine.
@@ -23,7 +25,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from app.autonomy.specialist_agents import (
@@ -51,13 +53,15 @@ from app.strategies.strategy_suite import run_strategy_suite
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.independent_agents")
 
+# Bounds provider load per agent and cycle; repeated cycles still cover every active instrument.
+SCAN_PAGE_SIZE = 6
+
 
 @dataclass
 class AgentProfile:
     agent_id: str
     agent_name: str
     strategy_scope: str
-    watchlist: List[str]
     eligible_asset_types: List[AssetType]
     min_rr: float = 1.5
     min_confidence: float = 0.55
@@ -69,7 +73,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="technical_analysis",
         agent_name="Technical Analysis Agent",
         strategy_scope="EMA20/50 + RSI14 + MACD + VWAP + Supertrend + ADX confluence",
-        watchlist=["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY, AssetType.EQUITY_SWING],
         min_rr=1.8,
         min_confidence=0.58,
@@ -78,7 +81,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="options_intelligence",
         agent_name="Options Intelligence Agent",
         strategy_scope="Option chain PCR, IV, OI buildup, Max Pain & defined-risk spreads",
-        watchlist=["NIFTY", "BANKNIFTY", "FINNIFTY"],
         eligible_asset_types=[AssetType.OPTIONS],
         min_rr=1.5,
         min_confidence=0.55,
@@ -87,7 +89,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="order_flow",
         agent_name="Order Flow Agent",
         strategy_scope="L2 bid/ask depth imbalance, spread bps & RVOL absorption",
-        watchlist=["RELIANCE", "HDFCBANK", "ICICIBANK", "AXISBANK", "TATAMOTORS"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=1.6,
         min_confidence=0.55,
@@ -96,7 +97,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="institutional_intelligence",
         agent_name="Institutional Intelligence Agent",
         strategy_scope="FII/DII net institutional flows + daily trend alignment",
-        watchlist=["HDFCBANK", "ICICIBANK", "INFY", "TCS", "LT"],
         eligible_asset_types=[AssetType.EQUITY_SWING],
         min_rr=2.0,
         min_confidence=0.55,
@@ -106,7 +106,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="macro_intelligence",
         agent_name="Macro Intelligence Agent",
         strategy_scope="India VIX volatility regime + advance/decline market breadth",
-        watchlist=["RELIANCE", "LT", "BAJFINANCE", "SBIN", "ICICIBANK"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=1.7,
         min_confidence=0.55,
@@ -115,7 +114,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="news_sentiment",
         agent_name="News and Sentiment Agent",
         strategy_scope="Corporate announcements polarity & event-risk filtered momentum",
-        watchlist=["RELIANCE", "TCS", "INFY", "SUNPHARMA", "BHARTIARTL"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=1.6,
         min_confidence=0.55,
@@ -124,7 +122,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="market_regime",
         agent_name="Market Regime Agent",
         strategy_scope="Regime-adaptive trend following (blocks in UNCERTAIN/HIGH_VOLATILITY)",
-        watchlist=["SBIN", "TITAN", "MARUTI", "RELIANCE", "HDFCBANK"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=1.7,
         min_confidence=0.60,
@@ -133,7 +130,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="strategy_selection",
         agent_name="Strategy Selection Agent",
         strategy_scope="Multi-strategy suite ranking, regime fit & strict R:R gatekeeper",
-        watchlist=["RELIANCE", "ICICIBANK", "INFY", "LT", "AXISBANK"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY, AssetType.EQUITY_SWING],
         min_rr=1.8,
         min_confidence=0.65,
@@ -142,7 +138,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="independent_risk_auditor",
         agent_name="Independent Risk Auditor",
         strategy_scope="Immutable ₹3,000 intraday/options & ₹3,000 swing auditor + defensive hedge",
-        watchlist=["RELIANCE", "HDFCBANK", "TCS", "INFY"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=2.0,
         min_confidence=0.70,
@@ -152,7 +147,6 @@ AGENT_PROFILES: Dict[str, AgentProfile] = {
         agent_id="trade_review",
         agent_name="Trade Review and Learning Agent",
         strategy_scope="Post-trade 7-dimension review, mistake attribution & expectancy-gated entries",
-        watchlist=["RELIANCE", "TCS", "HDFCBANK", "INFY"],
         eligible_asset_types=[AssetType.EQUITY_INTRADAY],
         min_rr=1.8,
         min_confidence=0.62,
@@ -183,43 +177,21 @@ class IndependentAgentManager:
         }
 
     def _symbols_for_cycle(self, profile: AgentProfile, failover: Any, runtime: Dict[str, Any]) -> List[str]:
-        """Use a rotating slice of the validated instrument master for equity agents.
-
-        Options remain limited to supported index underlyings because option-chain
-        analysis needs an index/underlying contract rather than arbitrary cash symbols.
-        The six-symbol slice bounds provider load while cycling through the full
-        active universe over repeated worker ticks.
-        """
-        if profile.eligible_asset_types == [AssetType.OPTIONS]:
-            return list(profile.watchlist)
-
-        page_size = 6
-        agent_index = TEN_AGENT_IDS.index(profile.agent_id) if profile.agent_id in TEN_AGENT_IDS else 0
-        offset = int(runtime.get("universe_offset", agent_index * page_size) or 0)
-        try:
-            symbols = failover.get_active_universe(limit=page_size, offset=offset)
-            if not symbols and offset:
-                offset = 0
-                symbols = failover.get_active_universe(limit=page_size, offset=0)
-        except (AttributeError, TypeError, RuntimeError) as exc:
-            log.warning("Dynamic instrument universe unavailable for %s: %s", profile.agent_id, exc)
-            symbols = []
-
-        normalized = list(dict.fromkeys(
-            str(symbol).strip().upper()
-            for symbol in (symbols or [])
-            if str(symbol).strip()
-        ))
-        if normalized:
-            runtime["universe_offset"] = offset + len(normalized) if len(normalized) >= page_size else 0
-            runtime["scan_universe_source"] = "DYNAMIC_INSTRUMENT_MASTER"
-            return normalized
-
-        # Fall back to profile seeds only if the master cannot supply a valid page.
-        # This fallback does not create or use SAMPLE market data.
-        runtime["scan_universe_source"] = "PROFILE_FALLBACK"
-        runtime["universe_offset"] = 0
-        return list(profile.watchlist)
+        """Next page of the instrument master: listed equities, or underlyings that have live options."""
+        options_only = profile.eligible_asset_types == [AssetType.OPTIONS]
+        fetch_page = failover.get_option_underlyings if options_only else failover.get_active_universe
+        # Equity agents start on different pages so that one tick covers different companies.
+        first_offset = 0 if options_only else TEN_AGENT_IDS.index(profile.agent_id) * SCAN_PAGE_SIZE
+        offset = int(runtime.get("universe_offset", first_offset))
+        page = fetch_page(limit=SCAN_PAGE_SIZE, offset=offset)
+        if not page and offset:
+            offset = 0
+            page = fetch_page(limit=SCAN_PAGE_SIZE, offset=offset)
+        runtime["universe_offset"] = offset + SCAN_PAGE_SIZE if len(page) >= SCAN_PAGE_SIZE else 0
+        symbols = list(dict.fromkeys(str(symbol).strip().upper() for symbol in page if str(symbol).strip()))
+        runtime["scan_symbols"] = symbols
+        runtime["scan_universe_source"] = "DYNAMIC_INSTRUMENT_MASTER" if symbols else "UNAVAILABLE"
+        return symbols
 
     def _load_runtime(self, agent_id: str) -> Dict[str, Any]:
         key = f"{self.STATE_PREFIX}{agent_id}"
@@ -268,7 +240,7 @@ class IndependentAgentManager:
         self,
         agent_id: str,
         failover: Any,
-        now_ist: datetime,
+        clock: Callable[[], datetime],
         runtime: Dict[str, Any],
     ) -> Tuple[List[str], List[str]]:
         """Manage only the open positions owned by `agent_id` (trailing SL & deterministic exits)."""
@@ -279,9 +251,11 @@ class IndependentAgentManager:
             for t in self.ledger.get_open_trades()
             if self.demo_account._trade_agent_id(t) == agent_id
         ]
+        quotes = failover.get_quotes_batch([t["symbol"] for t in open_trades]) if open_trades else {}
         for t in open_trades:
             sym = t["symbol"]
-            q = failover.get_quote(sym, allow_demo_preview=False)
+            q = quotes[sym.upper()]
+            now_ist = clock()
             if not q.executable_at(sym, now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                 self._record_decision(
                     runtime,
@@ -316,9 +290,12 @@ class IndependentAgentManager:
                     )
         return closed_ids, trailed_ids
 
-    def _assess_regime(self, failover: Any, now_ist: datetime) -> Tuple[MarketRegime, bool, str, Dict[str, Any]]:
-        vix_q = failover.get_quote("INDIAVIX", allow_demo_preview=False)
-        nifty_q = failover.get_quote("NIFTY", allow_demo_preview=False)
+    def _assess_regime(
+        self, failover: Any, clock: Callable[[], datetime]
+    ) -> Tuple[MarketRegime, bool, str, Dict[str, Any]]:
+        quotes = failover.get_quotes_batch(["INDIAVIX", "NIFTY"])
+        vix_q, nifty_q = quotes["INDIAVIX"], quotes["NIFTY"]
+        now_ist = clock()
         vix_val = (
             vix_q.ltp
             if vix_q.executable_at("INDIAVIX", now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
@@ -329,6 +306,7 @@ class IndependentAgentManager:
         macro = {
             "india_vix": vix_val,
             "nifty_change_pct": nifty_chg,
+            "advance_decline_ratio": self.orchestrator.advance_decline_ratio,
             "data_status": nifty_q.status.value if nifty_ok else "UNAVAILABLE",
         }
         regime_rep = self.specialists["market_regime"].execute(
@@ -347,18 +325,27 @@ class IndependentAgentManager:
         )
         return regime, tradable, reason, macro
 
+    @staticmethod
+    def _fetch_analysis_data(profile: AgentProfile, sym: str, failover: Any) -> Dict[str, Any]:
+        """Option chain, daily candles for the swing agent, or 15-minute candles for the others."""
+        if profile.agent_id == "options_intelligence":
+            return failover.get_option_chain(sym) or {}
+        if profile.agent_id == "institutional_intelligence":
+            return failover.get_historical_candles(sym, interval="1d", days=60)
+        return failover.get_historical_candles(sym, interval="15m", days=10)
+
     def _build_proposal_for_symbol(
         self,
         profile: AgentProfile,
         sym: str,
-        failover: Any,
+        q: MarketDataRecord,
+        data: Dict[str, Any],
         regime: MarketRegime,
         macro: Dict[str, Any],
         now_ist: datetime,
         available_capital: float,
     ) -> Tuple[Optional[TradeProposal], Optional[MarketDataRecord], Dict[str, Any]]:
         """Evaluate `sym` using `profile`'s own specialist logic; return (proposal, quote, signal_meta)."""
-        q = failover.get_quote(sym, allow_demo_preview=False)
         if not q.executable_at(sym, now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
             return None, q, {
                 "symbol": sym,
@@ -372,7 +359,7 @@ class IndependentAgentManager:
         aid = profile.agent_id
         # Options Intelligence evaluates live option chain directly
         if aid == "options_intelligence":
-            oc = failover.get_option_chain(sym)
+            oc = data
             rep = self.specialists[aid].execute(AgentInput(symbol=sym, option_chain=oc, macro=macro, now_ist=now_ist))
             sig = {
                 "symbol": sym,
@@ -384,7 +371,7 @@ class IndependentAgentManager:
             }
             cands = generate_options_candidates(
                 symbol=sym,
-                raw_chain=oc or {},
+                raw_chain=oc,
                 regime=regime,
                 now_ist=now_ist,
                 remaining_daily_budget=min(available_capital, self.orchestrator.risk.remaining_intraday_options_risk),
@@ -411,11 +398,9 @@ class IndependentAgentManager:
             )
             return prop, q, sig
 
-        # Equity agents: fetch matching timeframe candles
         use_swing = AssetType.EQUITY_SWING in profile.eligible_asset_types and aid == "institutional_intelligence"
         tf = "1d" if use_swing else "15m"
-        days = 60 if use_swing else 10
-        hist = failover.get_historical_candles(sym, interval=tf, days=days)
+        hist = data
         candles = hist.get("candles") or []
         hist_status = str(hist.get("data_status") or "UNAVAILABLE")
         if hist_status not in ("LIVE", "DELAYED") or hist.get("interval", tf) != tf or len(candles) < 20:
@@ -564,17 +549,25 @@ class IndependentAgentManager:
         now_ist: Optional[datetime] = None,
         allow_new_entries: bool = True,
     ) -> Dict[str, Any]:
-        """Execute a completely independent operating cycle for a single agent."""
+        """Execute a completely independent operating cycle for a single agent.
+
+        `now_ist` pins the time for replays and tests. Live callers leave it unset, because quotes
+        arrive during the cycle and each must be checked against the time at which it is used.
+        """
         if agent_id not in AGENT_PROFILES:
             raise ValueError(f"Unknown agent_id: {agent_id}")
-        now = (now_ist or datetime.now(IST)).astimezone(IST)
+
+        def clock() -> datetime:
+            return (now_ist or datetime.now(IST)).astimezone(IST)
+
+        now = clock()
         profile = AGENT_PROFILES[agent_id]
         runtime = self._load_runtime(agent_id)
         runtime["cycles_run"] = int(runtime.get("cycles_run") or 0) + 1
         runtime["last_cycle_at"] = now.isoformat()
 
         self.orchestrator.refresh_risk(now)
-        closed_ids, trailed_ids = self._manage_agent_open_positions(agent_id, failover, now, runtime)
+        closed_ids, trailed_ids = self._manage_agent_open_positions(agent_id, failover, clock, runtime)
 
         # Trade Review Agent runs post-trade attribution across closed trades in every cycle
         if agent_id == "trade_review":
@@ -593,16 +586,8 @@ class IndependentAgentManager:
                     {"order_id": last_closed["order_id"], "net_pnl": last_closed.get("net_pnl")},
                 )
 
-        failsafe = self.orchestrator.check_fail_safes()
-        if failsafe or not allow_new_entries:
-            runtime["last_status"] = "PAUSED" if failsafe else "ONLINE"
-            self._record_decision(
-                runtime,
-                now.isoformat(),
-                "-",
-                "CYCLE_NO_NEW_ENTRIES",
-                failsafe or "Entries disabled for this cycle.",
-            )
+        def finish_without_scan(action: str, symbol: str, reason: str, **extra: Any) -> Dict[str, Any]:
+            self._record_decision(runtime, clock().isoformat(), symbol, action, reason)
             self._save_runtime(agent_id, runtime)
             return {
                 "agent_id": agent_id,
@@ -611,25 +596,32 @@ class IndependentAgentManager:
                 "closed_positions": closed_ids,
                 "trailed_positions": trailed_ids,
                 "opened_trade": None,
-                "reason": failsafe or "Managed open positions only.",
+                "reason": reason,
+                **extra,
             }
 
-        regime, tradable, regime_reason, macro = self._assess_regime(failover, now)
+        failsafe = self.orchestrator.check_fail_safes()
+        blocked = failsafe or self.orchestrator.risk.check_session_window(now)
+        if blocked or not allow_new_entries:
+            runtime["last_status"] = "PAUSED" if failsafe else "ONLINE"
+            return finish_without_scan("CYCLE_NO_NEW_ENTRIES", "-", blocked or "Managed open positions only.")
+
+        runtime["last_status"] = "ONLINE"
+        regime, tradable, regime_reason, macro = self._assess_regime(failover, clock)
         runtime["last_regime"] = regime.value
         if not tradable:
-            runtime["last_status"] = "ONLINE"
-            self._record_decision(runtime, now.isoformat(), "NIFTY", "BLOCKED_STALE_OR_UNCERTAIN", regime_reason)
-            self._save_runtime(agent_id, runtime)
-            return {
-                "agent_id": agent_id,
-                "status": "ONLINE",
-                "regime": regime.value,
-                "cycles_run": runtime["cycles_run"],
-                "closed_positions": closed_ids,
-                "trailed_positions": trailed_ids,
-                "opened_trade": None,
-                "reason": regime_reason,
-            }
+            return finish_without_scan("BLOCKED_STALE_OR_UNCERTAIN", "NIFTY", regime_reason, regime=regime.value)
+
+        scan_symbols = self._symbols_for_cycle(profile, failover, runtime)
+        if not scan_symbols:
+            return finish_without_scan(
+                "NO_INSTRUMENT_UNIVERSE",
+                "-",
+                "The instrument master lists nothing for this agent to scan. Check the instrument sync.",
+                regime=regime.value,
+                scan_symbols=[],
+                scan_universe_source=runtime["scan_universe_source"],
+            )
 
         wallet = self.demo_account.reconcile()["agent_wallets"].get(agent_id, {})
         avail_cap = float(wallet.get("available_capital") or 0.0)
@@ -637,13 +629,26 @@ class IndependentAgentManager:
         signals: List[Dict[str, Any]] = []
         opened_trade: Optional[Dict[str, Any]] = None
 
-        scan_symbols = self._symbols_for_cycle(profile, failover, runtime)
+        # Only symbols that traded in the last few seconds are worth a candle or option-chain request.
+        # Those requests take time, so the survivors are priced again right before the decision.
+        quotes = failover.get_quotes_batch(scan_symbols)
+        priced_at = clock()
+        active = [
+            sym
+            for sym in scan_symbols
+            if quotes[sym].executable_at(sym, priced_at, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
+        ]
+        analysis_data = {sym: self._fetch_analysis_data(profile, sym, failover) for sym in active}
+        if active:
+            quotes.update(failover.get_quotes_batch(active))
+
         for sym in scan_symbols:
+            now = clock()
             prop, q, sig = self._build_proposal_for_symbol(
-                profile, sym, failover, regime, macro, now, avail_cap
+                profile, sym, quotes[sym], analysis_data.get(sym) or {}, regime, macro, now, avail_cap
             )
             signals.append(sig)
-            if prop is None or q is None or opened_trade is not None:
+            if prop is None or opened_trade is not None:
                 continue
 
             # Independent Risk Auditor inspection
@@ -695,7 +700,7 @@ class IndependentAgentManager:
             self._record_decision(
                 runtime,
                 now.isoformat(),
-                scan_symbols[0] if scan_symbols else "-",
+                scan_symbols[0],
                 "WAIT",
                 "No qualifying high-conviction setup passed entry & risk filters.",
             )
@@ -712,7 +717,7 @@ class IndependentAgentManager:
             "trailed_positions": trailed_ids,
             "opened_trade": opened_trade,
             "scan_symbols": scan_symbols,
-            "scan_universe_source": runtime.get("scan_universe_source", "PROFILE_FALLBACK"),
+            "scan_universe_source": runtime["scan_universe_source"],
             "signals": signals,
         }
 
@@ -722,17 +727,17 @@ class IndependentAgentManager:
         now_ist: Optional[datetime] = None,
         allow_new_entries: bool = True,
     ) -> Dict[str, Any]:
-        now = (now_ist or datetime.now(IST)).astimezone(IST)
+        started_at = (now_ist or datetime.now(IST)).astimezone(IST)
         results: Dict[str, Any] = {}
         for aid in TEN_AGENT_IDS:
             try:
                 results[aid] = self.run_agent_cycle(
-                    aid, failover=failover, now_ist=now, allow_new_entries=allow_new_entries
+                    aid, failover=failover, now_ist=now_ist, allow_new_entries=allow_new_entries
                 )
             except Exception as exc:
                 log.warning("Independent agent %s cycle failed: %s", aid, exc)
                 results[aid] = {"agent_id": aid, "status": "ERROR", "error": str(exc)}
-        return {"timestamp": now.isoformat(), "results": results}
+        return {"timestamp": started_at.isoformat(), "results": results}
 
     def get_agent_detail(self, agent_id: str, quotes: Optional[Dict[str, MarketDataRecord]] = None) -> Dict[str, Any]:
         if agent_id not in AGENT_PROFILES:
@@ -749,7 +754,7 @@ class IndependentAgentManager:
             "agent_id": agent_id,
             "agent_name": profile.agent_name,
             "strategy_scope": profile.strategy_scope,
-            "watchlist": profile.watchlist,
+            "watchlist": runtime.get("scan_symbols") or [],
             "eligible_asset_types": [a.value for a in profile.eligible_asset_types],
             "min_rr": profile.min_rr,
             "min_confidence": profile.min_confidence,

@@ -66,6 +66,10 @@ def _make_mock_failover(ltp: float = 1075.0, stale: bool = False, now_ist: datet
     failover.instrument_master = None
     failover.get_quote.side_effect = _quote
     failover.get_quotes.side_effect = lambda syms, allow_demo_preview=False: {s: _quote(s) for s in syms}
+    failover.get_quotes_batch.side_effect = lambda syms, **kwargs: {s: _quote(s) for s in syms}
+    listed = ["RELIANCE", "TCS", "INFY", "HDFCBANK", "ICICIBANK", "SBIN"]
+    failover.get_active_universe.side_effect = lambda limit=None, offset=0: listed[offset:offset + limit]
+    failover.get_option_underlyings.side_effect = lambda limit=None, offset=0: ["NIFTY", "BANKNIFTY"][offset:]
     failover.get_historical_candles.side_effect = lambda sym, interval="15m", days=10: {
         "symbol": sym,
         "interval": interval,
@@ -195,16 +199,18 @@ def test_stale_market_data_and_central_risk_block_agents():
     mgr = IndependentAgentManager(orch)
 
     # Stale quotes must block all new trades
-    stale_failover = _make_mock_failover(ltp=1075.0, stale=True)
-    res = mgr.run_agent_cycle("technical_analysis", failover=stale_failover, now_ist=datetime.now(IST))
+    now = datetime(2026, 12, 15, 11, 15, tzinfo=IST)
+    stale_failover = _make_mock_failover(ltp=1075.0, stale=True, now_ist=now)
+    res = mgr.run_agent_cycle("technical_analysis", failover=stale_failover, now_ist=now)
     assert res["opened_trade"] is None
     assert "uncertain" in res["reason"].lower() or "stale" in res["reason"].lower() or "unavailable" in res["reason"].lower()
 
     # Central daily ₹3,000 loss lock blocks all agents
     orch.risk.daily_loss_locked = True
-    fresh_failover = _make_mock_failover(ltp=1075.0, stale=False)
-    res_locked = mgr.run_agent_cycle("order_flow", failover=fresh_failover, now_ist=datetime.now(IST))
+    fresh_failover = _make_mock_failover(ltp=1075.0, stale=False, now_ist=now)
+    res_locked = mgr.run_agent_cycle("order_flow", failover=fresh_failover, now_ist=now)
     assert res_locked["opened_trade"] is None
+    assert "loss lock" in res_locked["reason"]
 
 
 def test_demo_account_and_agent_api_endpoints():

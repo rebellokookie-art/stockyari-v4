@@ -105,6 +105,12 @@ class MarketDataFailoverManager:
             return [r["trading_symbol"] for r in rows]
         return []
 
+    def get_option_underlyings(self, limit: Optional[int] = None, offset: int = 0) -> List[str]:
+        """Underlyings with live option contracts, according to the synced instrument master."""
+        if self.instrument_master is None:
+            return []
+        return self.instrument_master.get_option_underlyings(limit=limit, offset=offset)
+
     def _record_failover(self, from_provider: str, to_provider: str, reason: str) -> None:
         evt = {
             "ts": datetime.now(IST).isoformat(),
