@@ -589,9 +589,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             return self._parse_quote_row(sym, data_list[0], resp_now)
         except RateLimitExceeded:
             return self._cached_or_unavailable(sym, datetime.now(IST))
-        except SymbolUnavailable as exc:
+        except SymbolUnavailable:
             # An illiquid or suspended stock is not an outage and must not open the circuit breaker.
-            self.last_error = str(exc)
             return self._cached_or_unavailable(sym, datetime.now(IST))
         except Exception as exc:
             self._record_failure(str(exc))

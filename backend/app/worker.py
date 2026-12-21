@@ -5,7 +5,7 @@ import logging
 import os
 import struct
 import time as time_module
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -28,6 +28,7 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.indicators import market_features
 from app.strategies.strategy_suite import run_strategy_suite
 from app.strategies.intraday import evaluate_intraday_setup
+from app.strategies.stock_scanner import StockScannerAgent, scanner_row
 from app.strategies.options_engine import generate_options_candidates
 from app.strategies.swing import evaluate_swing_setup
 
@@ -37,6 +38,7 @@ IST = ZoneInfo("Asia/Kolkata")
 SCAN_CANDLE_LIMIT = 25
 POSITION_CHECK_SECONDS = 10
 INSTRUMENT_SYNC_TIME = time(8, 45)
+SCANNER_STATE_KEY = "scanner_snapshot"
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("stockyari-worker")
 
@@ -119,6 +121,7 @@ def build_scanner_candidates(
     now_ist: Optional[datetime] = None,
     regime: MarketRegime = MarketRegime.WEAK_BULLISH,
     remaining_daily_budget: float = 3000.0,
+    scanner_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     candidates: List[Dict[str, Any]] = []
@@ -193,6 +196,9 @@ def build_scanner_candidates(
             )
             oflow = micro.get("order_flow") or {}
             vol_meta = micro.get("volume_analysis") or {}
+            row = scanner_row(q, candles, micro) if scanner_rows is not None else None
+            if row:
+                scanner_rows.append(row)
             if selected and selected["asset_type"] == AssetType.EQUITY_INTRADAY.value:
                 candidates.append({
                     **selected, "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
@@ -301,6 +307,29 @@ def build_scanner_candidates(
                     "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
                 })
     return candidates
+
+
+def publish_scanner_snapshot(
+    orchestrator: AutonomousOrchestrator,
+    failover: MarketDataFailoverManager,
+    quotes: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    now: datetime,
+) -> None:
+    """Save the scan for the API, which would otherwise repeat it on the same candle allowance."""
+    analysed = {row["symbol"]: quotes[row["symbol"]] for row in rows}
+    candles = {sym: failover.get_historical_candles(sym, interval="15m", days=10) for sym in analysed}
+    alerts = StockScannerAgent().scan_universe(analysed, candles, now_ist=now)
+    for alert in alerts:
+        if alert.get("quality_score", 0) >= 80:
+            orchestrator.notifier.send_opportunity_alert(alert)
+    previous = orchestrator.ledger.load_state(SCANNER_STATE_KEY) or {}
+    oldest = (now - timedelta(minutes=15)).isoformat()
+    kept = [r for r in previous.get("setups", []) if r["symbol"] not in analysed and r["scanned_at"] >= oldest]
+    orchestrator.ledger.save_state(
+        SCANNER_STATE_KEY,
+        {"generated_at": now.isoformat(), "setups": [*rows, *kept][:100], "alerts": alerts[:20]},
+    )
 
 
 def _reprice_candidates(candidates: List[Dict[str, Any]], quotes: Dict[str, Any], now: datetime) -> List[Dict[str, Any]]:
@@ -424,13 +453,19 @@ def run_single_worker_tick(
             else None
         )
         regime, _ok, _msg = orchestrator.research_agent.evaluate_market(quotes, nifty_chg, vix)
+        scanner_rows: List[Dict[str, Any]] = []
         candidates = build_scanner_candidates(
             quotes,
             failover,
             now_ist=now,
             regime=regime,
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
+            scanner_rows=scanner_rows,
         )
+        try:
+            publish_scanner_snapshot(orchestrator, failover, quotes, scanner_rows, now_ist or datetime.now(IST))
+        except Exception:
+            logger.exception("Scanner snapshot could not be published.")
         if now_ist is None:
             # The network scan can outlast the 15-second execution window.
             symbols = list(dict.fromkeys([*priority_syms, *(c["symbol"] for c in candidates)]))

@@ -42,6 +42,30 @@ class ScannerFilter:
     page_size: int = 50
 
 
+def scanner_row(quote: MarketDataRecord, candles: List[Dict[str, Any]], microstructure: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One row of the app's scanner list, or None when there are too few candles."""
+    closes = [c["close"] for c in candles]
+    if len(closes) < 22:
+        return None
+    e9, e21 = ema(closes, 9), ema(closes, 21)
+    bullish = e9 > e21
+    return {
+        "symbol": quote.symbol,
+        "ltp": quote.ltp,
+        "data_status": quote.status.value,
+        "bias": "BULLISH" if bullish else "BEARISH",
+        "ema_9": round(e9, 2),
+        "ema_21": round(e21, 2),
+        "rsi_14": round(rsi(closes, 14), 2),
+        "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / quote.ltp > 0.002 else "SWING_EMA_PULLBACK",
+        "stop_loss": round(quote.ltp * (0.99 if bullish else 1.01), 2),
+        "target_price": round(quote.ltp * (1.022 if bullish else 0.978), 2),
+        "order_flow": microstructure.get("order_flow") or {},
+        "volume_analysis": microstructure.get("volume_analysis") or {},
+        "scanned_at": quote.received_timestamp.isoformat(),
+    }
+
+
 class StockScannerAgent:
     AGENT_NAME = "Stock Scanner Agent"
 

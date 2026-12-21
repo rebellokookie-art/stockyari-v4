@@ -45,7 +45,7 @@ SECTOR_INDICES = [
     "NIFTY REALTY",
 ]
 
-DEFAULT_UNIVERSE = ["NIFTY", "BANKNIFTY", "INDIAVIX", "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "TATAMOTORS", "TRENT", "SUNPHARMA", "ITC", "TATASTEEL", "NTPC", "DLF"]
+DEFAULT_UNIVERSE = ["NIFTY", "BANKNIFTY", "INDIAVIX", "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "TMPV", "TRENT", "SUNPHARMA", "ITC", "TATASTEEL", "NTPC", "DLF"]
 
 
 class MarketDataFailoverManager:
@@ -200,7 +200,7 @@ class MarketDataFailoverManager:
         syms = symbols if symbols is not None else self.get_active_universe()
         if not syms and allow_demo_preview and not self._any_broker_configured_or_healthy():
             syms = list(CORE_BENCHMARK_SYMBOLS)
-        return {s: self.get_quote(s, allow_demo_preview=allow_demo_preview) for s in syms}
+        return self.get_quotes_batch(syms, allow_demo_preview=allow_demo_preview)
 
     def get_quotes_batch(
         self,

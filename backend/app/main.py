@@ -34,12 +34,13 @@ from app.backtest.engine import BacktestEngine
 from app.strategies.options import analyze_option_chain, black_scholes_greeks
 from app.strategies.options_payoff import calculate_defined_risk_payoff
 from app.strategies.options_engine import run_options_safety_suite
-from app.strategies.stock_scanner import StockScannerAgent
-from app.worker import run_single_worker_tick
+from app.strategies.stock_scanner import StockScannerAgent, scanner_row
+from app.worker import SCANNER_STATE_KEY, _compute_nifty_change_pct, run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
+API_CANDLE_SECONDS = 6.0  # candles arrive about one per second and the app stops waiting after ten seconds
 
-app = FastAPI(title="MY STOCK YAARI AI (STOCKYARI) V4", version=APP_VERSION)
+app = FastAPI(title="MY STOCK YAARI AI (STOCKYARI) V5", version=APP_VERSION)
 _CORS_ORIGINS = [
     o.strip()
     for o in os.getenv(
@@ -52,7 +53,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["Content-Type", "X-Stockyari-API-Key"],
 )
 
@@ -226,6 +227,10 @@ def health_system():
 @app.get("/api/health")
 def health():
     broker_status = _failover.get_status()
+    latest_error = next(
+        (p["last_error"] for p in (broker_status["kotak_neo"], broker_status["upstox"]) if p["configured"] and p["last_error"]),
+        None,
+    )
     heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
     agents_snap = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
     if not isinstance(agents_snap, dict):
@@ -250,7 +255,7 @@ def health():
             "degraded_agents": agents_snap.get("degraded_agents", 0),
             "current_regime": agents_snap.get("current_regime", "UNKNOWN"),
         },
-        "latest_error": broker_status.get("last_error") or None,
+        "latest_error": latest_error,
     }
 
 
@@ -261,11 +266,8 @@ def autonomy_status():
 
 @app.post("/api/autonomy/control", dependencies=[Depends(verify_api_key)])
 def update_autonomy_control(payload: ControlUpdate):
-    from dataclasses import asdict
     updates = payload.model_dump(exclude_none=True)
-    for field, val in updates.items():
-        setattr(_orchestrator.control, field, val)
-    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
+    _orchestrator.set_operator_controls(**updates)
     _ledger.append_audit_log("CONTROL_UPDATE", updates)
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "CONTROL_UPDATE", "details": updates})
     return _orchestrator.get_control_center_status()
@@ -273,9 +275,7 @@ def update_autonomy_control(payload: ControlUpdate):
 
 @app.post("/api/autonomy/pause", dependencies=[Depends(verify_api_key)])
 def emergency_pause():
-    from dataclasses import asdict
-    _orchestrator.control.emergency_pause = True
-    _ledger.save_state("autonomy_control", asdict(_orchestrator.control))
+    _orchestrator.set_operator_controls(emergency_pause=True)
     _ledger.append_audit_log("EMERGENCY_PAUSE", {})
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "EMERGENCY_PAUSE"})
     return _orchestrator.get_control_center_status()
@@ -447,71 +447,42 @@ def run_scanner(
     limit: int = 100,
     offset: int = 0,
 ):
-    universe_syms = _failover.get_active_universe(
-        exchange=exchange,
-        sector=sector,
-        has_fno_only=fo_only,
-        limit=limit,
-        offset=offset,
-    )
-    if not universe_syms:
-        has_filters = bool(exchange or sector or fo_only or offset > 0)
-        stats = _failover.instrument_master.get_stats() if _failover.instrument_master else {}
-        catalog_populated = int(stats.get("total_active", 0)) > 0
-        if not has_filters and not catalog_populated:
-            universe_syms = list(DEFAULT_UNIVERSE)
-    quotes = _failover.get_quotes_batch(universe_syms, allow_demo_preview=False, batch_size=50)
-    setups = []
-    for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
-            continue
-        if q.status not in (DataStatus.LIVE, DataStatus.DELAYED):
-            continue
-        hist = _failover.get_historical_candles(sym, interval="15m", days=10)
-        if hist.get("data_status") not in ("LIVE", "DELAYED"):
-            continue
-        closes = [c["close"] for c in hist.get("candles", [])]
-        if len(closes) < 22:
-            continue
-        e9 = ema(closes, 9)
-        e21 = ema(closes, 21)
-        r14 = rsi(closes, 14)
-        bias = "BULLISH" if e9 > e21 else "BEARISH"
-        sl = round(q.ltp * (0.99 if bias == "BULLISH" else 1.01), 2)
-        tgt = round(q.ltp * (1.022 if bias == "BULLISH" else 0.978), 2)
-        micro = _intelligence.analyze_symbol_microstructure(
-            sym, q, hist.get("candles", []), data_status=hist.get("data_status", q.status.value), now_ist=datetime.now(IST)
+    now = datetime.now(IST)
+    unfiltered = not (exchange or sector or fo_only or offset)
+    snapshot = _ledger.load_state(SCANNER_STATE_KEY) if unfiltered else None
+    if snapshot and (now - datetime.fromisoformat(snapshot["generated_at"])).total_seconds() < 180:
+        # The app polls every 15 seconds. The worker has already spent the candle requests on this scan.
+        rows, alerts = snapshot["setups"][:limit], snapshot["alerts"]
+    else:
+        universe = _failover.get_active_universe(
+            exchange=exchange, sector=sector, has_fno_only=fo_only, limit=limit, offset=offset
         )
-        setups.append({
-            "symbol": sym,
-            "ltp": q.ltp,
-            "data_status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
-            "bias": bias,
-            "ema_9": round(e9, 2),
-            "ema_21": round(e21, 2),
-            "rsi_14": round(r14, 2),
-            "suggested_strategy": "INTRADAY_VWAP_MOMENTUM" if abs(e9 - e21) / q.ltp > 0.002 else "SWING_EMA_PULLBACK",
-            "stop_loss": sl,
-            "target_price": tgt,
-            "order_flow": micro.get("order_flow") or {},
-            "volume_analysis": micro.get("volume_analysis") or {},
-        })
-    candles_map: Dict[str, Dict[str, Any]] = {}
-    for sym, q in quotes.items():
-        if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX"):
-            continue
-        if q.status in (DataStatus.LIVE, DataStatus.DELAYED):
-            candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
-    ranked_alerts = _stock_scanner.scan_universe(quotes, candles_map, now_ist=datetime.now(IST))
-    _supervisor.record_cycle_success("stock_scanner", signals_count=len(ranked_alerts))
-    for alert in ranked_alerts:
-        if alert.get("quality_score", 0) >= 80:
-            _notifier.send_opportunity_alert(alert)
+        quotes = _failover.get_quotes(universe)
+        live = {
+            sym: q for sym, q in quotes.items()
+            if sym not in ("NIFTY", "BANKNIFTY", "INDIAVIX") and q.status in (DataStatus.LIVE, DataStatus.DELAYED)
+        }
+        movers = sorted(live, key=lambda sym: abs(live[sym].change_pct or 0.0), reverse=True)
+        found = _failover.get_candles_within(movers, API_CANDLE_SECONDS)
+        candles = {sym: hist for sym, hist in found.items() if hist.get("data_status") in ("LIVE", "DELAYED")}
+        rows = []
+        for sym, hist in candles.items():
+            micro = _intelligence.analyze_symbol_microstructure(
+                sym, live[sym], hist.get("candles", []), data_status=hist["data_status"], now_ist=now
+            )
+            row = scanner_row(live[sym], hist.get("candles", []), micro)
+            if row:
+                rows.append(row)
+        alerts = _stock_scanner.scan_universe({sym: live[sym] for sym in candles}, candles, now_ist=now)
+        for alert in alerts:
+            if alert.get("quality_score", 0) >= 80:
+                _notifier.send_opportunity_alert(alert)
+    _supervisor.record_cycle_success("stock_scanner", signals_count=len(alerts))
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
-        "setups": setups,
-        "alerts": ranked_alerts,
+        "setups": rows,
+        "alerts": alerts,
     }
 
 
@@ -534,7 +505,10 @@ def execute_paper_trade(req: PaperTradeRequest):
     quote = _failover.get_quote(sym, allow_demo_preview=False)
     if quote.status not in (DataStatus.LIVE, DataStatus.DELAYED):
         raise HTTPException(400, f"{quote.status.value}: fresh market quote required; SAMPLE and cached prices cannot execute.")
-    entry_px = req.entry_price if (req.entry_price and req.entry_price > 0) else quote.ltp
+    # The price on the user's screen may be minutes old. It must be close to the market, but the market fills the order.
+    entry_px = quote.ltp
+    if req.entry_price and abs(req.entry_price - entry_px) / entry_px > RISK_POLICY.MAX_ENTRY_PRICE_DEVIATION_PCT:
+        raise HTTPException(400, f"Price has moved to ₹{entry_px:.2f} since ₹{req.entry_price:.2f} was shown. Refresh and try again.")
 
     hist = _failover.get_historical_candles(sym, interval="15m", days=10)
     sym_intel = _intelligence.analyze_symbol_microstructure(
@@ -696,17 +670,10 @@ def intelligence_overview():
     now = datetime.now(IST)
     all_syms = list(dict.fromkeys([*DEFAULT_UNIVERSE, *SECTOR_INDICES]))
     quotes = _failover.get_quotes(all_syms, allow_demo_preview=False)
-    candles_map: Dict[str, Dict[str, Any]] = {}
-    for sym in all_syms:
-        if sym == "INDIAVIX":
-            continue
-        candles_map[sym] = _failover.get_historical_candles(sym, interval="15m", days=10)
-    nifty_candles = (candles_map.get("NIFTY") or {}).get("candles") or []
-    nifty_chg = 0.0
-    if len(nifty_candles) >= 2 and float(nifty_candles[0].get("close") or 0) > 0:
-        base_px = float(nifty_candles[0]["close"])
-        cur_px = quotes["NIFTY"].ltp if ("NIFTY" in quotes and quotes["NIFTY"].ltp > 0) else float(nifty_candles[-1]["close"])
-        nifty_chg = ((cur_px - base_px) / base_px) * 100.0
+    # Indices whose name the broker does not know would only waste candle requests.
+    known = [sym for sym in all_syms if sym != "INDIAVIX" and quotes[sym].status != DataStatus.INVALID]
+    candles_map = _failover.get_candles_within(known, API_CANDLE_SECONDS)
+    nifty_chg = _compute_nifty_change_pct(quotes, _failover) or 0.0
     oc_raw = _failover.get_option_chain("NIFTY")
     return _intelligence.build_overview(quotes, candles_map, nifty_chg, option_chain_raw=oc_raw, now_ist=now)
 
@@ -787,8 +754,7 @@ def get_market_news(symbol: Optional[str] = None, limit: int = 50):
 
 @app.post("/api/market/news/refresh", dependencies=[Depends(verify_api_key)])
 async def refresh_market_news():
-    tracked = {s for s in DEFAULT_UNIVERSE if s not in ("NIFTY", "BANKNIFTY", "INDIAVIX")}
-    res = await _news_service.poll_announcements_async(_ledger, intelligence=_intelligence, tracked_symbols=tracked)
+    res = await _news_service.poll_announcements_async(_ledger, intelligence=_intelligence)
     _ledger.append_audit_log("MARKET_NEWS_REFRESH", {"ok": res.get("ok"), "inserted": res.get("inserted", 0)})
     return res
 
@@ -978,6 +944,8 @@ def search_instruments(
     page: int = 1,
     limit: int = 50,
 ):
+    if exchange and exchange.upper() in ("NFO", "BFO"):  # the app's names for the derivatives segments
+        exchange, segment = ("NSE" if exchange.upper() == "NFO" else "BSE"), segment or "FO"
     res = _instrument_master.search(
         query=q,
         exchange=exchange,
@@ -989,20 +957,26 @@ def search_instruments(
         page_size=limit,
     )
     items = [_format_instrument_for_ui(r) for r in res.get("items", [])]
-    return {"count": res.get("total", len(items)), "page": res.get("page", 1), "pages": res.get("pages", 1), "instruments": items}
+    return {"count": res.get("total", len(items)), "page": res.get("page", 1), "pages": res["total_pages"], "instruments": items}
 
 
 @app.get("/api/instruments/counts", dependencies=[Depends(verify_api_key)])
 def instrument_counts():
     stats = _instrument_master.get_stats()
+    by_type: Dict[str, int] = {}
+    for types in stats["by_exchange_type"].values():
+        for kind, count in types.items():
+            by_type[kind] = by_type.get(kind, 0) + count
     return {
-        "active_total": stats.get("total_active", 0),
-        "inactive_total": stats.get("total_inactive", 0),
-        "by_exchange_segment": stats.get("by_exchange_segment", {}),
-        "by_exchange": stats.get("by_exchange", {}),
-        "by_type": stats.get("by_type", {}),
-        "fno_eligible_equities": stats.get("fno_eligible_equities", 0),
-        "last_sync": stats.get("last_sync"),
+        "active_total": stats["total_active"],
+        "inactive_total": stats["delisted_inactive"],
+        "by_exchange_segment": {
+            f"{ex}:{kind}": count for ex, types in stats["by_exchange_type"].items() for kind, count in types.items()
+        },
+        "by_exchange": {ex: sum(types.values()) for ex, types in stats["by_exchange_type"].items()},
+        "by_type": by_type,
+        "fno_eligible_equities": stats["fno_enabled_underlyings"],
+        "last_sync": stats["last_sync"],
     }
 
 
@@ -1223,7 +1197,8 @@ async def ws_quotes(websocket: WebSocket):
             return
     try:
         while True:
-            quotes = _failover.get_quotes(DEFAULT_UNIVERSE, allow_demo_preview=False)
+            # A broker call blocks; run it in a thread so other requests are still served.
+            quotes = await asyncio.to_thread(_failover.get_quotes, DEFAULT_UNIVERSE)
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,

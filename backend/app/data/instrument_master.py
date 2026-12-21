@@ -1004,7 +1004,9 @@ class InstrumentMasterService:
             if exchange:
                 stmt = stmt.filter(InstrumentModel.exchange == exchange.strip().upper())
             if instrument_type:
-                stmt = stmt.filter(InstrumentModel.instrument_type == instrument_type.strip().upper())
+                kind = instrument_type.strip().upper()
+                kinds = ["FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"] if kind == "FO" else [kind]
+                stmt = stmt.filter(InstrumentModel.instrument_type.in_(kinds))
             if sector:
                 stmt = stmt.filter(func.lower(InstrumentModel.sector) == sector.strip().lower())
             if has_fno is not None:

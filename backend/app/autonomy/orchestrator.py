@@ -36,6 +36,16 @@ from app.autonomy.agents import (
 
 IST = ZoneInfo("Asia/Kolkata")
 
+# Switches that belong to the operator. The API writes them; the worker only reads them.
+OPERATOR_CONTROLS = (
+    "master_autonomous_mode",
+    "intraday_enabled",
+    "options_enabled",
+    "swing_enabled",
+    "learning_enabled",
+    "emergency_pause",
+)
+
 
 @dataclass
 class AutonomyControlState:
@@ -93,11 +103,8 @@ class AutonomousOrchestrator:
 
         self._refresh_risk_day(datetime.now(IST), force=True)
 
-        saved_ctrl = self.ledger.load_state("autonomy_control")
-        if isinstance(saved_ctrl, dict):
-            for k, v in saved_ctrl.items():
-                if hasattr(self.control, k) and k != "reconciled_after_restart":
-                    setattr(self.control, k, v)
+        # Connection flags are not restored: they describe the feed before the restart, not after it.
+        self._load_operator_controls()
 
         self.control.reconciled_after_restart = True
         self.control.current_agent_state = "RECONCILED_READY"
@@ -165,6 +172,31 @@ class AutonomousOrchestrator:
             self.risk.daily_loss_locked = True
         self._risk_day = today_ist
 
+    def _load_operator_controls(self) -> None:
+        saved = self.ledger.load_state("autonomy_control") or {}
+        for key in OPERATOR_CONTROLS:
+            if key in saved:
+                setattr(self.control, key, bool(saved[key]))
+
+    def set_operator_controls(self, **updates: bool) -> None:
+        self._load_operator_controls()
+        for key, value in updates.items():
+            setattr(self.control, key, value)
+        self.ledger.save_state("autonomy_control", {key: getattr(self.control, key) for key in OPERATOR_CONTROLS})
+
+    def _publish_runtime(self, state: str) -> None:
+        """Share cycle progress with the API process, which has its own orchestrator that never runs cycles."""
+        self.control.current_agent_state = state
+        if not self.ledger.check_health():
+            return
+        self.ledger.save_state("autonomy_runtime", {
+            "current_agent_state": state,
+            "last_scan_at": self.control.last_scan_at,
+            "last_execution_at": self.control.last_execution_at,
+            "last_regime": self.last_regime,
+            "total_cycles_run": self.total_cycles_run,
+        })
+
     @staticmethod
     def _realized_intraday_pnl(trades: List[Dict[str, Any]], today_ist: str) -> float:
         """P&L booked today, including partial exits of positions that are still open."""
@@ -185,18 +217,7 @@ class AutonomousOrchestrator:
                 self.risk.trigger_emergency_stop(str(es_state.get("reason") or "Emergency stop active"))
             elif self.risk.emergency_stop_active:
                 self.risk.clear_emergency_stop()
-        saved_ctrl = self.ledger.load_state("autonomy_control")
-        if isinstance(saved_ctrl, dict):
-            for key in (
-                "emergency_pause",
-                "master_autonomous_mode",
-                "intraday_enabled",
-                "options_enabled",
-                "swing_enabled",
-                "learning_enabled",
-            ):
-                if key in saved_ctrl:
-                    setattr(self.control, key, bool(saved_ctrl[key]))
+        self._load_operator_controls()
 
         if self.risk.emergency_stop_active:
             return f"Emergency stop active: {self.risk.emergency_stop_reason or 'User triggered'}"
@@ -259,10 +280,8 @@ class AutonomousOrchestrator:
 
     def _autonomy_paused(self) -> bool:
         """Read the operator's switch from the ledger, so a pause also stops a cycle that is already running."""
-        saved = self.ledger.load_state("autonomy_control") or {}
-        return bool(saved.get("emergency_pause", self.control.emergency_pause)) or not saved.get(
-            "master_autonomous_mode", self.control.master_autonomous_mode
-        )
+        self._load_operator_controls()
+        return self.control.emergency_pause or not self.control.master_autonomous_mode
 
     def _execute_entry(self, proposal, quote, now_ist, is_holiday, manual):
         if not manual and self._autonomy_paused():
@@ -562,13 +581,13 @@ class AutonomousOrchestrator:
         # 2. Check fail-safes before allowing any new entries
         fail_reason = self.check_fail_safes()
         if fail_reason:
-            self.control.current_agent_state = f"BLOCKED: {fail_reason}"
+            self._publish_runtime(f"BLOCKED: {fail_reason}")
             return {"status": "BLOCKED", "reason": fail_reason, "exits": exits_executed, "new_orders": []}
 
         # 3. Market Research Agent
         regime, data_ok, data_msg = self.research_agent.evaluate_market(quotes, nifty_change_pct, vix)
         if not data_ok:
-            self.control.current_agent_state = f"BLOCKED: {data_msg}"
+            self._publish_runtime(f"BLOCKED: {data_msg}")
             return {"status": "BLOCKED", "reason": data_msg, "exits": exits_executed, "new_orders": []}
 
         # 4. Strategy Selection Agent
@@ -675,7 +694,7 @@ class AutonomousOrchestrator:
                 if "LLM_ERROR_FAIL_SAFE" in flags:
                     reason = "Configured AI provider failed; blocking all new entries for this cycle."
                     self.ledger.append_audit_log("AI_PROVIDER_FAILURE_BLOCK", {"symbol": cand.get("symbol"), "reasoning": ai_eval.get("reasoning", "")})
-                    self.control.current_agent_state = f"BLOCKED: {reason}"
+                    self._publish_runtime(f"BLOCKED: {reason}")
                     return {"status": "BLOCKED", "reason": reason, "exits": exits_executed, "new_orders": []}
                 if ai_eval.get("decision") == "NO_TRADE":
                     self.ledger.append_audit_log("AI_VETO", {"symbol": cand.get("symbol"), "reasoning": ai_eval.get("reasoning", "")})
@@ -703,27 +722,10 @@ class AutonomousOrchestrator:
             if res.get("approved"):
                 executed_orders.append(res["order"]["order_id"])
 
-        self.control.current_agent_state = "MONITORING"
-        control_state = asdict(self.control)
-        # Preserve operator changes made while this worker cycle was running.
-        saved_control = self.ledger.load_state("autonomy_control")
-        if isinstance(saved_control, dict):
-            operator_fields = (
-                "master_autonomous_mode",
-                "intraday_enabled",
-                "options_enabled",
-                "swing_enabled",
-                "learning_enabled",
-                "emergency_pause",
-            )
-            for key in operator_fields:
-                if key in saved_control:
-                    control_state[key] = bool(saved_control[key])
-                    setattr(self.control, key, bool(saved_control[key]))
         self.last_cycle_at = now_ist.isoformat()
         self.last_regime = regime.value
         self.total_cycles_run += 1
-        self.ledger.save_state("autonomy_control", control_state)
+        self._publish_runtime("MONITORING")
         try:
             dash = self.build_agents_dashboard(quotes=quotes, now_ist=now_ist)
             self.ledger.save_state("agents_dashboard_snapshot", dash)
@@ -1110,8 +1112,10 @@ class AutonomousOrchestrator:
         }
 
     def get_control_center_status(self) -> Dict:
+        runtime = (self.ledger.load_state("autonomy_runtime") or {}) if self.ledger.check_health() else {}
         return {
             **asdict(self.control),
+            **{k: runtime[k] for k in ("current_agent_state", "last_scan_at", "last_execution_at") if k in runtime},
             "daily_risk_consumed": round(self.risk.intraday_options_allocated_risk, 2),
             "remaining_daily_allocation": round(self.risk.remaining_intraday_options_risk, 2),
             "open_swing_risk": round(self.risk.open_swing_risk, 2),
@@ -1183,6 +1187,9 @@ class AutonomousOrchestrator:
 
         demo_snap = self.demo_account.reconcile(quotes=quotes)
         wallets = demo_snap.get("agent_wallets", {})
+        shared = (self.ledger.load_state("autonomy_runtime") or {}) if self.ledger.check_health() else {}
+        cycles_run = self.total_cycles_run or int(shared.get("total_cycles_run") or 0)
+        current_regime = shared.get("last_regime") or self.last_regime
 
         agents_out: List[Dict[str, Any]] = []
         for agent in self.specialist_orchestrator.agents:
@@ -1236,7 +1243,7 @@ class AutonomousOrchestrator:
                 if "ERROR" in str(l.get("action", "")) or "FAIL" in str(l.get("action", ""))
             ][:5]
 
-            agent_cycles = int(runtime.get("cycles_run") or 0) or self.total_cycles_run
+            agent_cycles = int(runtime.get("cycles_run") or 0) or cycles_run
             last_analysis = runtime.get("last_cycle_at") or self.last_cycle_at
             if self.control.emergency_pause or not self.control.master_autonomous_mode:
                 status = "PAUSED"
@@ -1257,7 +1264,7 @@ class AutonomousOrchestrator:
                 "last_analysis_at": last_analysis,
                 "cycles_run": agent_cycles,
                 "current_strategy": profile.strategy_scope if profile else strategy_scopes.get(aid, "Autonomous specialist"),
-                "current_market_regime": runtime.get("last_regime") or self.last_regime,
+                "current_market_regime": runtime.get("last_regime") or current_regime,
                 "allocated_capital": float(wallet.get("allocated_capital") or 0.0),
                 "available_capital": float(wallet.get("available_capital") or 0.0),
                 "open_exposure": float(wallet.get("open_exposure") or 0.0),
@@ -1280,7 +1287,7 @@ class AutonomousOrchestrator:
             "total_agents": len(agents_out),
             "online_agents": sum(1 for a in agents_out if a["status"] == "ONLINE"),
             "degraded_agents": sum(1 for a in agents_out if a["status"] == "DEGRADED"),
-            "total_cycles_run": self.total_cycles_run,
-            "current_regime": self.last_regime,
+            "total_cycles_run": cycles_run,
+            "current_regime": current_regime,
             "agents": agents_out,
         }
