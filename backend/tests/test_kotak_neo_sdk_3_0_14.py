@@ -32,6 +32,9 @@ from app.models.schemas import DataStatus
 
 IST = ZoneInfo("Asia/Kolkata")
 
+# Always-future expiries (the provider rejects expired chains, so fixed dates eventually break CI).
+NEAR_EXPIRY, NEXT_EXPIRY = ((datetime.now(IST).date() + timedelta(days=d)).isoformat() for d in (7, 14))
+
 
 class OfficialSdk3014FakeClient:
     """Mock client matching kotakneoapi 3.0.14 signatures and response shapes."""
@@ -99,7 +102,7 @@ class OfficialSdk3014FakeClient:
         return {
             "exchange": exchange,
             "underlying": underlying,
-            "expiries": ["2026-12-24", "2026-12-31"],
+            "expiries": [NEAR_EXPIRY, NEXT_EXPIRY],
         }
 
     def option_chain(
@@ -118,7 +121,7 @@ class OfficialSdk3014FakeClient:
                     "multiplier": "1",
                     "unlSymbol": underlying,
                     "exSeg": exchange,
-                    "expiryDt": expiry or "2026-12-24",
+                    "expiryDt": expiry or NEAR_EXPIRY,
                 },
                 "call": [
                     {
@@ -217,13 +220,13 @@ def test_real_neoapi_sdk_3_0_14_rest_and_websocket_creation_with_mock_transport(
                 },
             )
         if "expiries" in url:
-            return httpx.Response(200, json={"exchange": "nse_fo", "underlying": "NIFTY", "expiries": ["2026-12-24"]})
+            return httpx.Response(200, json={"exchange": "nse_fo", "underlying": "NIFTY", "expiries": [NEAR_EXPIRY]})
         if "option-chain" in url:
             return httpx.Response(
                 200,
                 json={
                     "data": {
-                        "common_data": {"mktLot": "65", "expiryDt": "2026-12-24"},
+                        "common_data": {"mktLot": "65", "expiryDt": NEAR_EXPIRY},
                         "call": [{"instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|1", "symbol": "NIFTY24500CE"}, "quote": {"ltp": "150.0", "volume": 1000}, "openInterest": {"current": 50000}}],
                         "put": [{"instrument": {"strikePrice": "24500", "neoSymbol": "nse_fo|2", "symbol": "NIFTY24500PE"}, "quote": {"ltp": "120.0", "volume": 1200}, "openInterest": {"current": 60000}}],
                     }
@@ -268,7 +271,7 @@ def test_real_neoapi_sdk_3_0_14_rest_and_websocket_creation_with_mock_transport(
     assert candles and candles[0]["close"] == 1315.0
 
     exps = provider.get_expiries("NIFTY")
-    assert exps == ["2026-12-24"]
+    assert exps == [NEAR_EXPIRY]
 
     oc = provider.get_option_chain("NIFTY")
     assert oc and oc["chain"][0]["ce_ltp"] == 150.0 and oc["chain"][0]["pe_ltp"] == 120.0
@@ -528,7 +531,7 @@ def test_option_chain_no_fake_15_iv_and_computes_valid_iv():
         client_factory=lambda **kw: OfficialSdk3014FakeClient(),
     )
     # 1. Missing spot & IV -> ce_iv / pe_iv must be None (never 15.0)
-    oc_no_spot = provider.get_option_chain("NIFTY", expiry="2026-12-24")
+    oc_no_spot = provider.get_option_chain("NIFTY", expiry=NEAR_EXPIRY)
     assert oc_no_spot is not None
     row0 = oc_no_spot["chain"][0]
     assert row0["ce_iv"] is None
@@ -717,7 +720,7 @@ def test_expiry_provenance_preserves_instrument_master_vs_live():
     """InstrumentMaster DB expiries must be labelled CACHED/INSTRUMENT_MASTER, never LIVE/KOTAK_NEO_API."""
     mock_master = MagicMock()
     mock_master.has_instruments.return_value = True
-    mock_master.get_expiries.return_value = ["2026-12-24", "2026-12-31"]
+    mock_master.get_expiries.return_value = [NEAR_EXPIRY, NEXT_EXPIRY]
 
     # Case 1: Kotak REST expiries returns None -> fallback to InstrumentMaster must be CACHED
     unconfigured_kotak = KotakNeoMarketDataProvider(consumer_key="", instrument_master=mock_master)
@@ -725,7 +728,7 @@ def test_expiry_provenance_preserves_instrument_master_vs_live():
     res_db = failover.get_expiries("NIFTY")
     assert res_db["data_status"] == "CACHED"
     assert res_db["provider"] == "INSTRUMENT_MASTER"
-    assert res_db["expiries"] == ["2026-12-24", "2026-12-31"]
+    assert res_db["expiries"] == [NEAR_EXPIRY, NEXT_EXPIRY]
 
     # Case 2: Live Kotak REST expiries -> LIVE/KOTAK_NEO_API
     live_kotak = KotakNeoMarketDataProvider(

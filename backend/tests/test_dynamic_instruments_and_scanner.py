@@ -24,6 +24,8 @@ from app.portfolio.ledger_store import PersistentLedgerStore
 from app.strategies.stock_scanner import ScannerFilter, StockScannerAgent
 
 IST = ZoneInfo("Asia/Kolkata")
+# Always-future F&O expiry; a fixed date would silently expire and break has_fno/expiry assertions.
+FNO_EXPIRY = (datetime.now(IST).date() + timedelta(days=20)).isoformat()
 
 
 def _make_candles(base: float, count: int = 30, step: float = 1.5, vol_base: int = 10000, last_vol_mult: float = 1.0, last_range_mult: float = 1.0):
@@ -82,13 +84,13 @@ class TestDynamicInstrumentMasterAndScanner(unittest.TestCase):
             {"segment": "NSE_EQ", "exchange": "NSE", "trading_symbol": "RELIANCE", "name": "RELIANCE INDUSTRIES LTD", "instrument_type": "EQ", "isin": "INE002A01018", "instrument_key": "NSE_EQ|INE002A01018", "lot_size": 1, "tick_size": 0.05},
             {"segment": "NSE_EQ", "exchange": "NSE", "trading_symbol": "CASHONLY", "name": "CASH ONLY CORP LTD", "instrument_type": "EQ", "isin": "INE999Z01011", "instrument_key": "NSE_EQ|INE999Z01011", "lot_size": 1, "tick_size": 0.05},
             {"segment": "NSE_INDEX", "exchange": "NSE", "trading_symbol": "Nifty 50", "name": "Nifty 50", "instrument_type": "INDEX", "instrument_key": "NSE_INDEX|Nifty 50", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "NSE_FO", "exchange": "NSE", "trading_symbol": "RELIANCE26DECFUT", "underlying_symbol": "RELIANCE", "name": "RELIANCE", "instrument_type": "FUT", "instrument_key": "NSE_FO|50001", "expiry": "2026-12-31", "lot_size": 250, "tick_size": 0.05},
-            {"segment": "NSE_FO", "exchange": "NSE", "trading_symbol": "RELIANCE26DEC1400CE", "underlying_symbol": "RELIANCE", "name": "RELIANCE", "instrument_type": "CE", "instrument_key": "NSE_FO|50002", "expiry": "2026-12-31", "strike_price": 1400.0, "lot_size": 250, "tick_size": 0.05},
+            {"segment": "NSE_FO", "exchange": "NSE", "trading_symbol": "RELIANCE26DECFUT", "underlying_symbol": "RELIANCE", "name": "RELIANCE", "instrument_type": "FUT", "instrument_key": "NSE_FO|50001", "expiry": FNO_EXPIRY, "lot_size": 250, "tick_size": 0.05},
+            {"segment": "NSE_FO", "exchange": "NSE", "trading_symbol": "RELIANCE26DEC1400CE", "underlying_symbol": "RELIANCE", "name": "RELIANCE", "instrument_type": "CE", "instrument_key": "NSE_FO|50002", "expiry": FNO_EXPIRY, "strike_price": 1400.0, "lot_size": 250, "tick_size": 0.05},
         ]
         bse_payload = [
             {"segment": "BSE_EQ", "exchange": "BSE", "trading_symbol": "RELIANCE", "name": "RELIANCE INDUSTRIES LTD", "instrument_type": "A", "isin": "INE002A01018", "instrument_key": "BSE_EQ|INE002A01018", "lot_size": 1, "tick_size": 0.05},
             {"segment": "BSE_INDEX", "exchange": "BSE", "trading_symbol": "SENSEX", "name": "BSE SENSEX", "instrument_type": "INDEX", "instrument_key": "BSE_INDEX|SENSEX", "lot_size": 1, "tick_size": 0.05},
-            {"segment": "BSE_FO", "exchange": "BSE", "trading_symbol": "SENSEX26DEC80000PE", "underlying_symbol": "SENSEX", "name": "SENSEX", "instrument_type": "PE", "instrument_key": "BSE_FO|60001", "expiry": "2026-12-31", "strike_price": 80000.0, "lot_size": 10, "tick_size": 0.05},
+            {"segment": "BSE_FO", "exchange": "BSE", "trading_symbol": "SENSEX26DEC80000PE", "underlying_symbol": "SENSEX", "name": "SENSEX", "instrument_type": "PE", "instrument_key": "BSE_FO|60001", "expiry": FNO_EXPIRY, "strike_price": 80000.0, "lot_size": 10, "tick_size": 0.05},
         ]
 
         mock_http = MagicMock()
@@ -102,7 +104,7 @@ class TestDynamicInstrumentMasterAndScanner(unittest.TestCase):
 
         mock_http.get.side_effect = fake_get
         svc = InstrumentMasterService(self.ledger.SessionLocal, kotak_provider=None, http_client=mock_http)
-        res = svc.sync_all(now_ist=datetime(2026, 12, 13, 9, 0, tzinfo=IST))
+        res = svc.sync_all()
 
         # NSE + BSE cross-exchange ISIN mapping
         cross = svc.get_cross_exchange_mapping("INE002A01018")
@@ -115,8 +117,8 @@ class TestDynamicInstrumentMasterAndScanner(unittest.TestCase):
         self.assertFalse(cash_only["has_fno"])
 
         # Dynamic F&O contracts, expiries, strikes, lot sizes
-        self.assertEqual(svc.get_expiries("RELIANCE"), ["2026-12-31"])
-        self.assertEqual(svc.get_strikes("RELIANCE", "2026-12-31"), [1400.0])
+        self.assertEqual(svc.get_expiries("RELIANCE"), [FNO_EXPIRY])
+        self.assertEqual(svc.get_strikes("RELIANCE", FNO_EXPIRY), [1400.0])
         self.assertEqual(svc.get_lot_size("RELIANCE"), 250)
         self.assertEqual(svc.get_lot_size("SENSEX", exchange="BSE"), 10)
         self.assertEqual(len(svc.get_fno_contracts("CASHONLY")), 0)
@@ -205,7 +207,7 @@ class TestDynamicInstrumentMasterAndScanner(unittest.TestCase):
         svc.ingest_segment_records([r for r in records if r["exchange"] == "BSE"], "bse_cm", "KOTAK_NEO_API")
         # Give STK01 active F&O
         svc.ingest_segment_records(
-            [{"exchange": "NSE", "exchange_segment": "nse_fo", "instrument_type": "FUTSTK", "trading_symbol": "STK01FUT", "underlying_symbol": "STK01", "company_name": "Stock 1", "expiry": "2026-12-31", "lot_size": 500, "tick_size": 0.05}],
+            [{"exchange": "NSE", "exchange_segment": "nse_fo", "instrument_type": "FUTSTK", "trading_symbol": "STK01FUT", "underlying_symbol": "STK01", "company_name": "Stock 1", "expiry": FNO_EXPIRY, "lot_size": 500, "tick_size": 0.05}],
             "nse_fo",
             "KOTAK_NEO_API",
         )

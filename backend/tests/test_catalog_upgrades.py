@@ -1,4 +1,6 @@
+from datetime import datetime, timedelta
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 import sqlalchemy as sa
@@ -54,7 +56,11 @@ def test_chain_failover_is_expiry_specific_and_never_implicitly_sample():
     primary.get_option_chain.side_effect = TimeoutError()
     backup.get_option_chain.return_value = {'spot': 100, 'chain': [{'strike': 100}], 'data_status': 'DELAYED'}
     manager = MarketDataFailoverManager(primary, backup)
-    assert manager.get_option_chain('NIFTY', '2026-12-15')['data_status'] == 'DELAYED'
+    # Expiries are relative to today: the app correctly refuses expired chains, so a fixed date is a time bomb.
+    today = datetime.now(ZoneInfo('Asia/Kolkata')).date()
+    near, later, expired = ((today + timedelta(days=d)).isoformat() for d in (7, 14, -1))
+    assert manager.get_option_chain('NIFTY', near)['data_status'] == 'DELAYED'
+    assert manager.get_option_chain('NIFTY', expired)['data_status'] == 'UNAVAILABLE'
     primary.is_healthy.return_value = backup.is_healthy.return_value = False
-    assert manager.get_option_chain('NIFTY', '2026-12-15')['data_status'] == 'CACHED'
-    assert manager.get_option_chain('NIFTY', '2026-12-22')['data_status'] == 'UNAVAILABLE'
+    assert manager.get_option_chain('NIFTY', near)['data_status'] == 'CACHED'
+    assert manager.get_option_chain('NIFTY', later)['data_status'] == 'UNAVAILABLE'

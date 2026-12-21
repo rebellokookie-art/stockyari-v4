@@ -138,7 +138,7 @@ def test_instrument_master_nse_bse_fo_and_delisting():
         "pSymbolName": "STK00",
         "pTrdSymbol": "STK0026DEC2450CE",
         "pSymbol": "45001",
-        "pExpiryDate": "2026-12-31",
+        "pExpiryDate": (datetime.now(IST).date() + timedelta(days=20)).isoformat(),  # always in the future
         "dStrikePrice": 2450.0,
         "pOptionType": "CE",
         "lLotSize": 250,
