@@ -1,4 +1,4 @@
-"""Validated Automatic Provider Failover Manager for StockYari V4.
+"""Validated Automatic Provider Failover Manager for StockYari V5.
 
 Priority order:
 1. Kotak Neo (Primary) -> LIVE / DELAYED
@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.data.data_validator import MarketDataValidator
 from app.data.kotak_neo_provider import KotakNeoMarketDataProvider, _parse_expiry_date
+from app.data.nse_calendar import is_nse_trading_day
 from app.strategies.options import black_scholes_greeks, implied_volatility
 from app.data.providers import DemoMarketDataProvider
 from app.data.upstox_provider import UpstoxMarketDataProvider
@@ -27,6 +29,12 @@ IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.failover")
 
 CORE_BENCHMARK_SYMBOLS = ["NIFTY", "BANKNIFTY", "INDIAVIX"]
+
+# Brokers serve about one candle request per second, so candles are reused until the bar they end in closes.
+CANDLE_REUSE_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 3600}
+UPSTOX_INTERVALS = {"1m": "1minute", "5m": "5minute", "15m": "15minute", "30m": "30minute", "1d": "day"}
+BATCH_RETRY_LIMIT = 5  # symbols missing from a batch answer that are asked for once more, one by one
+CANDLE_CACHE_SIZE = 256  # about 30 MB; a rotating scan would otherwise cache every listed stock
 
 SECTOR_INDICES = [
     "NIFTY BANK",
@@ -40,7 +48,7 @@ SECTOR_INDICES = [
     "NIFTY REALTY",
 ]
 
-DEFAULT_UNIVERSE = ["NIFTY", "BANKNIFTY", "INDIAVIX", "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "TATAMOTORS", "TRENT", "SUNPHARMA", "ITC", "TATASTEEL", "NTPC", "DLF"]
+DEFAULT_UNIVERSE = ["NIFTY", "BANKNIFTY", "INDIAVIX", "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "SBIN", "TMPV", "TRENT", "SUNPHARMA", "ITC", "TATASTEEL", "NTPC", "DLF"]
 
 
 class MarketDataFailoverManager:
@@ -63,6 +71,7 @@ class MarketDataFailoverManager:
         self.last_successful_update_at: Optional[str] = None
         self.failover_events: List[Dict[str, str]] = []
         self._hist_cache: Dict[str, Dict[str, Any]] = {}
+        self._day_volume_at_fetch: Dict[str, int] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
         self.validator = MarketDataValidator()
 
@@ -104,6 +113,12 @@ class MarketDataFailoverManager:
             )
             return [r["trading_symbol"] for r in rows]
         return []
+
+    def get_option_underlyings(self, limit: Optional[int] = None, offset: int = 0) -> List[str]:
+        """Underlyings with live option contracts, according to the synced instrument master."""
+        if self.instrument_master is None:
+            return []
+        return self.instrument_master.get_option_underlyings(limit=limit, offset=offset)
 
     def _record_failover(self, from_provider: str, to_provider: str, reason: str) -> None:
         evt = {
@@ -189,7 +204,7 @@ class MarketDataFailoverManager:
         syms = symbols if symbols is not None else self.get_active_universe()
         if not syms and allow_demo_preview and not self._any_broker_configured_or_healthy():
             syms = list(CORE_BENCHMARK_SYMBOLS)
-        return {s: self.get_quote(s, allow_demo_preview=allow_demo_preview) for s in syms}
+        return self.get_quotes_batch(syms, allow_demo_preview=allow_demo_preview)
 
     def get_quotes_batch(
         self,
@@ -203,6 +218,7 @@ class MarketDataFailoverManager:
         now = datetime.now(IST)
         norm_syms = [s.strip().upper() for s in symbols if s and s.strip()]
         results: Dict[str, MarketDataRecord] = {}
+        answered: Dict[str, MarketDataRecord] = {}
         remaining = list(dict.fromkeys(norm_syms))
 
         if self.kotak.is_healthy() or self.kotak._ensure_rest_client():
@@ -218,6 +234,8 @@ class MarketDataFailoverManager:
                 else:
                     if rec and rec.status == DataStatus.CACHED and rec.ltp > 0:
                         results[sym] = rec
+                    elif rec and rec.status != DataStatus.UNAVAILABLE:
+                        answered[sym] = rec
                     next_rem.append(sym)
             remaining = next_rem
 
@@ -237,10 +255,20 @@ class MarketDataFailoverManager:
                     next_rem.append(sym)
             remaining = next_rem
 
+        retries = BATCH_RETRY_LIMIT  # callers list benchmarks and open positions first
         for sym in remaining:
             existing = results.get(sym)
             if existing and existing.status in (DataStatus.LIVE, DataStatus.DELAYED):
                 continue
+            if not existing and sym in answered:
+                # The broker answered with an old trade or an unknown symbol; asking again cannot change that.
+                status = DataStatus.INVALID if answered[sym].status == DataStatus.INVALID else DataStatus.UNAVAILABLE
+                results[sym] = MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, status)
+                continue
+            if retries <= 0 and not allow_demo_preview:
+                results.setdefault(sym, MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, DataStatus.UNAVAILABLE))
+                continue
+            retries -= 1
             fresh = self.get_quote(sym, allow_demo_preview=allow_demo_preview)
             if fresh.status in (DataStatus.LIVE, DataStatus.DELAYED) or not existing:
                 results[sym] = fresh
@@ -251,39 +279,34 @@ class MarketDataFailoverManager:
         sym = symbol.upper()
         cache_key = f"{sym}:{interval}:{days}"
         now = datetime.now(IST)
-        if self.kotak.is_healthy() or self.kotak._ensure_rest_client():
-            candles = self.kotak.get_historical_candles(sym, interval=interval, days=days)
-            if candles:
-                res = {
-                    "symbol": sym,
-                    "interval": interval,
-                    "data_status": "LIVE",
-                    "provider": self.kotak.provider_name(),
-                    "last_updated_at": now.isoformat(),
-                    "candles": candles,
-                }
-                self._hist_cache[cache_key] = res
+        recent = self.get_recent_candles(sym, interval, days)
+        if recent:
+            return recent
+        outdated: Optional[Dict[str, Any]] = None
+        for provider, provider_interval in ((self.kotak, interval), (self.upstox, UPSTOX_INTERVALS.get(interval))):
+            if provider_interval is None or not (
+                provider.is_healthy() or (provider is self.kotak and self.kotak._ensure_rest_client())
+            ):
+                continue
+            candles = provider.get_historical_candles(sym, interval=provider_interval, days=days)
+            if not candles:
+                continue
+            current = self._bars_are_current(candles, interval, now)
+            res = {
+                "symbol": sym,
+                "interval": interval,
+                "data_status": "LIVE" if current else "CACHED",
+                "provider": provider.provider_name(),
+                "last_updated_at": now.isoformat(),
+                "candles": candles,
+            }
+            if current:
+                self._remember_candles(cache_key, res)
                 return res
-
-        if self.upstox.is_healthy():
-            upstox_interval_map = {"1m": "1minute", "5m": "5minute", "15m": "15minute", "30m": "30minute", "1d": "day"}
-            upstox_interval = upstox_interval_map.get(interval)
-            if upstox_interval:
-                candles = self.upstox.get_historical_candles(sym, interval=upstox_interval, days=days)
-                if candles:
-                    returned_iv = interval
-                    res = {
-                        "symbol": sym,
-                        "interval": returned_iv,
-                        "data_status": "LIVE",
-                        "provider": self.upstox.provider_name(),
-                        "last_updated_at": now.isoformat(),
-                        "candles": candles,
-                    }
-                    # Cache by requested interval so an identical retry can use
-                    # this fallback result; response.interval reports the actual interval.
-                    self._hist_cache[cache_key] = res
-                    return res
+            outdated = outdated or res
+        if outdated:
+            self._remember_candles(cache_key, outdated)
+            return outdated
 
         if cache_key in self._hist_cache:
             cached = dict(self._hist_cache[cache_key])
@@ -322,6 +345,82 @@ class MarketDataFailoverManager:
             "last_updated_at": None,
             "candles": [],
         }
+
+    def get_recent_candles(self, symbol: str, interval: str = "15m", days: int = 30) -> Optional[Dict[str, Any]]:
+        """Candles fetched during the bar that is still open, with that bar brought up to date from the last quote."""
+        cache_key = f"{symbol.upper()}:{interval}:{days}"
+        cached = self._hist_cache.get(cache_key)
+        seconds = CANDLE_REUSE_SECONDS.get(interval)
+        if not cached or not seconds:
+            return None
+        now = datetime.now(IST)
+        fetched_at = datetime.fromisoformat(cached["last_updated_at"])
+        if fetched_at.timestamp() // seconds != now.timestamp() // seconds:
+            return None
+        if cached["data_status"] != "LIVE":
+            return dict(cached)
+        candles = cached["candles"]
+        quote = self._last_quote(symbol)
+        volume_then = self._day_volume_at_fetch.get(cache_key)
+        if quote and quote.received_timestamp > fetched_at and volume_then is not None and self._is_open_bar(candles[-1], interval, now):
+            bar = candles[-1]
+            candles = [*candles[:-1], {
+                **bar,
+                "close": quote.ltp,
+                "high": max(bar["high"], quote.ltp),
+                "low": min(bar["low"], quote.ltp),
+                "volume": bar["volume"] + max(0, quote.volume - volume_then),
+            }]
+        return {**cached, "data_status": "DELAYED", "candles": candles}
+
+    def _last_quote(self, symbol: str) -> Optional[MarketDataRecord]:
+        return self.kotak._cache.get(symbol.upper()) or self.upstox._cache.get(symbol.upper())
+
+    @staticmethod
+    def _is_open_bar(bar: Dict[str, Any], interval: str, now: datetime) -> bool:
+        try:
+            start = datetime.fromisoformat(str(bar["ts"]))
+        except ValueError:
+            return False
+        start = start if start.tzinfo else start.replace(tzinfo=IST)
+        if interval == "1d":
+            return start.astimezone(IST).date() == now.date()
+        return start <= now < start + timedelta(seconds=CANDLE_REUSE_SECONDS[interval])
+
+    @staticmethod
+    def _bars_are_current(candles: List[Dict[str, Any]], interval: str, now: datetime) -> bool:
+        """Whether the last bar is as recent as it can be. Some feeds leave out the running session, and
+        indicators built on yesterday's bars must not pass as live."""
+        last_day = str(candles[-1].get("ts"))[:10]
+        if interval == "1d":
+            return last_day >= (now - timedelta(days=5)).date().isoformat()
+        opened = now.replace(hour=9, minute=15, second=0, microsecond=0)
+        first_bars_due = opened + timedelta(seconds=max(1800, 2 * CANDLE_REUSE_SECONDS.get(interval, 900)))
+        if not first_bars_due <= now < opened + timedelta(hours=6, minutes=15) or not is_nse_trading_day(now)[0]:
+            return True
+        return last_day == now.date().isoformat()
+
+    def _remember_candles(self, cache_key: str, res: Dict[str, Any]) -> None:
+        self._hist_cache.pop(cache_key, None)
+        self._hist_cache[cache_key] = res
+        quote = self._last_quote(cache_key.split(":")[0])
+        if quote:
+            self._day_volume_at_fetch[cache_key] = quote.volume
+        while len(self._hist_cache) > CANDLE_CACHE_SIZE:
+            oldest = next(iter(self._hist_cache))
+            self._hist_cache.pop(oldest, None)
+            self._day_volume_at_fetch.pop(oldest, None)
+
+    def get_candles_within(
+        self, symbols: List[str], seconds: float, interval: str = "15m", days: int = 10
+    ) -> Dict[str, Dict[str, Any]]:
+        """Candles for as many symbols as fit the time budget, so an API request answers before the app gives up."""
+        found = {sym: self.get_recent_candles(sym, interval, days) for sym in symbols}
+        deadline = time.monotonic() + seconds
+        for sym in symbols:
+            if found[sym] is None and time.monotonic() < deadline:
+                found[sym] = self.get_historical_candles(sym, interval=interval, days=days)
+        return {sym: candles for sym, candles in found.items() if candles is not None}
 
     def _normalize_live_chain(self, sym: str, provider_name: str, raw: Any, expiry: Optional[str]) -> Dict[str, Any]:
         now = datetime.now(IST)

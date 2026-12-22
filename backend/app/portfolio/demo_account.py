@@ -1,4 +1,4 @@
-"""Persistent Demo Account & Per-Agent Virtual Capital Allocation for StockYari V4.
+"""Persistent Demo Account & Per-Agent Virtual Capital Allocation for StockYari V5.
 
 - Default virtual starting capital: ₹1,00,000 (configurable).
 - Equal or custom per-agent allocations across the 10 independent AI trading agents.
@@ -210,6 +210,15 @@ class DemoAccountService:
             "last_reset_at": cfg["last_reset_at"],
             "agent_wallets": per_agent,
         }
+
+    def buying_power(self, agent_id: Optional[str]) -> float:
+        """Virtual cash one entry may use: an agent's own wallet, or the whole account for a manual trade."""
+        snap = self.reconcile()
+        cash = float(snap["available_cash"])
+        if agent_id is None:
+            return cash
+        wallet = snap["agent_wallets"].get(agent_id) or {}
+        return min(cash, float(wallet.get("available_capital") or 0.0))
 
     def can_agent_afford(self, agent_id: str, required_capital: float, quotes: Optional[Dict[str, Any]] = None) -> tuple[bool, float, str]:
         snap = self.reconcile(quotes=quotes)

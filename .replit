@@ -4,7 +4,7 @@ modules = ["python-3.11", "nodejs-20"]
 
 [deployment]
 run = ["bash", "start_replit.sh"]
-deploymentTarget = "cloudrun"
+deploymentTarget = "vm"
 
 [[ports]]
 localPort = 8000

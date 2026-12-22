@@ -13,3 +13,11 @@ export function backendOrigin(value) {
   }
   return url.href.replace(/\/+$/, '');
 }
+
+/** Backend timestamp as Indian time. Releases before V5 stored UTC without an offset. */
+export function formatTime(value) {
+  if (!value) return '';
+  const date = new Date(/(Z|[+-]\d\d:\d\d)$/.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  return `${date.toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })} IST`;
+}

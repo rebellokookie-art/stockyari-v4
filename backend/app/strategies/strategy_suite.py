@@ -1,4 +1,4 @@
-"""11-Module Regime-Aware Strategy Engine for StockYari V4.3-V4.6.
+"""11-Module Regime-Aware Strategy Engine for StockYari V5.
 
 Covers all required strategy families:
 1. Trend Following

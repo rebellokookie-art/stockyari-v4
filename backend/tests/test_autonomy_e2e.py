@@ -18,6 +18,7 @@ class TestAutonomousTradingDayE2E(unittest.TestCase):
 
         # 1. System starts automatically & reconciles
         self.assertTrue(orch.recover_and_reconcile_on_restart())
+        orch.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
 
         # 2. 09:35 IST: Intraday + Swing candidates open; Options is fail-closed pending leg-level exit valuation
         t_open = datetime(2026, 12, 3, 9, 35, 0)

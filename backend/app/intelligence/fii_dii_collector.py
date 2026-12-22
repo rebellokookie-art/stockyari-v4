@@ -1,4 +1,4 @@
-"""Automated NSE FII/DII Institutional Flow Collector for StockYari V4.3.
+"""Automated NSE FII/DII Institutional Flow Collector for StockYari V5.
 
 Fetches daily NSE FII/DII cash & F&O activity with proper NSE session cookies,
 retry logic, and graceful fallback handling. Never fabricates data on failure.

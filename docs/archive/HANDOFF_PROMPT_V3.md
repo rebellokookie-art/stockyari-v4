@@ -1,3 +1,5 @@
+> **Archived.** Describes V3.0 and no longer matches the code. See [README](../../README.md) and [CHANGELOG](../../CHANGELOG.md) for V5.
+
 # HANDOFF PROMPT: COMPLETE MY STOCK YAARI AI (STOCKYARI) V3.0 (75% -> 100%)
 
 This ZIP contains the current V3.0 codebase for **MY STOCK YAARI AI (STOCKYARI)**—my personal, mobile-first, autonomous Indian market (NSE/BSE) paper-trading platform.

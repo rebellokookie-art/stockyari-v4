@@ -9,7 +9,7 @@ from sqlalchemy import engine_from_config, inspect, pool, text
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import get_database_url
-from app.db.models import Base
+from app.db.models import SCHEMA_LOCK_ID, Base
 
 config = context.config
 if config.config_file_name is not None:
@@ -40,6 +40,8 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
         with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                connection.execute(text(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK_ID})"))
             # The two experimental branches both forked from 0002. Their
             # additive tables/columns remain intact; 0003-5 inspect before DDL.
             if inspect(connection).has_table("alembic_version"):

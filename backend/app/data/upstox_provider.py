@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from app.data.kotak_neo_provider import _parse_exchange_ts
+from app.data.kotak_neo_provider import SymbolUnavailable, quote_freshness
 from app.data.rate_limiter import TokenBucketRateLimiter
 from app.models.schemas import DataStatus, MarketDataRecord
 
@@ -119,7 +119,7 @@ class UpstoxMarketDataProvider:
     def _parse_quote_obj(self, sym: str, quote_obj: Dict[str, Any], now: datetime) -> MarketDataRecord:
         ltp = float(quote_obj.get("last_price") or 0.0)
         if ltp <= 0:
-            raise ValueError(f"Invalid Upstox LTP {ltp} for {sym}")
+            raise SymbolUnavailable(f"Invalid Upstox LTP {ltp} for {sym}")
         depth = quote_obj.get("depth", {})
         buy_depth = depth.get("buy", [{}])
         sell_depth = depth.get("sell", [{}])
@@ -127,12 +127,12 @@ class UpstoxMarketDataProvider:
         ask = float(sell_depth[0].get("price", ltp)) if sell_depth else ltp
         previous = float((quote_obj.get("ohlc") or {}).get("close") or 0)
         vol = int(quote_obj.get("volume") or 0)
-        exch_ts = _parse_exchange_ts(
-            quote_obj.get("timestamp") or quote_obj.get("last_trade_time"),
-            now,
-        )
-        delay_s = max(0.0, (now - exch_ts).total_seconds())
-        status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+        # `timestamp` is when Upstox answered. Only `last_trade_time` shows whether a stock is still trading;
+        # an index has no trades of its own, so for one the answer time is the best there is.
+        raw_ts = quote_obj.get("last_trade_time")
+        if sym in CORE_INDEX_FALLBACK:
+            raw_ts = raw_ts or quote_obj.get("timestamp")
+        exch_ts, status = quote_freshness(raw_ts, now)
         rec = MarketDataRecord(
             symbol=sym,
             ltp=ltp,
@@ -179,11 +179,14 @@ class UpstoxMarketDataProvider:
                 raise ValueError(f"Upstox status={payload.get('status')}")
             data_map = payload.get("data", {})
             quote_obj = next(iter(data_map.values()), None)
-            if not quote_obj:
-                raise ValueError(f"Empty Upstox data for {sym}")
-            rec = self._parse_quote_obj(sym, quote_obj, now)
             self._failure_count = 0
-            return rec
+            now = datetime.now(IST)
+            if not quote_obj:
+                raise SymbolUnavailable(f"Empty Upstox data for {sym}")
+            return self._parse_quote_obj(sym, quote_obj, now)
+        except SymbolUnavailable:
+            # One stock without a price is not an outage and must not open the circuit breaker.
+            return self._cached_or_unavailable(sym, now)
         except Exception as exc:
             self._record_failure(str(exc))
             return self._cached_or_unavailable(sym, now)
@@ -271,32 +274,38 @@ class UpstoxMarketDataProvider:
             to_date = datetime.now(IST).strftime("%Y-%m-%d")
             from_date = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
             encoded = quote(instrument_key, safe="")
+            # The historical endpoints leave out the running session, which has an endpoint of its own.
+            unit, size = ("days", "1") if interval == "day" else ("minutes", interval.removesuffix("minute"))
+            try:
+                today = self._candle_rows(f"https://api.upstox.com/v3/historical-candle/intraday/{encoded}/{unit}/{size}")
+            except Exception as exc:
+                self.last_error = f"Upstox intraday candles: {type(exc).__name__}"
+                today = []
             if interval in ("5minute", "15minute"):
                 minutes = interval.removesuffix("minute")
                 url = f"https://api.upstox.com/v3/historical-candle/{encoded}/minutes/{minutes}/{to_date}/{from_date}"
             else:
                 url = f"{UPSTOX_BASE_URL}/historical-candle/{encoded}/{interval}/{to_date}/{from_date}"
-            resp = self._http.get(
-                url,
-                headers=self._headers(),
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-            raw_candles = payload.get("data", {}).get("candles", [])
-            return [
-                {
-                    "ts": c[0],
-                    "open": float(c[1]),
-                    "high": float(c[2]),
-                    "low": float(c[3]),
-                    "close": float(c[4]),
-                    "volume": int(c[5]),
-                }
-                for c in reversed(raw_candles)
-            ]
+            bars = {bar["ts"]: bar for bar in [*self._candle_rows(url), *today]}
+            return [bars[ts] for ts in sorted(bars)]
         except Exception as exc:
             self._record_failure(f"Upstox historical error: {exc}")
             return None
+
+    def _candle_rows(self, url: str) -> List[Dict[str, Any]]:
+        resp = self._http.get(url, headers=self._headers())
+        resp.raise_for_status()
+        return [
+            {
+                "ts": c[0],
+                "open": float(c[1]),
+                "high": float(c[2]),
+                "low": float(c[3]),
+                "close": float(c[4]),
+                "volume": int(c[5]),
+            }
+            for c in resp.json().get("data", {}).get("candles", [])
+        ]
 
     def get_option_chain(self, symbol: str, expiry_date: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy():

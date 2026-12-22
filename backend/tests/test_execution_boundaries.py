@@ -24,6 +24,7 @@ def test_bad_inputs_never_reserve(change):
 
 def test_partial_fill_reserves_only_executed_quantity():
     agent = AutonomousOrchestrator(PersistentLedgerStore())
+    agent.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
     order = agent.execute_validated_proposal(PROP, replace(QUOTE, ask_qty=25), NOW)['order']
     assert order['quantity'] == 25 and order['allocated_risk'] == 250
     assert agent.risk.remaining_intraday_options_risk == 2750
@@ -35,6 +36,7 @@ def test_partial_fill_reserves_only_executed_quantity():
 def test_independent_workers_share_budget_and_never_overwrite(tmp_path):
     db = str(tmp_path / 'ledger.db')
     web, worker = [AutonomousOrchestrator(PersistentLedgerStore(db)) for _ in range(2)]
+    web.demo_account.update_config(starting_capital=10_000_000)  # so risk limits, not cash, set the size
     worker.recover_and_reconcile_on_restart()
     worker._refresh_risk_day(NOW)
     first = web.execute_validated_proposal(PROP, QUOTE, NOW)['order']

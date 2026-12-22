@@ -138,7 +138,7 @@ def test_instrument_master_nse_bse_fo_and_delisting():
         "pSymbolName": "STK00",
         "pTrdSymbol": "STK0026DEC2450CE",
         "pSymbol": "45001",
-        "pExpiryDate": "2026-12-31",
+        "pExpiryDate": (datetime.now(IST).date() + timedelta(days=20)).isoformat(),  # always in the future
         "dStrikePrice": 2450.0,
         "pOptionType": "CE",
         "lLotSize": 250,
@@ -186,7 +186,7 @@ def test_10_agents_disagreement_and_unavailable_distinction():
     assert "order_flow" in packet["bearish_agents"]
 
 
-def test_real_worker_uses_10_agents_beyond_16_symbols_and_enforces_paper_only():
+def test_real_worker_uses_10_agents_beyond_16_symbols_and_enforces_paper_only(monkeypatch):
     ledger = PersistentLedgerStore(":memory:")
     inst_master = InstrumentMasterService(ledger.SessionLocal)
     # Seed 25 NSE EQ stocks (> old 16-symbol limit)
@@ -217,6 +217,7 @@ def test_real_worker_uses_10_agents_beyond_16_symbols_and_enforces_paper_only():
     mock_kotak.get_option_chain.return_value = None
 
     failover = MarketDataFailoverManager(kotak=mock_kotak, instrument_master=inst_master)
+    monkeypatch.setattr(failover, "_bars_are_current", lambda *args: True)  # the sample candles have fixed, past dates
     orch = AutonomousOrchestrator(ledger)
 
     tick = run_single_worker_tick(orch, failover, now_ist=now)

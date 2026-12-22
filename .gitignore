@@ -12,3 +12,6 @@ frontend/android/local.properties
 logs/*.log
 backend/logs/*.log
 !logs/.gitkeep
+
+# Written by the Kotak SDK in the working directory
+logs/

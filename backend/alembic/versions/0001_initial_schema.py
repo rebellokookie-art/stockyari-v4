@@ -14,7 +14,14 @@ depends_on = None
 
 
 def upgrade() -> None:
-    op.create_table(
+    # The worker creates missing tables when it starts, which can happen before the web service migrates.
+    existing = set(sa.inspect(op.get_bind()).get_table_names())
+
+    def create(name: str, *columns) -> None:
+        if name not in existing:
+            op.create_table(name, *columns)
+
+    create(
         "ledger_trades",
         sa.Column("order_id", sa.String(64), primary_key=True),
         sa.Column("proposal_id", sa.String(128), unique=True, nullable=False),
@@ -44,13 +51,13 @@ def upgrade() -> None:
         sa.Column("mistake_tag", sa.String(64), default=""),
         sa.Column("journal_notes", sa.Text(), default=""),
     )
-    op.create_table(
+    create(
         "agent_state",
         sa.Column("key", sa.String(128), primary_key=True),
         sa.Column("value", sa.Text(), nullable=False),
         sa.Column("updated_at", sa.String(64), nullable=False),
     )
-    op.create_table(
+    create(
         "risk_states",
         sa.Column("trade_date", sa.String(16), primary_key=True),
         sa.Column("realized_loss", sa.Float(), default=0.0),
@@ -62,14 +69,14 @@ def upgrade() -> None:
         sa.Column("audit_json", sa.Text(), default="[]"),
         sa.Column("updated_at", sa.String(64), nullable=False),
     )
-    op.create_table(
+    create(
         "audit_logs",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("ts", sa.String(64), nullable=False),
         sa.Column("action", sa.String(64), nullable=False),
         sa.Column("details_json", sa.Text(), default="{}"),
     )
-    op.create_table(
+    create(
         "journal_entries",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("order_id", sa.String(64), nullable=True),
@@ -80,14 +87,14 @@ def upgrade() -> None:
         sa.Column("net_pnl", sa.Float(), default=0.0),
         sa.Column("created_at", sa.String(64), nullable=False),
     )
-    op.create_table(
+    create(
         "worker_heartbeats",
         sa.Column("worker_name", sa.String(64), primary_key=True),
         sa.Column("status", sa.String(32), nullable=False),
         sa.Column("last_heartbeat", sa.String(64), nullable=False),
         sa.Column("last_cycle_summary", sa.Text(), default="{}"),
     )
-    op.create_table(
+    create(
         "app_settings",
         sa.Column("key", sa.String(128), primary_key=True),
         sa.Column("value", sa.Text(), nullable=False),

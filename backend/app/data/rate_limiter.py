@@ -56,6 +56,22 @@ class TokenBucketRateLimiter:
             time.sleep(wait_s)
 
 
+class SharedPacer:
+    """Paces requests across the API and worker processes, which use the same broker key."""
+
+    def __init__(self, ledger: Any, name: str, rate_per_sec: float):
+        self.ledger = ledger
+        self.name = name
+        self.interval = 1.0 / rate_per_sec
+
+    def acquire(self, tokens: float = 1.0, timeout: float = 5.0) -> bool:
+        wait = self.ledger.reserve_slot(self.name, self.interval * tokens, timeout)
+        if wait is None:
+            return False
+        time.sleep(wait)
+        return True
+
+
 @dataclass
 class TimedCacheEntry(Generic[T]):
     value: T

@@ -13,10 +13,14 @@ class MarketResearchAgent:
         if not quotes:
             return MarketRegime.UNCERTAIN, False, "No market quotes available."
         for sym, rec in quotes.items():
-            if rec.status in (DataStatus.INVALID, DataStatus.SAMPLE):
-                return MarketRegime.UNCERTAIN, False, f"Invalid/sample data for {sym}."
-            if rec.delay_seconds > 15.0:
-                return MarketRegime.UNCERTAIN, False, f"Stale data for {sym} ({rec.delay_seconds:.1f}s)."
+            if rec.status == DataStatus.SAMPLE:
+                return MarketRegime.UNCERTAIN, False, f"Sample data for {sym}."
+            # One stale or delisted stock only blocks itself, at execution. A bad benchmark blocks everything.
+            if sym in ("NIFTY", "INDIAVIX"):
+                if rec.status == DataStatus.INVALID:
+                    return MarketRegime.UNCERTAIN, False, f"Invalid data for {sym}."
+                if rec.delay_seconds > 15.0:
+                    return MarketRegime.UNCERTAIN, False, f"Stale data for {sym} ({rec.delay_seconds:.1f}s)."
 
         if vix is None or vix <= 0:
             return MarketRegime.UNCERTAIN, False, "Live India VIX unavailable; blocking new entries."

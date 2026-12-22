@@ -1,8 +1,11 @@
 import json
 import os
+import re
 import threading
-from datetime import datetime
+import time
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.orm import sessionmaker
@@ -10,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import RISK_POLICY
 from app.db.models import (
+    SCHEMA_LOCK_ID,
     AgentStateModel,
     AppSettingModel,
     AuditLogModel,
@@ -22,6 +26,14 @@ from app.db.models import (
     TradeModel,
     WorkerHeartbeatModel,
 )
+
+
+IST = ZoneInfo("Asia/Kolkata")
+_PACING_LOCK_ID = 427606
+
+
+def _now_iso() -> str:
+    return datetime.now(IST).isoformat()
 
 
 def _normalize_db_url(db_path_or_url: str) -> str:
@@ -75,7 +87,10 @@ class PersistentLedgerStore:
         self._init_schema()
 
     def _init_schema(self):
-        Base.metadata.create_all(bind=self.engine)
+        with self.engine.begin() as conn:
+            if conn.dialect.name == "postgresql":  # the web service may be migrating at this moment
+                conn.execute(text(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK_ID})"))
+            Base.metadata.create_all(bind=conn)
         # Safely migrate pre-existing SQLite/Postgres tables missing V4.3 columns
         try:
             insp = inspect(self.engine)
@@ -158,7 +173,7 @@ class PersistentLedgerStore:
         else:
             used = sum(t.allocated_risk for t in daily)
             cap = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK
-            if sum(t.net_pnl or 0 for t in daily if t.status != "OPEN") <= -cap:
+            if sum(t.net_pnl or 0 for t in daily) <= -cap:  # open trades carry the P&L of partial exits
                 raise TradeConflict("Daily loss lock active.")
             if session.get(AgentStateModel, f"loss_lock:{day}"):
                 raise TradeConflict("Daily loss lock active.")
@@ -253,7 +268,7 @@ class PersistentLedgerStore:
         with self._lock:
             with self.SessionLocal() as session:
                 row = session.get(AgentStateModel, key)
-                now_str = datetime.utcnow().isoformat()
+                now_str = _now_iso()
                 payload = json.dumps(value)
                 if row is None:
                     row = AgentStateModel(key=key, value=payload, updated_at=now_str)
@@ -262,6 +277,31 @@ class PersistentLedgerStore:
                     row.value = payload
                     row.updated_at = now_str
                 session.commit()
+
+    def reserve_slot(self, name: str, interval: float, max_wait: float) -> Optional[float]:
+        """Reserve the next use of something the API and worker processes share, one use per `interval` seconds.
+
+        Returns the seconds to wait for the slot, or None (reserving nothing) if that exceeds `max_wait`.
+        """
+        with self._lock, self.SessionLocal() as session:
+            if self.engine.dialect.name == "sqlite":
+                session.execute(text("BEGIN IMMEDIATE"))
+            elif self.engine.dialect.name == "postgresql":
+                session.execute(text(f"SELECT pg_advisory_xact_lock({_PACING_LOCK_ID})"))
+            row = session.get(AgentStateModel, f"pacing:{name}")
+            now = time.time()
+            # A slot far ahead can only come from a clock that was wrong; ignore it.
+            next_free = json.loads(row.value)["next_free"] if row else now
+            slot = max(now, next_free) if next_free < now + 60 else now
+            if slot - now > max_wait:
+                return None
+            value = json.dumps({"next_free": slot + interval})
+            if row is None:
+                session.add(AgentStateModel(key=f"pacing:{name}", value=value, updated_at=_now_iso()))
+            else:
+                row.value, row.updated_at = value, _now_iso()
+            session.commit()
+            return slot - now
 
     def reset_demo_trades(self) -> int:
         """Clear all simulated trades and daily risk lock states for a fresh demo account."""
@@ -289,7 +329,7 @@ class PersistentLedgerStore:
         with self._lock:
             with self.SessionLocal() as session:
                 row = session.get(RiskStateModel, trade_date)
-                now_str = datetime.utcnow().isoformat()
+                now_str = _now_iso()
                 if row is None:
                     row = RiskStateModel(trade_date=trade_date, updated_at=now_str)
                     session.add(row)
@@ -329,7 +369,7 @@ class PersistentLedgerStore:
             with self.SessionLocal() as session:
                 session.add(
                     AuditLogModel(
-                        ts=datetime.utcnow().isoformat(),
+                        ts=_now_iso(),
                         action=action,
                         details_json=json.dumps(details or {}),
                     )
@@ -342,7 +382,9 @@ class PersistentLedgerStore:
         with self.SessionLocal() as session:
             rows = session.query(AuditLogModel).order_by(AuditLogModel.id.desc()).limit(limit).all()
             return [
-                {"id": r.id, "ts": r.ts, "action": r.action, "details": json.loads(r.details_json or "{}")}
+                # Releases before V5 could log request addresses that contained an API key.
+                {"id": r.id, "ts": r.ts, "action": r.action,
+                 "details": json.loads(re.sub(r"([?&]key=)[\w-]+", r"\1***", r.details_json or "{}"))}
                 for r in reversed(rows)
             ]
 
@@ -357,7 +399,7 @@ class PersistentLedgerStore:
                     mistake_tag=entry.get("mistake_tag", "NONE"),
                     notes=entry.get("notes", ""),
                     net_pnl=float(entry.get("net_pnl", 0.0)),
-                    created_at=entry.get("created_at") or datetime.utcnow().isoformat(),
+                    created_at=entry.get("created_at") or _now_iso(),
                 )
                 session.add(row)
                 session.commit()
@@ -395,7 +437,7 @@ class PersistentLedgerStore:
         with self._lock:
             with self.SessionLocal() as session:
                 row = session.get(WorkerHeartbeatModel, worker_name)
-                now_str = datetime.utcnow().isoformat()
+                now_str = _now_iso()
                 if row is None:
                     row = WorkerHeartbeatModel(
                         worker_name=worker_name,
@@ -426,7 +468,7 @@ class PersistentLedgerStore:
         with self._lock:
             with self.SessionLocal() as session:
                 row = session.get(AppSettingModel, key)
-                now_str = datetime.utcnow().isoformat()
+                now_str = _now_iso()
                 payload = json.dumps(value)
                 if row is None:
                     row = AppSettingModel(key=key, value=payload, updated_at=now_str)
@@ -468,13 +510,13 @@ class PersistentLedgerStore:
             with self.SessionLocal() as session:
                 session.add(
                     TelegramDeliveryLogModel(
-                        dedup_key=dedup_key or f"{event_type}:{datetime.utcnow().isoformat()}",
+                        dedup_key=dedup_key or f"{event_type}:{_now_iso()}",
                         event_type=event_type,
                         symbol=symbol,
                         status=status,
                         attempts=int(attempts),
                         error=error[:500] if error else "",
-                        created_at=datetime.utcnow().isoformat(),
+                        created_at=_now_iso(),
                     )
                 )
                 session.commit()
@@ -515,7 +557,7 @@ class PersistentLedgerStore:
         fetched_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         tot = round(float(total_net if total_net is not None else (fii_cash_net + dii_cash_net)), 2)
-        ts = fetched_at or datetime.utcnow().isoformat()
+        ts = fetched_at or _now_iso()
         if not self.db_available:
             return {
                 "date": trade_date,
@@ -586,7 +628,7 @@ class PersistentLedgerStore:
         if not self.db_available or not items:
             return 0
         inserted = 0
-        now_ts = datetime.utcnow().isoformat()
+        now_ts = _now_iso()
         with self._lock:
             with self.SessionLocal() as session:
                 for item in items:
@@ -617,7 +659,10 @@ class PersistentLedgerStore:
                 session.commit()
         return inserted
 
-    def get_market_news(self, symbol: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_market_news(
+        self, symbol: Optional[str] = None, limit: int = 50, max_age_hours: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        """Newest announcements first, optionally only those that arrived within `max_age_hours`."""
         if not self.db_available:
             return []
         cap = max(1, min(int(limit), 200))
@@ -625,7 +670,12 @@ class PersistentLedgerStore:
             q = session.query(MarketNewsModel)
             if symbol:
                 q = q.filter(MarketNewsModel.symbol == symbol.strip().upper())
-            rows = q.order_by(MarketNewsModel.published_at.desc(), MarketNewsModel.id.desc()).limit(cap).all()
+            if max_age_hours is not None:
+                q = q.filter(MarketNewsModel.fetched_at >= (datetime.now(IST) - timedelta(hours=max_age_hours)).isoformat())
+            # Arrival time comes first: releases before V5 stored publication dates as text that does not sort.
+            rows = q.order_by(
+                MarketNewsModel.fetched_at.desc(), MarketNewsModel.published_at.desc(), MarketNewsModel.id.desc()
+            ).limit(cap).all()
             return [
                 {
                     "announcement_id": r.announcement_id,
@@ -646,7 +696,7 @@ class PersistentLedgerStore:
         if not self.db_available:
             return {"ok": False, "backend": "unavailable", "error": "db_available is False"}
         probe_key = "__health_persistence_probe__"
-        probe_val = {"ts": datetime.utcnow().isoformat()}
+        probe_val = {"ts": _now_iso()}
         try:
             self.save_setting(probe_key, probe_val)
             loaded = self.get_settings().get(probe_key)

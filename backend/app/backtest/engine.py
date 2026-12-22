@@ -1,4 +1,4 @@
-"""Look-Ahead-Bias-Free Backtesting & Walk-Forward Validation Engine for StockYari V4.
+"""Look-Ahead-Bias-Free Backtesting & Walk-Forward Validation Engine for StockYari V5.
 
 Strictly causal bar-by-bar simulation:
 - Signals computed ONLY from candles[0..i] (never peeking at bar i+1).

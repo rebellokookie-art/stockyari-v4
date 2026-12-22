@@ -72,16 +72,15 @@ export async function saveApiConfig(apiUrl: string, apiKey: string) {
   if (typeof localStorage !== "undefined") {
     localStorage.setItem(API_URL_STORAGE_KEY, normalizedUrl);
   }
-  try {
-    if (Capacitor.isNativePlatform()) {
+  if (Capacitor.isNativePlatform()) {
+    try {
       await SecureStorage.set({ key: API_KEY_STORAGE_KEY, value: trimmedKey });
-      if (typeof localStorage !== "undefined") {
-        localStorage.removeItem(API_KEY_STORAGE_KEY);
-      }
-      return;
+    } catch {
+      // Never write the key to unencrypted storage on a phone.
+      throw new Error("Android Keystore could not store the API key. It works until you close the app.");
     }
-  } catch {
-    // fallback below
+    localStorage.removeItem(API_KEY_STORAGE_KEY);
+    return;
   }
   if (typeof localStorage !== "undefined") {
     localStorage.setItem(API_KEY_STORAGE_KEY, trimmedKey);

@@ -1,42 +1,82 @@
-# MY STOCK YAARI AI (STOCKYARI) V5 — Deployment, Environment & Android Guide
+# StockYari V5: deployment, environment and Android guide
 
-## 1. Architecture Overview
-StockYari V5 runs as three coordinated services (configured in `render.yaml`) plus the Android Capacitor APK:
-1. **PostgreSQL (`stockyari-db`)**: Shared persistent ledger, trade journal, instrument master, worker heartbeats, and 10-agent dashboard snapshots.
-2. **Backend API (`stockyari-backend`)**: FastAPI + Uvicorn + WebSocket (`/ws/quotes`) serving `/api/*` and the built React/Vite PWA (`frontend/dist`). Runs `alembic upgrade head` on startup.
-3. **Autonomous Worker (`stockyari-autonomous-worker`)**: Independent APScheduler worker (`python -m app.worker`) executing market scans, 10-agent evaluations, Kotak Neo TOTP session refresh, EOD 15:00 IST square-off, 15:30/15:45 IST reports, and 18:30 IST FII/DII collection.
-4. **Android APK (`StockYari_V4_Debug.apk`)**: Capacitor 6 Android app with hardware-backed Android Keystore (`SecureStoragePlugin`) for `X-Stockyari-API-Key`, configurable HTTPS backend URL, and a 10-point Connection Diagnostics screen.
+## 1. What runs
 
-## 2. Production Environment-Variable Checklist (Render)
-Set these in Render Dashboard → Environment / Secret Files (never commit secrets to Git):
+| Part | Command | Job |
+|---|---|---|
+| Database | PostgreSQL | Trades, virtual account, instrument list, settings, worker status |
+| API (`stockyari-backend`) | `uvicorn app.main:app` after `alembic upgrade head` | Serves `/api/*`, `/ws/quotes` and the web version of the app |
+| Worker (`stockyari-autonomous-worker`) | `python -m app.worker` | Scans, trades on paper, checks stops, squares off at 15:00 IST, sends reports |
+| Android app | `StockYari_V5_Debug.apk` | Talks to the API over HTTPS |
 
-| Variable | Required | Service | Purpose |
+The API and worker may start in either order. Both must use the same `DATABASE_URL`.
+The worker has to run all the time: a host that sleeps when nobody visits will not trade.
+
+## 2. Environment variables
+
+| Variable | Needed | Service | Purpose |
 |---|---|---|---|
-| `STOCKYARI_ENV` | Yes | Web + Worker | Set to `production` |
-| `EXECUTION_MODE` | Yes | Web + Worker | Must remain `PAPER_ONLY` |
-| `STOCKYARI_API_KEY` | Yes | Web | API authentication key (`generateValue: true` in `render.yaml`) |
-| `DATABASE_URL` | Yes | Web + Worker | Linked from `stockyari-db` |
-| `STOCKYARI_CORS_ORIGINS` | Optional | Web | Defaults to localhost + Capacitor origins; add custom web origin if needed |
-| `KOTAK_CONSUMER_KEY` | For Live Data | Web + Worker | Kotak Neo primary market-data API key |
-| `KOTAK_MOBILE_NUMBER` | For Live Data | Web + Worker | Registered mobile number |
-| `KOTAK_UCC` | For Live Data | Web + Worker | Kotak UCC client code |
-| `KOTAK_MPIN` | For Live Data | Web + Worker | Kotak MPIN |
-| `KOTAK_TOTP_SECRET` | For Auto-Login | Worker | Base32 TOTP secret for unattended worker session refresh |
-| `UPSTOX_ACCESS_TOKEN` | Backup | Web + Worker | Upstox bearer token for automatic failover |
-| `TELEGRAM_NOTIFICATIONS_ENABLED` | Optional | Web + Worker | `true` to enable trade/risk alerts |
-| `TELEGRAM_BOT_TOKEN` | Optional | Web + Worker | Telegram bot token |
-| `TELEGRAM_CHAT_ID` | Optional | Web + Worker | Target Telegram chat ID |
-| `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` | Optional | Worker | Optional LLM trade-review enhancement (fail-safe deterministic mode if unset) |
+| `STOCKYARI_ENV` | Yes | Both | `production` |
+| `STOCKYARI_API_KEY` | Yes | API | The key the app sends. Without it, production rejects every request. |
+| `DATABASE_URL` | Yes | Both | PostgreSQL connection string |
+| `KOTAK_CONSUMER_KEY` | For live prices | Both | Enough for quotes, candles, option chains and instrument lists |
+| `KOTAK_MOBILE_NUMBER`, `KOTAK_UCC`, `KOTAK_MPIN`, `KOTAK_TOTP_SECRET` | Optional | Worker | Logs in at start, 09:00 and 13:00 IST. If the login fails, prices still arrive through the consumer key. |
+| `UPSTOX_ACCESS_TOKEN` | Optional | Both | Backup prices and instrument list |
+| `NSE_HOLIDAYS_JSON` | From 1 January 2027 | Both | Holidays of a new year, see README. Until then trading is blocked. |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional | Both | Trade and risk messages |
+| `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` | Optional | Worker | Extra review of each setup. It can only veto trades, never add them. If it fails, that scan opens nothing. |
+| `GEMINI_MODEL`, `ANTHROPIC_MODEL` | Optional | Worker | Another model, for example when a provider retires the default |
+| `STOCKYARI_CORS_ORIGINS` | Optional | API | Only if you host the web app on another domain |
 
-## 3. Render Deployment Steps
-1. Push branch `feat/v5-complete-system` (or merge into `main` after review).
-2. In Render Dashboard: **New + → Blueprint** → select `rebellokookie-art/stockyari-v4` → Render reads `render.yaml` and creates `stockyari-db`, `stockyari-backend`, and `stockyari-autonomous-worker`.
-3. Populate the `sync: false` broker/Telegram secrets in Render Environment Groups.
-4. Verify `GET https://<your-app>.onrender.com/api/health` returns `"status": "ok"`, `"paper_only": true`, `"db_healthy": true`.
+`EXECUTION_MODE` appears in the templates for clarity. The code ignores it and always uses `PAPER_ONLY`.
 
-## 4. Android APK Installation & First-Time Setup
-1. Download `StockYari_V4_Debug.apk` from **GitHub Actions → StockYari V4 CI & Android APK → Artifacts** (or Releases on `main`).
-2. On your Android phone, open the downloaded APK and allow **Install unknown apps** for your browser/file manager if prompted.
-3. Launch **StockYari V4** → tap **Connection Setup** (or **Control** tab).
-4. Enter your deployed **HTTPS Backend URL** (e.g., `https://stockyari-backend.onrender.com`) and your `STOCKYARI_API_KEY`.
-5. Tap **Test & Reconnect**. The API key is encrypted via Android Keystore (`AES/GCM/NoPadding`) and persisted across restarts.
+## 3. Deploy on Render
+
+1. Merge into `main`.
+2. **New + → Blueprint**, choose this repository. Render reads `render.yaml` and creates the database, API and worker.
+3. Fill in the secrets that Render asks for, on both services.
+4. Open `https://<your-api>.onrender.com/api/health`. Expect `"paper_only": true`, `"db_healthy": true`, and after a
+   few minutes a `worker_heartbeat` with status `RUNNING`.
+
+`.python-version` pins Python 3.11, because the pinned packages have no builds for Render's current default, 3.14.
+With a full instrument list (181,000 entries) the worker peaked at 282 MB of memory and the API at 140 MB.
+
+## 4. Deploy on Replit
+
+Use a **Reserved VM** (`deploymentTarget = "vm"`, already set). Autoscale stops the app when nobody visits, which also
+stops the worker. Add the variables above as Secrets, including a `DATABASE_URL`: without one, trades are kept in a file
+that a new deployment can discard.
+
+## 5. Install the Android app
+
+**Coming from V4: uninstall StockYari V4 first.** V4 test builds were signed with keys that no longer exist, so Android
+refuses to update them. Uninstalling removes only the saved server address and key; trades are stored on the server.
+From V5 on, every build has the same signature and installs over the previous one.
+
+1. Download `StockYari_V5_Debug.apk`:
+   - after merging: **Releases → StockYari V5 Debug APK (Latest)**
+   - before merging: **Actions → the latest run of the pull request → Artifacts → StockYari_V5_Debug** (a ZIP file; unpack it)
+2. Open the file on the phone and allow installing from that source. Android 6 or newer is required.
+3. In the app: **Control → Connection Diagnostics & API Configuration**. Enter the HTTPS address and your `STOCKYARI_API_KEY`,
+   then tap **Test & Reconnect**. Expect "Backend connected · 5.0.0 · PAPER_ONLY".
+
+The key is encrypted with the phone's Keystore. This is a debug build for personal use. A Play Store release would need its own private signing key.
+
+## 6. Upgrade a V4 server
+
+Deploy as usual. Migrations run at start and keep all trades and settings. On the first instrument sync, old entries such
+as `RELIANCE-EQ` are replaced by `RELIANCE`; a position that was opened under the old name is still priced and closed.
+
+Trades will be smaller than in V4. V4 sized them by risk alone and could hold ₹8 lakh of stock on a ₹1 lakh account.
+V5 keeps each trade within its wallet. To trade larger, raise the capital under **Portfolio → Set Capital**.
+
+## 7. When something looks wrong
+
+| You see | Meaning |
+|---|---|
+| Worker `STALLED` | No sign of life for five minutes. Check the worker's logs and restart it. |
+| `Instrument master invalid` | No instrument list yet. The worker retries every five minutes; check `KOTAK_CONSUMER_KEY`. |
+| `Unverified NSE holiday calendar` | Set `NSE_HOLIDAYS_JSON` (section 2). |
+| `Consecutive-loss protection` | Three losses in a row today. Entries resume after a win or on the next trading day. |
+| `Insufficient virtual capital` | The agent's wallet is already invested, or one share costs more than it holds. |
+| Prices show `—` outside market hours | Normal. Prices older than 15 seconds are not shown as live. |

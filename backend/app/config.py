@@ -23,7 +23,11 @@ class ImmutableRiskPolicy:
 
 
 RISK_POLICY = ImmutableRiskPolicy()
-APP_VERSION = "4.6.0"
+APP_VERSION = "5.0.0"
+
+# Older announcements and institutional flows say nothing about today. Both limits span a long weekend.
+NEWS_MAX_AGE_HOURS = 72
+FII_DII_MAX_AGE_DAYS = 5
 
 
 def get_database_url() -> str:

@@ -1,4 +1,4 @@
-import { quotePrice } from "./market";
+import { formatTime, quotePrice } from "./market";
 import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
@@ -14,6 +14,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { apiFetch, getApiConfig, initApiConfig, isAndroidNative, saveApiConfig } from "./api";
+import { version } from "../package.json";
 import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityCurveChart } from "./components/EquityCurveChart";
 import { IntelligenceView } from "./components/IntelligenceView";
@@ -140,11 +141,14 @@ export default function App() {
   async function refreshAll() {
     setLoadingSync(true);
     const t0 = performance.now();
+    // The scanner can be slow; it must not take the rest of the screen down with it.
+    apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run")
+      .then((s) => setSetups(s.setups))
+      .catch(() => setSetups([]));
     try {
-      const [h, q, s, p, t, a] = await Promise.all([
+      const [h, q, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
         apiFetch<{ quotes: Record<string, QuoteItem> }>("/api/market/quotes"),
-        apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run"),
         apiFetch<PortfolioAnalytics>("/api/portfolio/analytics"),
         apiFetch<{ trades: TradeRecord[] }>("/api/trades"),
         apiFetch<AutonomyStatus>("/api/autonomy/status"),
@@ -152,7 +156,6 @@ export default function App() {
       setApiLatencyMs(Math.round(performance.now() - t0));
       setHealth(h);
       setQuotes(q.quotes);
-      setSetups(s.setups);
       setAnalytics(p);
       apiFetch<any>("/api/demo-account").then((da) => {
         setDemoAccount(da);
@@ -172,7 +175,6 @@ export default function App() {
       const msg = e?.message || "Connection error";
       setHealth(null);
       setQuotes({});
-      setSetups([]);
       setAnalytics(null);
       setAutonomy(null);
       setLatestError(msg);
@@ -598,7 +600,7 @@ export default function App() {
       <header className="topbar">
         <div>
           <div className="brand">
-            STOCKYARI <span style={{ color: "var(--blue)" }}>V4.6</span>
+            STOCKYARI <span style={{ color: "var(--blue)" }}>V{version}</span>
           </div>
           <div style={{ fontSize: 11, color: "var(--muted)" }}>
             {health?.data_provider || "Connecting..."} · {wsConnected ? "Connected" : "Polling"}
@@ -1306,14 +1308,14 @@ export default function App() {
             <section className="card" aria-label="Autonomous worker">
               <div className="card-title">
                 <span>Autonomous worker</span>
-                <span className="badge badge-CACHED">{scan?.cycle?.status || worker?.status || "NOT STARTED"}</span>
+                <span className="badge badge-CACHED">{worker?.status === "STALLED" ? "STALLED" : scan?.cycle?.status || worker?.status || "NOT STARTED"}</span>
               </div>
               <div className="row">
                 <span>{scan?.specialist_agents_count ?? "—"} specialists</span>
                 <span>{scan?.universe_size ?? "—"} symbols scanned</span>
                 <span>{scan?.specialist_packets_evaluated ?? "—"} evaluations</span>
               </div>
-              <p className="kpi-label">Last heartbeat: {worker?.last_heartbeat || "Unavailable"}</p>
+              <p className="kpi-label">Last heartbeat: {formatTime(worker?.last_heartbeat) || "Unavailable"}</p>
               {scan?.cycle?.reason && <p>{scan.cycle.reason}</p>}
             </section>
 
@@ -1593,8 +1595,8 @@ export default function App() {
                   </div>
                 </div>
                 <div className="kpi-box" style={{ fontSize: 11 }}>
-                  <div>Last Market Update: <strong>{lastMarketUpdate || health?.last_market_data_update || "Never"}</strong></div>
-                  <div>Worker Beat: <strong>{health?.worker_heartbeat?.last_heartbeat || "None"}</strong></div>
+                  <div>Last Market Update: <strong>{formatTime(lastMarketUpdate || health?.last_market_data_update) || "Never"}</strong></div>
+                  <div>Worker Beat: <strong>{formatTime(health?.worker_heartbeat?.last_heartbeat) || "None"}</strong></div>
                   <div style={{ color: latestError ? "var(--red)" : "var(--muted)" }}>
                     Latest Error: <strong>{latestError || "None"}</strong>
                   </div>
