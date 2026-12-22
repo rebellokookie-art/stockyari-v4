@@ -7,6 +7,7 @@
 - Fixed: one timestamp was used for a whole scan, so every later price counted as stale and all ten agents were blocked.
 - Fixed: the central cycle took the whole daily risk budget in its first minute, leaving nothing for the agents.
 - The macro agent now receives market breadth, and news covers every stock instead of 13.
+- News older than three days and FII/DII figures older than five no longer produce signals; neither had an age limit.
 
 ### Risk
 - Fixed: the limits on open positions, positions per sector and losses in a row existed but were never applied.

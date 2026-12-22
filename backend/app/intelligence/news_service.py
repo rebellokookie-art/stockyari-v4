@@ -46,6 +46,16 @@ def classify_announcement(subject: str, details: str = "") -> tuple[str, str]:
     return "CORPORATE_ACTION", "LOW"
 
 
+def _published_iso(raw: str) -> str:
+    """NSE writes 22-Dec-2026 10:12:45, which neither sorts nor compares; store Indian time in ISO form."""
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(raw, fmt).replace(tzinfo=IST).isoformat()
+        except ValueError:
+            continue
+    return raw
+
+
 def _make_announcement_id(symbol: str, headline: str, published_at: str, seq_id: Any = None) -> str:
     if seq_id:
         return f"NSE-{symbol}-{seq_id}"
@@ -103,7 +113,7 @@ class MarketNewsService:
                 "summary": summary[:800],
                 "impact_level": impact_level,
                 "source": "NSE_CORPORATE_ANNOUNCEMENTS",
-                "published_at": published_at,
+                "published_at": _published_iso(published_at),
                 "fetched_at": now_ts,
                 "url": url,
             })

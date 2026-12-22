@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from app.ai.research_agent import build_transparent_trade_explanation, evaluate_setup_with_llm
 from app.learning.self_improve import SelfLearningEngine
 
-from app.config import RISK_POLICY
+from app.config import NEWS_MAX_AGE_HOURS, RISK_POLICY
 from app.models.schemas import (
     AssetType,
     DataStatus,
@@ -629,7 +629,7 @@ class AutonomousOrchestrator:
                 if q_obj and "ltp" not in ind_dict:
                     ind_dict["ltp"] = q_obj.ltp
                     ind_dict.setdefault("data_status", q_obj.status.value)
-                news_items = self.ledger.get_market_news(symbol=sym, limit=8)
+                news_items = self.ledger.get_market_news(symbol=sym, limit=8, max_age_hours=NEWS_MAX_AGE_HOURS)
                 side_val = cand["side"].value if hasattr(cand["side"], "value") else str(cand["side"])
                 atype_val = cand["asset_type"].value if hasattr(cand["asset_type"], "value") else str(cand["asset_type"])
                 agent_inp = AgentInput(

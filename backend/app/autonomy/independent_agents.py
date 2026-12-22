@@ -42,7 +42,7 @@ from app.autonomy.specialist_agents import (
     TechnicalAnalysisAgent,
     TradeReviewAgent,
 )
-from app.config import RISK_POLICY
+from app.config import NEWS_MAX_AGE_HOURS, RISK_POLICY
 from app.data.nse_calendar import is_nse_trading_day
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
 from app.portfolio.demo_account import TEN_AGENT_IDS
@@ -429,7 +429,7 @@ class IndependentAgentManager:
             }
 
         fii_hist = self.ledger.get_fii_dii_history(days=1) if self.ledger.check_health() else []
-        news_items = self.ledger.get_market_news(symbol=sym, limit=10) if self.ledger.check_health() else []
+        news_items = self.ledger.get_market_news(symbol=sym, limit=10, max_age_hours=NEWS_MAX_AGE_HOURS) if self.ledger.check_health() else []
         quote_dict = {
             "ltp": q.ltp,
             "bid": q.bid,

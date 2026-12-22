@@ -18,7 +18,7 @@ from app.alerts.telegram import TelegramNotifier
 from app.autonomy.independent_agents import AGENT_PROFILES, IndependentAgentManager
 from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.autonomy.supervisor import CentralSupervisor
-from app.config import APP_VERSION, RISK_POLICY
+from app.config import APP_VERSION, NEWS_MAX_AGE_HOURS, RISK_POLICY
 from app.data.broker_diagnostics import run_broker_diagnostics
 from app.data.failover_manager import DEFAULT_UNIVERSE, SECTOR_INDICES, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
@@ -1066,7 +1066,7 @@ def evaluate_multi_agent(symbol: str, timeframe: str = "15m"):
     is_fo = bool(inst_meta and inst_meta.get('has_fno', False))
     oc = _failover.get_option_chain(sym) if is_fo else None
     fii_hist = _ledger.get_fii_dii_history(days=1)
-    news_items = _ledger.get_market_news(symbol=sym, limit=10)
+    news_items = _ledger.get_market_news(symbol=sym, limit=10, max_age_hours=NEWS_MAX_AGE_HOURS)
     vix_q = _failover.get_quote("INDIAVIX", allow_demo_preview=False)
     macro = {
         "india_vix": vix_q.ltp if vix_q.status in (DataStatus.LIVE, DataStatus.DELAYED) and vix_q.ltp > 0 else None,

@@ -24,12 +24,12 @@ import concurrent.futures
 import logging
 import time
 from dataclasses import dataclass, field, asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from app.config import RISK_POLICY
+from app.config import FII_DII_MAX_AGE_DAYS, RISK_POLICY
 from app.models.schemas import DataStatus, MarketRegime
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -441,10 +441,14 @@ class InstitutionalIntelligenceAgent(BaseSpecialistAgent):
         if not fii or any(fii.get(k) is None for k in ("fii_cash_net", "dii_cash_net")):
             return self._unavailable(inp, "FII/DII institutional flow data not available.", ["NSE_FII_DII"])
 
+        pub_date = str(fii.get("date") or "")
+        oldest = (inp.now_ist or datetime.now(IST)).astimezone(IST) - timedelta(days=FII_DII_MAX_AGE_DAYS)
+        if pub_date < oldest.date().isoformat():
+            return self._unavailable(inp, f"Latest FII/DII data is from {pub_date or 'an unknown date'}: too old.", ["NSE_FII_DII"])
+
         fii_net = float(fii.get("fii_cash_net") or 0.0)
         dii_net = float(fii.get("dii_cash_net") or 0.0)
         net_total = fii_net + dii_net
-        pub_date = str(fii.get("date") or "DELAYED_EOD")
 
         supporting: List[str] = []
         contradicting: List[str] = []

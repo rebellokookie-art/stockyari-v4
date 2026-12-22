@@ -3,7 +3,7 @@ import os
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -659,7 +659,10 @@ class PersistentLedgerStore:
                 session.commit()
         return inserted
 
-    def get_market_news(self, symbol: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_market_news(
+        self, symbol: Optional[str] = None, limit: int = 50, max_age_hours: Optional[float] = None
+    ) -> List[Dict[str, Any]]:
+        """Newest announcements first, optionally only those that arrived within `max_age_hours`."""
         if not self.db_available:
             return []
         cap = max(1, min(int(limit), 200))
@@ -667,7 +670,12 @@ class PersistentLedgerStore:
             q = session.query(MarketNewsModel)
             if symbol:
                 q = q.filter(MarketNewsModel.symbol == symbol.strip().upper())
-            rows = q.order_by(MarketNewsModel.published_at.desc(), MarketNewsModel.id.desc()).limit(cap).all()
+            if max_age_hours is not None:
+                q = q.filter(MarketNewsModel.fetched_at >= (datetime.now(IST) - timedelta(hours=max_age_hours)).isoformat())
+            # Arrival time comes first: releases before V5 stored publication dates as text that does not sort.
+            rows = q.order_by(
+                MarketNewsModel.fetched_at.desc(), MarketNewsModel.published_at.desc(), MarketNewsModel.id.desc()
+            ).limit(cap).all()
             return [
                 {
                     "announcement_id": r.announcement_id,
