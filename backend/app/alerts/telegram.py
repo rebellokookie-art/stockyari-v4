@@ -6,6 +6,8 @@ from typing import Any, Dict, Optional, Set, Tuple
 import httpx
 
 logger = logging.getLogger("stockyari.alerts.telegram")
+# Telegram expects the bot token in the address, and httpx logs every address at INFO level.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def _parse_bool_env(val: Optional[str], default: bool = True) -> bool:

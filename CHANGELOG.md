@@ -13,6 +13,7 @@
 - Fixed: the limits on open positions, positions per sector and losses in a row existed but were never applied.
 - Fixed: the central cycle and manual trades ignored the virtual capital.
 - Fixed: a pause took effect only at the next scan, and the worker could overwrite it.
+- Fixed: the Intraday and Swing switches applied only to the central cycle, not to the ten agents.
 - Fixed: losses from partial exits did not count until the position was closed, and partial exits freed daily budget.
 - Stops and targets are checked every 10 seconds instead of once per scan.
 
@@ -23,6 +24,9 @@
 - Fixed: Upstox prices of closed or untraded stocks were shown as live, and its candles left out the running day.
 - Candles that end before today are no longer used for signals during the session.
 - Corrected the 2026 holiday list against NSE's circulars. A new year stays blocked until its holidays are set.
+
+### Notifications
+- Fixed: every Telegram message wrote the bot token to the worker's log. If others can read that log, replace the token.
 
 ### AI review (optional)
 - Fixed: the configured Gemini and Anthropic models no longer exist, which blocked every central entry once a key was set.

@@ -108,6 +108,16 @@ def test_pause_stops_a_cycle_that_is_already_running_but_not_the_operator(desk):
     assert not enter(desk, "THIRD", manual=True)["approved"]
 
 
+@pytest.mark.parametrize("agent_id", [None, "order_flow"])
+def test_strategy_switches_apply_to_the_agents_too(desk, agent_id):
+    desk.set_operator_controls(intraday_enabled=False)
+    assert enter(desk, "ABC", agent_id=agent_id)["reason"] == "Intraday trading is switched off."
+    assert enter(desk, "ABC", agent_id=agent_id, swing=True)["approved"]
+    desk.set_operator_controls(intraday_enabled=True, swing_enabled=False)
+    assert enter(desk, "XYZ", agent_id=agent_id, swing=True)["reason"] == "Swing trading is switched off."
+    assert enter(desk, "XYZ", agent_id=agent_id)["approved"]
+
+
 def test_partial_exit_losses_count_at_once_and_do_not_free_daily_budget(desk):
     order = enter(desk, "ABC", risk=3000)["order"]
     desk.partial_close_trade_by_id(order["order_id"], order["quantity"] - 1, 89.0, now_ist=NOW)

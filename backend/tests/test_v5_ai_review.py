@@ -1,5 +1,6 @@
 """The optional AI review: secrets, retired models, and prices that age while a model thinks."""
 import json
+import logging
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -7,6 +8,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
+from app.alerts.telegram import TelegramNotifier
 from app.ai.research_agent import DEFAULT_GEMINI_MODEL, REQUIRED_FIELDS, evaluate_setup_with_llm
 from app.autonomy import orchestrator as module
 from app.autonomy.orchestrator import MAX_AI_REVIEWS, AutonomousOrchestrator
@@ -32,6 +34,13 @@ def test_api_key_never_appears_in_the_address_or_in_the_stored_reason():
     assert seen[0].headers["x-goog-api-key"] == "SECRET-KEY"
     assert (result["decision"], result["risk_flags"]) == ("NO_TRADE", ["LLM_ERROR_FAIL_SAFE"])
     assert result["reasoning"] == f"AI review failed (HTTP 404, model {DEFAULT_GEMINI_MODEL}); treated as NO_TRADE."
+
+
+def test_telegram_token_stays_out_of_the_log(caplog):
+    caplog.set_level(logging.INFO)  # as the worker configures it
+    http = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)))
+    assert TelegramNotifier("123:SECRET-TOKEN", "42", True, http).send_safe("hello")
+    assert "SECRET-TOKEN" not in caplog.text
 
 
 def test_keys_logged_by_earlier_releases_are_masked():

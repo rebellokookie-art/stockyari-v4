@@ -283,14 +283,22 @@ class AutonomousOrchestrator:
             self._refresh_risk_day(now_ist, force=True)
             return self._execute_entry(proposal, quote, now_ist, is_holiday, manual)
 
-    def _autonomy_paused(self) -> bool:
-        """Read the operator's switch from the ledger, so a pause also stops a cycle that is already running."""
+    def _switched_off(self, asset_type: AssetType) -> Optional[str]:
+        """Why the operator's switches forbid an autonomous entry. Read from the ledger each time, so that
+        they also stop a cycle that is already running, and apply to the ten agents as well."""
         self._load_operator_controls()
-        return self.control.emergency_pause or not self.control.master_autonomous_mode
+        if self.control.emergency_pause or not self.control.master_autonomous_mode:
+            return "Autonomy paused or disabled."
+        if asset_type == AssetType.EQUITY_INTRADAY and not self.control.intraday_enabled:
+            return "Intraday trading is switched off."
+        if asset_type == AssetType.EQUITY_SWING and not self.control.swing_enabled:
+            return "Swing trading is switched off."
+        return None
 
     def _execute_entry(self, proposal, quote, now_ist, is_holiday, manual):
-        if not manual and self._autonomy_paused():
-            return {"approved": False, "reason": "Autonomy paused or disabled."}
+        switched_off = None if manual else self._switched_off(proposal.asset_type)
+        if switched_off:
+            return {"approved": False, "reason": switched_off}
         if proposal.asset_type == AssetType.OPTIONS:
             reason = "Options paper execution is disabled until leg-level mark-to-market and safe exit valuation are implemented."
             self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
