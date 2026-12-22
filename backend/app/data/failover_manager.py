@@ -31,6 +31,7 @@ CORE_BENCHMARK_SYMBOLS = ["NIFTY", "BANKNIFTY", "INDIAVIX"]
 
 # Brokers serve about one candle request per second, so candles are reused until the bar they end in closes.
 CANDLE_REUSE_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 3600}
+BATCH_RETRY_LIMIT = 5  # symbols missing from a batch answer that are asked for once more, one by one
 CANDLE_CACHE_SIZE = 256  # about 30 MB; a rotating scan would otherwise cache every listed stock
 
 SECTOR_INDICES = [
@@ -251,6 +252,7 @@ class MarketDataFailoverManager:
                     next_rem.append(sym)
             remaining = next_rem
 
+        retries = BATCH_RETRY_LIMIT  # callers list benchmarks and open positions first
         for sym in remaining:
             existing = results.get(sym)
             if existing and existing.status in (DataStatus.LIVE, DataStatus.DELAYED):
@@ -260,6 +262,10 @@ class MarketDataFailoverManager:
                 status = DataStatus.INVALID if answered[sym].status == DataStatus.INVALID else DataStatus.UNAVAILABLE
                 results[sym] = MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, status)
                 continue
+            if retries <= 0 and not allow_demo_preview:
+                results.setdefault(sym, MarketDataRecord(sym, 0.0, "UNAVAILABLE", now, now, DataStatus.UNAVAILABLE))
+                continue
+            retries -= 1
             fresh = self.get_quote(sym, allow_demo_preview=allow_demo_preview)
             if fresh.status in (DataStatus.LIVE, DataStatus.DELAYED) or not existing:
                 results[sym] = fresh

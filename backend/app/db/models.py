@@ -12,6 +12,9 @@ from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
 
+# PostgreSQL advisory lock shared by the migrations and the start-up table check.
+SCHEMA_LOCK_ID = 427605
+
 
 class TradeModel(Base):
     __tablename__ = "ledger_trades"

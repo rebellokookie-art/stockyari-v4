@@ -15,6 +15,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    if sa.inspect(op.get_bind()).has_table("telegram_delivery_logs"):
+        return  # already created by the worker
     op.create_table(
         "telegram_delivery_logs",
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),

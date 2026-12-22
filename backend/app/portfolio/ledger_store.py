@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import RISK_POLICY
 from app.db.models import (
+    SCHEMA_LOCK_ID,
     AgentStateModel,
     AppSettingModel,
     AuditLogModel,
@@ -75,7 +76,10 @@ class PersistentLedgerStore:
         self._init_schema()
 
     def _init_schema(self):
-        Base.metadata.create_all(bind=self.engine)
+        with self.engine.begin() as conn:
+            if conn.dialect.name == "postgresql":  # the web service may be migrating at this moment
+                conn.execute(text(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK_ID})"))
+            Base.metadata.create_all(bind=conn)
         # Safely migrate pre-existing SQLite/Postgres tables missing V4.3 columns
         try:
             insp = inspect(self.engine)

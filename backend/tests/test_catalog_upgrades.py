@@ -30,6 +30,16 @@ def test_upgrade_preserves_existing_data(tmp_path, monkeypatch, legacy):
         assert sa.inspect(db).has_table('instruments')
 
 
+def test_migrations_accept_a_database_the_worker_created_first(tmp_path, monkeypatch):
+    url = f"sqlite:///{tmp_path}/ledger.db"
+    monkeypatch.setenv('DATABASE_URL', url)
+    PersistentLedgerStore('unused.db').save_state('kept', {'value': 1})
+    command.upgrade(Config('alembic.ini'), 'head')
+    assert PersistentLedgerStore('unused.db').load_state('kept') == {'value': 1}
+    with sa.create_engine(url).connect() as db:
+        assert db.scalar(sa.text('SELECT version_num FROM alembic_version')) == '0005_instrument_master'
+
+
 def test_unrecognized_catalog_is_not_dropped(tmp_path, monkeypatch):
     url = f"sqlite:///{tmp_path}/legacy.db"
     monkeypatch.setenv('DATABASE_URL', url)
