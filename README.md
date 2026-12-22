@@ -44,10 +44,10 @@ Kotak serves only about one candle request per second, which the API and worker 
 
 ## Every December: set next year's holidays
 
-The app knows NSE's holidays up to the end of 2026 and **blocks all trading in a year it does not know**. When NSE
-publishes the list for the next year, set `NSE_HOLIDAYS_JSON` on both services, for example
-`{"2027-01-26": "Republic Day"}` with every weekday holiday in it, or add the dates to `backend/app/data/nse_calendar.py`.
-As of 21 December 2026 NSE had not published the 2027 list.
+The app knows official NSE & BSE holidays up to the end of **2027** (including NSE circular `NSE/CMTR/78111` & BSE Notice `20261222-8`)
+and **blocks all trading in a year it does not know** (2028+). When NSE publishes the list for 2028, set `NSE_HOLIDAYS_JSON` on both services,
+for example `{"2028-01-26": "Republic Day"}` with every weekday holiday in it, or add the dates to `backend/app/data/nse_calendar.py`.
+For special sessions such as Diwali Muhurat Trading (29 October 2027), set `NSE_SPECIAL_SESSIONS_JSON` once the exchanges notify the session window.
 
 ## Not included
 

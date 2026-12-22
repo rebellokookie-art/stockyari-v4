@@ -18,11 +18,11 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.data.data_validator import MarketDataValidator
-from app.data.kotak_neo_provider import KotakNeoMarketDataProvider, _parse_expiry_date
+from app.data.kotak_neo_provider import KotakNeoMarketDataProvider, KotakSFeedBridge, _parse_expiry_date
 from app.data.nse_calendar import is_nse_trading_day
 from app.strategies.options import black_scholes_greeks, implied_volatility
 from app.data.providers import DemoMarketDataProvider
-from app.data.upstox_provider import UpstoxMarketDataProvider
+from app.data.upstox_provider import UpstoxFeedBridge, UpstoxMarketDataProvider
 from app.models.schemas import DataStatus, MarketDataRecord
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -74,6 +74,8 @@ class MarketDataFailoverManager:
         self._day_volume_at_fetch: Dict[str, int] = {}
         self._oc_cache: Dict[str, Dict[str, Any]] = {}
         self.validator = MarketDataValidator()
+        self.kotak_ws = KotakSFeedBridge(self.kotak)
+        self.upstox_ws = UpstoxFeedBridge(self.upstox)
 
     def attach_instrument_master(self, instrument_master: Any) -> None:
         self.set_instrument_master(instrument_master)
@@ -140,10 +142,13 @@ class MarketDataFailoverManager:
         if self.kotak.is_healthy() or self.kotak._ensure_rest_client() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
             if rec.executable_at(sym, rec.received_timestamp, 15):
-                self.active_provider = self.kotak.provider_name()
-                self.active_data_status = rec.status.value
-                self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
-                return rec
+                v = self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False)
+                if v.valid:
+                    self.active_provider = self.kotak.provider_name()
+                    self.active_data_status = rec.status.value
+                    self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
+                    return rec
+                log.warning("Kotak quote rejected by MarketDataValidator for %s: %s", sym, "; ".join(v.reasons))
             if rec.status == DataStatus.CACHED and rec.ltp > 0:
                 cached_candidates.append(rec)
             if rec.status == DataStatus.INVALID:
@@ -159,10 +164,13 @@ class MarketDataFailoverManager:
         if self.upstox.is_healthy() or sym in self.upstox._cache:
             rec = self.upstox.get_quote(sym)
             if rec.executable_at(sym, rec.received_timestamp, 15):
-                self.active_provider = self.upstox.provider_name()
-                self.active_data_status = rec.status.value
-                self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
-                return rec
+                v = self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False)
+                if v.valid:
+                    self.active_provider = self.upstox.provider_name()
+                    self.active_data_status = rec.status.value
+                    self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
+                    return rec
+                log.warning("Upstox quote rejected by MarketDataValidator for %s: %s", sym, "; ".join(v.reasons))
             if rec.status == DataStatus.CACHED and rec.ltp > 0:
                 cached_candidates.append(rec)
             if rec.status == DataStatus.INVALID:
@@ -226,7 +234,7 @@ class MarketDataFailoverManager:
             next_rem: List[str] = []
             for sym in remaining:
                 rec = k_res.get(sym)
-                if rec and rec.executable_at(sym, rec.received_timestamp, 15):
+                if rec and rec.executable_at(sym, rec.received_timestamp, 15) and self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False).valid:
                     results[sym] = rec
                     self.active_provider = self.kotak.provider_name()
                     self.active_data_status = rec.status.value
@@ -244,7 +252,7 @@ class MarketDataFailoverManager:
             next_rem = []
             for sym in remaining:
                 rec = u_res.get(sym)
-                if rec and rec.executable_at(sym, rec.received_timestamp, 15):
+                if rec and rec.executable_at(sym, rec.received_timestamp, 15) and self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False).valid:
                     results[sym] = rec
                     self.active_provider = self.upstox.provider_name()
                     self.active_data_status = rec.status.value
@@ -290,6 +298,10 @@ class MarketDataFailoverManager:
                 continue
             candles = provider.get_historical_candles(sym, interval=provider_interval, days=days)
             if not candles:
+                continue
+            c_val = MarketDataValidator.validate_candles(candles)
+            if not c_val["valid"]:
+                log.warning("Rejected invalid candles from %s for %s: %s", provider.provider_name(), sym, "; ".join(c_val["errors"]))
                 continue
             current = self._bars_are_current(candles, interval, now)
             res = {
@@ -397,7 +409,7 @@ class MarketDataFailoverManager:
         opened = now.replace(hour=9, minute=15, second=0, microsecond=0)
         first_bars_due = opened + timedelta(seconds=max(1800, 2 * CANDLE_REUSE_SECONDS.get(interval, 900)))
         if not first_bars_due <= now < opened + timedelta(hours=6, minutes=15) or not is_nse_trading_day(now)[0]:
-            return True
+            return last_day >= (now - timedelta(days=5)).date().isoformat()
         return last_day == now.date().isoformat()
 
     def _remember_candles(self, cache_key: str, res: Dict[str, Any]) -> None:
@@ -569,6 +581,33 @@ class MarketDataFailoverManager:
         except Exception:
             return {"error": "unavailable"}
 
+    def start_live_stream(self, symbols: List[str]) -> str:
+        """Start WebSocket market-data streaming (Kotak SFeed primary, Upstox V3 Feed backup)."""
+        if self.kotak.is_ws_ready():
+            if self.upstox_ws.is_running():
+                self.upstox_ws.stop()
+            if self.kotak_ws.start(symbols):
+                return self.kotak.provider_name()
+        if self.upstox.is_healthy():
+            if self.kotak_ws.is_running():
+                self.kotak_ws.stop()
+            if self.upstox_ws.start(symbols):
+                return self.upstox.provider_name()
+        return "NONE"
+
+    def stop_live_stream(self) -> None:
+        self.kotak_ws.stop()
+        self.upstox_ws.stop()
+
+    def reconcile_quote(self, symbol: str = "NIFTY") -> Optional[Dict[str, Any]]:
+        """Compare primary (Kotak Neo) vs backup (Upstox) quotes when both providers are healthy."""
+        if not ((self.kotak.is_healthy() or self.kotak._ensure_rest_client()) and self.upstox.is_healthy()):
+            return None
+        sym = symbol.strip().upper()
+        primary = self.kotak.get_quote(sym)
+        backup = self.upstox.get_quote(sym)
+        return MarketDataValidator.reconcile_providers(primary, backup)
+
     def get_status(self) -> Dict[str, Any]:
         return {
             "active_provider": self.active_provider,
@@ -579,12 +618,14 @@ class MarketDataFailoverManager:
                 "session_active": self.kotak.session_active,
                 "rest_ready": getattr(self.kotak, "rest_ready", False),
                 "ws_ready": self.kotak.is_ws_ready() if hasattr(self.kotak, "is_ws_ready") else self.kotak.session_active,
+                "ws_stream": self.kotak_ws.status(),
                 "healthy": self.kotak.is_healthy(),
                 "last_login_at": self.kotak.last_login_at,
                 "last_error": self.kotak.last_error,
             },
             "upstox": {
                 "configured": self.upstox.is_configured(),
+                "ws_stream": self.upstox_ws.status(),
                 "healthy": self.upstox.is_healthy(),
                 "last_error": self.upstox.last_error,
             },

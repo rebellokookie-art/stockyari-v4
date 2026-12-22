@@ -5,12 +5,17 @@ Used ONLY for live quotes, historical candles, instrument master backup, and opt
 
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import logging
-from urllib.parse import quote
 import os
+import threading
 import time
+import uuid
 from datetime import datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -23,6 +28,7 @@ IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.data.upstox")
 
 UPSTOX_BASE_URL = "https://api.upstox.com/v2"
+UPSTOX_V3_BASE_URL = "https://api.upstox.com/v3"
 
 # Minimal benchmark index fallback used ONLY before instrument master DB is synced.
 CORE_INDEX_FALLBACK: Dict[str, str] = {
@@ -125,6 +131,8 @@ class UpstoxMarketDataProvider:
         sell_depth = depth.get("sell", [{}])
         bid = float(buy_depth[0].get("price", ltp)) if buy_depth else ltp
         ask = float(sell_depth[0].get("price", ltp)) if sell_depth else ltp
+        if bid > 0 and ask > 0 and bid > ask:
+            raise SymbolUnavailable(f"Crossed Upstox bid/ask ({bid} > {ask}) for {sym}")
         previous = float((quote_obj.get("ohlc") or {}).get("close") or 0)
         vol = int(quote_obj.get("volume") or 0)
         # `timestamp` is when Upstox answered. Only `last_trade_time` shows whether a stock is still trading;
@@ -214,8 +222,9 @@ class UpstoxMarketDataProvider:
             chunk = valid_pairs[idx : idx + step]
             if not self.rate_limiter.acquire(timeout=3.0):
                 self.last_error = "Upstox batch rate limit reached"
+                err_now = datetime.now(IST)
                 for sym, _ in chunk:
-                    results[sym] = self._cached_or_unavailable(sym, now)
+                    results[sym] = self._cached_or_unavailable(sym, err_now)
                 continue
 
             key_to_sym = {ikey: sym for sym, ikey in chunk}
@@ -253,12 +262,13 @@ class UpstoxMarketDataProvider:
                         results[sym] = self._cached_or_unavailable(sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
-                        results[sym] = self._cached_or_unavailable(sym, now)
+                        results[sym] = self._cached_or_unavailable(sym, resp_now)
                 self._failure_count = 0
             except Exception as exc:
                 self._record_failure(str(exc))
+                err_now = datetime.now(IST)
                 for sym, _ in chunk:
-                    results[sym] = self._cached_or_unavailable(sym, now)
+                    results[sym] = self._cached_or_unavailable(sym, err_now)
 
         return results
 
@@ -275,15 +285,19 @@ class UpstoxMarketDataProvider:
             from_date = (datetime.now(IST) - timedelta(days=days)).strftime("%Y-%m-%d")
             encoded = quote(instrument_key, safe="")
             # The historical endpoints leave out the running session, which has an endpoint of its own.
-            unit, size = ("days", "1") if interval == "day" else ("minutes", interval.removesuffix("minute"))
+            if interval == "day":
+                unit, size = "days", "1"
+            elif interval in ("60minute", "1h"):
+                unit, size = "hours", "1"
+            else:
+                unit, size = "minutes", interval.removesuffix("minute")
             try:
-                today = self._candle_rows(f"https://api.upstox.com/v3/historical-candle/intraday/{encoded}/{unit}/{size}")
+                today = self._candle_rows(f"{UPSTOX_V3_BASE_URL}/historical-candle/intraday/{encoded}/{unit}/{size}")
             except Exception as exc:
                 self.last_error = f"Upstox intraday candles: {type(exc).__name__}"
                 today = []
-            if interval in ("5minute", "15minute"):
-                minutes = interval.removesuffix("minute")
-                url = f"https://api.upstox.com/v3/historical-candle/{encoded}/minutes/{minutes}/{to_date}/{from_date}"
+            if interval in ("5minute", "15minute", "60minute", "1h"):
+                url = f"{UPSTOX_V3_BASE_URL}/historical-candle/{encoded}/{unit}/{size}/{to_date}/{from_date}"
             else:
                 url = f"{UPSTOX_BASE_URL}/historical-candle/{encoded}/{interval}/{to_date}/{from_date}"
             bars = {bar["ts"]: bar for bar in [*self._candle_rows(url), *today]}
@@ -306,6 +320,23 @@ class UpstoxMarketDataProvider:
             }
             for c in resp.json().get("data", {}).get("candles", [])
         ]
+
+    def get_authorized_ws_url(self) -> Optional[str]:
+        """Authorize a one-time Upstox Market Data Feed V3 WebSocket URL."""
+        if not self.is_healthy():
+            return None
+        try:
+            resp = self._http.get(
+                f"{UPSTOX_V3_BASE_URL}/feed/market-data-feed/authorize",
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            uri = (payload.get("data") or {}).get("authorized_redirect_uri")
+            return str(uri) if uri else None
+        except Exception as exc:
+            self._record_failure(f"Upstox WS authorize error: {exc}")
+            return None
 
     def get_option_chain(self, symbol: str, expiry_date: Optional[str] = None) -> Optional[List[Dict[str, Any]]]:
         if not self.is_healthy():
@@ -350,3 +381,329 @@ class UpstoxMarketDataProvider:
         except Exception as exc:
             self._record_failure(f"Upstox option_chain error: {exc}")
             return None
+
+
+class UpstoxFeedV3Client:
+    """Async Upstox Market Data Feed V3 WebSocket client with bounded reconnection."""
+
+    def __init__(
+        self,
+        provider: UpstoxMarketDataProvider,
+        reconnect_delay: float = 2.0,
+        max_reconnect_attempts: int = 5,
+        protobuf_decoder: Optional[Callable[[bytes], Dict[str, Any]]] = None,
+    ):
+        self.provider = provider
+        self.reconnect_delay = max(0.2, float(reconnect_delay))
+        self.max_reconnect_attempts = max(1, int(max_reconnect_attempts))
+        self._protobuf_decoder = protobuf_decoder
+        self._running = False
+        self._ws: Optional[Any] = None
+        self._stream_task: Optional[asyncio.Task[Any]] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self.connected: bool = False
+        self.reconnect_count: int = 0
+        self.last_error: Optional[str] = None
+        self._key_to_symbol: Dict[str, str] = {}
+
+    def _build_instrument_keys(self, symbols: List[str]) -> List[str]:
+        keys: List[str] = []
+        self._key_to_symbol.clear()
+        for sym in symbols:
+            s_u = sym.strip().upper()
+            ikey, is_valid = self.provider._resolve_instrument_key(s_u)
+            if is_valid and ikey:
+                keys.append(ikey)
+                self._key_to_symbol[ikey] = s_u
+        return list(dict.fromkeys(keys))
+
+    @staticmethod
+    def build_subscribe_frame(instrument_keys: List[str], mode: str = "full") -> bytes:
+        payload = {
+            "guid": str(uuid.uuid4()),
+            "method": "sub",
+            "data": {"mode": mode, "instrumentKeys": instrument_keys},
+        }
+        return json.dumps(payload).encode("utf-8")
+
+    def decode_message(self, raw: Any) -> Optional[Dict[str, Any]]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                return None
+        if isinstance(raw, (bytes, bytearray)):
+            raw_bytes = bytes(raw)
+            try:
+                parsed = json.loads(raw_bytes.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else None
+            except (UnicodeDecodeError, ValueError):
+                if self._protobuf_decoder is not None:
+                    return self._protobuf_decoder(raw_bytes)
+        return None
+
+    def handle_feed_message(self, msg: Any) -> List[MarketDataRecord]:
+        """Normalize Upstox V3 live_feed payloads (ltpc / firstLevelWithGreeks / fullFeed) into MarketDataRecord."""
+        decoded = self.decode_message(msg)
+        if not decoded or decoded.get("type") != "live_feed":
+            return []
+        now = datetime.now(IST)
+        feeds = decoded.get("feeds") or {}
+        if not isinstance(feeds, dict):
+            return []
+        records: List[MarketDataRecord] = []
+        feed_ts = decoded.get("currentTs")
+        for ikey, entry in feeds.items():
+            sym = self._key_to_symbol.get(ikey)
+            if not sym or not isinstance(entry, dict):
+                continue
+            ff = (entry.get("fullFeed") or {}).get("marketFF") or (entry.get("fullFeed") or {}).get("indexFF") or {}
+            fg = entry.get("firstLevelWithGreeks") or {}
+            ltpc = entry.get("ltpc") or fg.get("ltpc") or ff.get("ltpc") or {}
+            ltp = float(ltpc.get("ltp") or 0.0)
+            if ltp <= 0:
+                continue
+            cp = float(ltpc.get("cp") or 0.0)
+            raw_ts = ltpc.get("ltt") or feed_ts
+            exch_ts, status = quote_freshness(raw_ts, now)
+
+            quotes_list = (ff.get("marketLevel") or {}).get("bidAskQuote") or []
+            first_depth = fg.get("firstDepth") or (quotes_list[0] if quotes_list else {})
+            bid = float(first_depth.get("bidP") or ltp)
+            ask = float(first_depth.get("askP") or ltp)
+            if bid > 0 and ask > 0 and bid > ask:
+                continue
+            bid_qty = int(float(first_depth.get("bidQ") or 0))
+            ask_qty = int(float(first_depth.get("askQ") or 0))
+            vol = int(float(ff.get("vtt") or fg.get("vtt") or ltpc.get("ltq") or 0))
+            rec = MarketDataRecord(
+                symbol=sym,
+                ltp=ltp,
+                source=self.provider.provider_name(),
+                exchange_timestamp=exch_ts,
+                received_timestamp=now,
+                status=status,
+                bid=bid,
+                ask=ask,
+                volume=vol,
+                change_pct=((ltp / cp - 1.0) * 100.0) if cp > 0 else None,
+                bid_qty=bid_qty,
+                ask_qty=ask_qty,
+                last_updated_at=now,
+            )
+            self.provider._cache[sym] = rec
+            records.append(rec)
+        return records
+
+    async def _sleep_or_stop(self, delay: float) -> None:
+        if self._stop_event is None:
+            await asyncio.sleep(delay)
+            return
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            return
+
+    async def stream_symbols(
+        self,
+        symbols: List[str],
+        on_tick: Optional[Callable[[MarketDataRecord], Any]] = None,
+        mode: str = "full",
+    ) -> None:
+        import websockets
+
+        keys = self._build_instrument_keys(symbols)
+        if not keys:
+            return
+        self._running = True
+        self._stop_event = asyncio.Event()
+        self._stream_task = asyncio.current_task()
+        attempt = 0
+        try:
+            while self._running and attempt <= self.max_reconnect_attempts:
+                ws_url = self.provider.get_authorized_ws_url()
+                if not ws_url:
+                    self.last_error = "Upstox V3 WebSocket authorization failed"
+                    attempt += 1
+                    if attempt > self.max_reconnect_attempts:
+                        break
+                    self.reconnect_count += 1
+                    await self._sleep_or_stop(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                    continue
+                try:
+                    async with websockets.connect(ws_url, ping_interval=20, ping_timeout=10) as ws:
+                        self._ws = ws
+                        self.connected = True
+                        await ws.send(self.build_subscribe_frame(keys, mode=mode))
+                        async for raw in ws:
+                            if not self._running:
+                                break
+                            for rec in self.handle_feed_message(raw):
+                                if on_tick is not None:
+                                    res = on_tick(rec)
+                                    if inspect.isawaitable(res):
+                                        await res
+                    if not self._running:
+                        break
+                    attempt += 1
+                    if attempt > self.max_reconnect_attempts:
+                        break
+                    self.reconnect_count += 1
+                    await self._sleep_or_stop(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                except asyncio.CancelledError:
+                    self.connected = False
+                    if not self._running:
+                        break
+                    self._running = False
+                    raise
+                except Exception as exc:
+                    self.connected = False
+                    self.last_error = f"UpstoxFeedV3 disconnected ({type(exc).__name__})"
+                    if not self._running:
+                        break
+                    attempt += 1
+                    if attempt > self.max_reconnect_attempts:
+                        break
+                    self.reconnect_count += 1
+                    await self._sleep_or_stop(min(30.0, self.reconnect_delay * (2 ** (attempt - 1))))
+                finally:
+                    self.connected = False
+                    self._ws = None
+        finally:
+            self._running = False
+            self.connected = False
+            self._ws = None
+            self._stream_task = None
+            self._stop_event = None
+
+    def stop(self) -> None:
+        self._running = False
+        self.connected = False
+        if self._stop_event is not None:
+            self._stop_event.set()
+        ws = self._ws
+        if ws is not None and hasattr(ws, "close"):
+            try:
+                res = ws.close()
+                if inspect.isawaitable(res):
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(res)
+            except RuntimeError:
+                pass
+        task = self._stream_task
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        if task is not None and not task.done() and task is not current:
+            task.cancel()
+
+    async def astop(self) -> None:
+        task = self._stream_task
+        self.stop()
+        if task is not None and not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+
+class UpstoxFeedBridge:
+    """Thread-safe synchronous bridge for UpstoxFeedV3Client."""
+
+    def __init__(
+        self,
+        provider: UpstoxMarketDataProvider,
+        reconnect_delay: float = 2.0,
+        max_reconnect_attempts: int = 5,
+    ):
+        self.provider = provider
+        self.client = UpstoxFeedV3Client(
+            provider=provider,
+            reconnect_delay=reconnect_delay,
+            max_reconnect_attempts=max_reconnect_attempts,
+        )
+        self._lock = threading.RLock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._subscribed: List[str] = []
+
+    @property
+    def connected(self) -> bool:
+        return self.client.connected
+
+    @property
+    def reconnect_count(self) -> int:
+        return self.client.reconnect_count
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self.client.last_error
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self, symbols: List[str], on_tick: Optional[Callable[[MarketDataRecord], Any]] = None) -> bool:
+        norm = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not norm or not self.provider.is_healthy():
+            return False
+        with self._lock:
+            if self.is_running() and set(norm) == set(self._subscribed):
+                return True
+            if self.is_running():
+                self.stop()
+            self._subscribed = norm
+            ready = threading.Event()
+
+            def _runner() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                ready.set()
+                try:
+                    loop.run_until_complete(self.client.stream_symbols(self._subscribed, on_tick=on_tick))
+                except Exception as exc:
+                    self.client.last_error = f"UpstoxFeedBridge exited ({type(exc).__name__})"
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+                    self._loop = None
+
+            self._thread = threading.Thread(target=_runner, name="upstox-v3-feed-bridge", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=2.0)
+            return True
+
+    def stop(self, timeout: float = 3.0) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            if loop is not None and loop.is_running():
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(self.client.astop(), loop)
+                    fut.result(timeout=timeout)
+                except Exception:
+                    self.client.stop()
+            else:
+                self.client.stop()
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout)
+            self._thread = None
+            self._loop = None
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "provider": self.provider.provider_name(),
+            "running": self.is_running(),
+            "connected": self.connected,
+            "subscribed_count": len(self._subscribed),
+            "reconnect_count": self.reconnect_count,
+            "last_error": self.last_error,
+        }
+

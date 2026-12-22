@@ -74,7 +74,7 @@ export const IntelligenceView: React.FC<Props> = ({
       <div className="card">
         <div className="card-title">
           <span>Market Regime Synthesis</span>
-          <span className="badge badge-LIVE">Confidence {regime.confidence}%</span>
+          <span className={`badge ${regime.confidence > 0 ? "badge-LIVE" : "badge-UNAVAILABLE"}`}>Confidence {regime.confidence}%</span>
         </div>
         <div className="row" style={{ marginBottom: 8 }}>
           <div style={{ fontSize: 18, fontWeight: 800 }}>{regime.label.replace(/_/g, " ")}</div>

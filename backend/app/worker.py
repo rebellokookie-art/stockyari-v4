@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import logging
 import os
+import signal
 import struct
 import time as time_module
 from datetime import datetime, time, timedelta
@@ -19,7 +20,7 @@ from app.autonomy.orchestrator import AutonomousOrchestrator
 from app.config import APP_VERSION, RISK_POLICY
 from app.data.failover_manager import CORE_BENCHMARK_SYMBOLS, MarketDataFailoverManager
 from app.data.instrument_master import InstrumentMasterService
-from app.data.nse_calendar import is_nse_trading_day
+from app.data.nse_calendar import is_nse_session_open, is_nse_trading_day
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
@@ -87,10 +88,7 @@ def _login_kotak_from_environment(provider: Any, force: bool = False, timestamp:
 
 
 def is_nse_market_hours(now_ist: datetime) -> bool:
-    if now_ist.weekday() >= 5:  # Sat/Sun
-        return False
-    t = now_ist.time()
-    return time(9, 15) <= t <= time(15, 30)
+    return is_nse_session_open(now_ist)[0]
 
 
 def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailoverManager) -> Optional[float]:
@@ -659,9 +657,53 @@ def run_worker_forever(poll_seconds: int = 30):
         coalesce=True,
     )
 
+    def _job_stream_sync():
+        now = datetime.now(IST)
+        if is_nse_market_hours(now):
+            try:
+                open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
+                stream_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
+                failover.start_live_stream(stream_syms)
+            except Exception:
+                logger.exception("WebSocket live stream sync failed.")
+        else:
+            failover.stop_live_stream()
+
+    _job_stream_sync()
+    scheduler.add_job(
+        _job_stream_sync,
+        trigger=IntervalTrigger(minutes=2),
+        id="websocket_stream_sync",
+        max_instances=1,
+        coalesce=True,
+    )
+
+    def _graceful_shutdown(signum, _frame):
+        logger.info("Worker received signal %s; shutting down WebSocket streams and scheduler.", signum)
+        try:
+            failover.stop_live_stream()
+        except Exception:
+            pass
+        try:
+            ledger.record_worker_heartbeat("stockyari-worker", "STOPPED", {"signal": signum})
+        except Exception:
+            pass
+        try:
+            scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            signal.signal(sig_obj, _graceful_shutdown)
+
     logger.info("StockYari %s worker started (%s).", APP_VERSION, RISK_POLICY.EXECUTION_MODE)
     ledger.record_worker_heartbeat("stockyari-worker", "STARTED", {"mode": RISK_POLICY.EXECUTION_MODE})
-    scheduler.start()
+    try:
+        scheduler.start()
+    finally:
+        failover.stop_live_stream()
 
 
 if __name__ == "__main__":

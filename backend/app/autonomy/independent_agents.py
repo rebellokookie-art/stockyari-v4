@@ -495,8 +495,8 @@ class IndependentAgentManager:
         if direction not in (SignalDirection.BULLISH, SignalDirection.BEARISH) or conf < profile.min_confidence:
             return None, q, sig
 
-        # For macro_intelligence, verify symbol price alignment with VWAP/EMA20
-        if aid == "macro_intelligence":
+        # Verify symbol price alignment with EMA20 for market-wide / regime / institutional agents
+        if aid in ("macro_intelligence", "institutional_intelligence", "market_regime"):
             ema20 = float(features.get("ema20") or q.ltp)
             if direction == SignalDirection.BULLISH and q.ltp < ema20:
                 return None, q, sig
@@ -654,6 +654,24 @@ class IndependentAgentManager:
             signals.append(sig)
             if prop is None or opened_trade is not None:
                 continue
+
+            risk_unit = abs(prop.entry_price - prop.stop_loss)
+            reward_unit = abs(prop.target_price - prop.entry_price)
+            est_qty_sig = max(1, int(prop.proposed_risk / max(0.01, risk_unit)))
+            self.orchestrator.notifier.send_agent_signal_alert(
+                agent_id=agent_id,
+                agent_name=profile.agent_name,
+                symbol=sym,
+                action=prop.side.value,
+                entry_price=prop.entry_price,
+                stop_loss=prop.stop_loss,
+                target_price=prop.target_price,
+                risk_amount=round(risk_unit * est_qty_sig, 2),
+                reward_amount=round(reward_unit * est_qty_sig, 2),
+                confidence=float(sig.get("confidence") or profile.min_confidence),
+                reasoning=prop.reasoning,
+                trade_date_hour=now.strftime("%Y%m%d%H"),
+            )
 
             # Independent Risk Auditor inspection
             audit_rep = self.specialists["independent_risk_auditor"].execute(

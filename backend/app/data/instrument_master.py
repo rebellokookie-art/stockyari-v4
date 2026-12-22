@@ -19,6 +19,7 @@ import gzip
 import io
 import json
 import logging
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -196,6 +197,7 @@ class InstrumentMasterService:
         upstox_limiter: Optional[TokenBucketRateLimiter] = None,
     ):
         self.SessionLocal = session_factory
+        self._lock = threading.RLock()
         self.kotak = kotak_provider
         self.upstox = upstox_provider
         self._http = http_client or httpx.Client(
@@ -899,33 +901,35 @@ class InstrumentMasterService:
         return [segment for segment in SEGMENTS if segment not in done]
 
     def has_instruments(self) -> bool:
-        with self.SessionLocal() as session:
-            return session.query(InstrumentModel.instrument_uid).filter(InstrumentModel.is_active == True).first() is not None  # noqa: E712
+        with self._lock:
+            with self.SessionLocal() as session:
+                return session.query(InstrumentModel.instrument_uid).filter(InstrumentModel.is_active == True).first() is not None  # noqa: E712
 
     def get_instrument(self, symbol: str, exchange: Optional[str] = None) -> Optional[Dict[str, Any]]:
         sym = symbol.strip().upper()
-        with self.SessionLocal() as session:
-            q = session.query(InstrumentModel).filter(
-                InstrumentModel.is_active == True,  # noqa: E712
-                InstrumentModel.is_valid == True,  # noqa: E712
-                InstrumentModel.trading_symbol == sym,
-            )
-            if exchange:
-                q = q.filter(InstrumentModel.exchange == exchange.strip().upper())
-            # Prefer NSE over BSE, and EQUITY/ETF/INDEX over F&O when looking up by symbol
-            rows = q.all()
-            if not rows and sym.endswith("-EQ"):
-                # Broker-style name, also carried by positions opened before V5.
-                return self.get_instrument(sym[:-3], exchange=exchange)
-            if not rows:
-                return None
-            rows.sort(
-                key=lambda r: (
-                    0 if r.exchange == "NSE" else 1,
-                    0 if r.instrument_type in ("EQUITY", "ETF", "INDEX") else 1,
+        with self._lock:
+            with self.SessionLocal() as session:
+                q = session.query(InstrumentModel).filter(
+                    InstrumentModel.is_active == True,  # noqa: E712
+                    InstrumentModel.is_valid == True,  # noqa: E712
+                    InstrumentModel.trading_symbol == sym,
                 )
-            )
-            return self._row_to_dict(rows[0])
+                if exchange:
+                    q = q.filter(InstrumentModel.exchange == exchange.strip().upper())
+                # Prefer NSE over BSE, and EQUITY/ETF/INDEX over F&O when looking up by symbol
+                rows = q.all()
+                if not rows and sym.endswith("-EQ"):
+                    # Broker-style name, also carried by positions opened before V5.
+                    return self.get_instrument(sym[:-3], exchange=exchange)
+                if not rows:
+                    return None
+                rows.sort(
+                    key=lambda r: (
+                        0 if r.exchange == "NSE" else 1,
+                        0 if r.instrument_type in ("EQUITY", "ETF", "INDEX") else 1,
+                    )
+                )
+                return self._row_to_dict(rows[0])
 
     def get_cross_exchange_mapping(self, symbol_or_isin: str) -> List[Dict[str, Any]]:
         key = symbol_or_isin.strip().upper()
