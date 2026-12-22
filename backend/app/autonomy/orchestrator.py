@@ -1,7 +1,9 @@
 import logging
 import math
 import threading
+import time
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, asdict
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -35,6 +37,9 @@ from app.autonomy.agents import (
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+
+# The central wallet funds one or two trades, and all reviews must finish while prices are fresh.
+MAX_AI_REVIEWS = 3
 
 # Switches that belong to the operator. The API writes them; the worker only reads them.
 OPERATOR_CONTROLS = (
@@ -571,6 +576,7 @@ class AutonomousOrchestrator:
         vix: Optional[float] = None,
         is_holiday: bool = False,
     ) -> Dict:
+        started = time.monotonic()
         self.control.last_scan_at = now_ist.isoformat()
         self._refresh_risk_day(now_ist)
         self.control.current_agent_state = "SCANNING"
@@ -681,8 +687,9 @@ class AutonomousOrchestrator:
         # 4b. AI Analysis / Learning Agent (when LLM API key is configured; fail-safe to deterministic rules)
         if ranked and self.control.learning_enabled and (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY")):
             reviewed = []
-            for cand in ranked:
-                ai_eval = evaluate_setup_with_llm({
+            ranked = ranked[:MAX_AI_REVIEWS]
+            with ThreadPoolExecutor(max_workers=len(ranked)) as pool:
+                reviews = list(pool.map(evaluate_setup_with_llm, [{
                     "symbol": cand.get("symbol"),
                     "strategy_name": cand.get("strategy_name"),
                     "asset_type": cand.get("asset_type").value if hasattr(cand.get("asset_type"), "value") else str(cand.get("asset_type")),
@@ -690,7 +697,8 @@ class AutonomousOrchestrator:
                     "stop_loss": cand.get("stop_loss"),
                     "target_price": cand.get("target_price"),
                     "market_regime": regime.value,
-                })
+                } for cand in ranked]))
+            for cand, ai_eval in zip(ranked, reviews):
                 flags = ai_eval.get("risk_flags") or []
                 if "LLM_ERROR_FAIL_SAFE" in flags:
                     reason = "Configured AI provider failed; blocking all new entries for this cycle."
@@ -719,7 +727,9 @@ class AutonomousOrchestrator:
             quote = quotes.get(prop.symbol)
             if not quote or prop.entry_price > affordable:
                 continue
-            res = self.execute_validated_proposal(prop, quote, now_ist, is_holiday=is_holiday)
+            # Steps such as an AI review take time, and the price must still be fresh now.
+            placed_at = now_ist + timedelta(seconds=time.monotonic() - started)
+            res = self.execute_validated_proposal(prop, quote, placed_at, is_holiday=is_holiday)
             if res.get("approved"):
                 executed_orders.append(res["order"]["order_id"])
 

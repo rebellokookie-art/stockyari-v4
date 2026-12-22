@@ -5,6 +5,10 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+# Providers shut models down: both names that V4 used are gone. Override them with GEMINI_MODEL or ANTHROPIC_MODEL.
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
+
 REQUIRED_FIELDS = {
     "market_regime",
     "decision",
@@ -270,18 +274,25 @@ def evaluate_setup_with_llm(
         f"{context_text}\n\nSETUP:\n{json.dumps(setup_summary)}"
     )
 
-    client = http_client or httpx.Client(timeout=8.0)
+    client = http_client or httpx.Client(timeout=10.0)
+    model = ""
     try:
         if g_key:
+            model = os.getenv("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
             resp = client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={g_key}",
-                json={"contents": [{"parts": [{"text": prompt}]}]},
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                headers={"x-goog-api-key": g_key},
+                json={
+                    "contents": [{"parts": [{"text": prompt}]}],
+                    "generationConfig": {"responseMimeType": "application/json"},
+                },
             )
             resp.raise_for_status()
-            text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            return parse_and_validate_ai_decision(text)
+            parts = resp.json()["candidates"][0]["content"]["parts"]
+            return parse_and_validate_ai_decision("".join(p.get("text", "") for p in parts if not p.get("thought")))
 
         if a_key:
+            model = os.getenv("ANTHROPIC_MODEL", "").strip() or DEFAULT_ANTHROPIC_MODEL
             resp = client.post(
                 "https://api.anthropic.com/v1/messages",
                 headers={
@@ -290,15 +301,16 @@ def evaluate_setup_with_llm(
                     "content-type": "application/json",
                 },
                 json={
-                    "model": "claude-3-5-sonnet-20241022",
-                    "max_tokens": 512,
+                    "model": model,
+                    "max_tokens": 2048,
                     "messages": [{"role": "user", "content": prompt}],
                 },
             )
             resp.raise_for_status()
-            text = resp.json()["content"][0]["text"]
-            return parse_and_validate_ai_decision(text)
+            return parse_and_validate_ai_decision("".join(b.get("text", "") for b in resp.json()["content"]))
     except Exception as exc:
+        # The reason is stored and shown in the app, so it must not quote the request.
+        problem = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
         return {
             "market_regime": setup_summary.get("market_regime", "UNCERTAIN"),
             "decision": "NO_TRADE",
@@ -308,7 +320,7 @@ def evaluate_setup_with_llm(
             "entry": setup_summary.get("entry_price", 0.0),
             "stop_loss": setup_summary.get("stop_loss", 0.0),
             "target": setup_summary.get("target_price", 0.0),
-            "reasoning": f"LLM fallback to NO_TRADE: {exc}",
+            "reasoning": f"AI review failed ({problem}, model {model}); treated as NO_TRADE.",
             "catalyst_risk": "UNKNOWN",
             "risk_flags": ["LLM_ERROR_FAIL_SAFE"],
         }

@@ -22,6 +22,11 @@
 - Fixed: Upstox prices of closed or untraded stocks were shown as live.
 - Corrected the 2026 holiday list against NSE's circulars. A new year stays blocked until its holidays are set.
 
+### AI review (optional)
+- Fixed: the configured Gemini and Anthropic models no longer exist, which blocked every central entry once a key was set.
+- Fixed: a failed Gemini request wrote the API key into the activity log. If you used one with V4, replace that key.
+- Reviews the best three setups at the same time, and rejects an entry if its price went stale meanwhile.
+
 ### API, app and deployment
 - The home screen no longer times out: the API serves the worker's scan instead of repeating it.
 - Manual trades are filled at the live price, not at the price that was on the screen.

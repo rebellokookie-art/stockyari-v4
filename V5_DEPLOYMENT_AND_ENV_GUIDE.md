@@ -25,6 +25,7 @@ The worker has to run all the time: a host that sleeps when nobody visits will n
 | `NSE_HOLIDAYS_JSON` | From 1 January 2027 | Both | Holidays of a new year, see README. Until then trading is blocked. |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Optional | Both | Trade and risk messages |
 | `GEMINI_API_KEY` or `ANTHROPIC_API_KEY` | Optional | Worker | Extra review of each setup. It can only veto trades, never add them. If it fails, that scan opens nothing. |
+| `GEMINI_MODEL`, `ANTHROPIC_MODEL` | Optional | Worker | Another model, for example when a provider retires the default |
 | `STOCKYARI_CORS_ORIGINS` | Optional | API | Only if you host the web app on another domain |
 
 `EXECUTION_MODE` appears in the templates for clarity. The code ignores it and always uses `PAPER_ONLY`.

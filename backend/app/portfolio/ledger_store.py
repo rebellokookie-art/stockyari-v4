@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime
@@ -381,7 +382,9 @@ class PersistentLedgerStore:
         with self.SessionLocal() as session:
             rows = session.query(AuditLogModel).order_by(AuditLogModel.id.desc()).limit(limit).all()
             return [
-                {"id": r.id, "ts": r.ts, "action": r.action, "details": json.loads(r.details_json or "{}")}
+                # Releases before V5 could log request addresses that contained an API key.
+                {"id": r.id, "ts": r.ts, "action": r.action,
+                 "details": json.loads(re.sub(r"([?&]key=)[\w-]+", r"\1***", r.details_json or "{}"))}
                 for r in reversed(rows)
             ]
 
