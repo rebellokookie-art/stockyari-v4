@@ -10,7 +10,7 @@ import app.main as api
 from app.autonomy.independent_agents import IndependentAgentManager
 from app.data import failover_manager
 from app.worker import run_single_worker_tick
-from tests.market_sim import SESSION, SimulatedMarket, build_stack, listing
+from tests.market_sim import SimulatedMarket, build_stack, listing
 
 HEADERS = {"X-Stockyari-API-Key": os.getenv("STOCKYARI_API_KEY", "stockyari-v3-dev-key")}
 SYMBOLS = [f"STOCK{i:03d}" for i in range(90)]

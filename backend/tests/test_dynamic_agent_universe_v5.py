@@ -3,7 +3,6 @@
 import unittest
 
 from app.autonomy.independent_agents import AGENT_PROFILES, IndependentAgentManager
-from app.models.schemas import AssetType
 
 
 class FakeFailover:
