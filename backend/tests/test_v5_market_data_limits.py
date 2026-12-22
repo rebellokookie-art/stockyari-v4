@@ -1,6 +1,7 @@
 """Broker limits measured on the live Kotak API, and what the app does when it meets them."""
 from datetime import timedelta
 
+import httpx
 import pytest
 
 from app.data.failover_manager import CANDLE_CACHE_SIZE
@@ -100,6 +101,46 @@ def test_candles_are_reused_only_within_the_open_bar(market):
     market.now = SESSION + timedelta(minutes=15, seconds=1)
     assert failover.get_historical_candles("STOCK000", "15m", 10)["data_status"] == "LIVE"
     assert market.history_calls == ["STOCK000", "STOCK000"]
+
+
+def test_the_open_bar_follows_the_quote_between_candle_requests(market, monkeypatch):
+    market.now = SESSION.replace(minute=31)  # one minute into the 10:30 bar
+    _, failover = build_stack(market)
+    opened = [[SESSION.isoformat(), 200.0, 200.5, 199.8, 200.0, 900, None]]
+    earlier = [[(SESSION - timedelta(minutes=15 * i)).isoformat(), 200, 201, 199, 200, 30000, None] for i in range(25, 0, -1)]
+    monkeypatch.setattr(market, "historical_data", lambda **kw: {"status": "success", "data": {"candles": earlier + opened}})
+    failover.get_quotes_batch(["STOCK000"])  # 900,000 shares traded today so far
+    assert failover.get_historical_candles("STOCK000", "15m", 10)["candles"][-1]["volume"] == 900
+    real, market.prices["STOCK000"] = market.quotes, 202.0
+    monkeypatch.setattr(market, "quotes", lambda *a, **kw: [{**row, "last_volume": "942000"} for row in real(*a, **kw)])
+    market.now = SESSION.replace(minute=41)
+    failover.get_quotes_batch(["STOCK000"])
+    bars = failover.get_historical_candles("STOCK000", "15m", 10)["candles"]
+    assert (bars[-1]["close"], bars[-1]["high"], bars[-1]["low"], bars[-1]["volume"]) == (202.0, 202.0, 199.8, 42900)
+    assert bars[-2]["volume"] == 30000
+
+
+@pytest.mark.parametrize("hour,minute,status", [(9, 20, "LIVE"), (10, 30, "CACHED"), (15, 29, "CACHED"), (18, 0, "LIVE")])
+def test_yesterdays_bars_are_not_live_during_the_session(market, monkeypatch, hour, minute, status):
+    market.now = SESSION.replace(hour=hour, minute=minute)
+    _, failover = build_stack(market)
+    bars = [[(SESSION - timedelta(days=1, minutes=15 * i)).isoformat(), 200, 201, 199, 200, 30000, None] for i in range(30, 0, -1)]
+    monkeypatch.setattr(market, "historical_data", lambda **kw: {"status": "success", "data": {"candles": bars}})
+    answers = [failover.get_historical_candles("STOCK000", "15m", 10)["data_status"] for _ in range(2)]
+    assert answers == [status, "DELAYED" if status == "LIVE" else status]  # reuse must not make them look better
+
+
+def test_upstox_candles_include_the_running_session(monkeypatch):
+    def answer(request):
+        if "/intraday/" in request.url.path:
+            rows = [["2026-12-22T10:15:00+05:30", 103, 104, 102, 103.5, 700, 0], ["2026-12-22T10:00:00+05:30", 102, 103, 101, 103, 600, 0]]
+        else:
+            rows = [["2026-12-21T15:15:00+05:30", 101, 102, 100, 102, 500, 0], ["2026-12-21T15:00:00+05:30", 100, 101, 99, 101, 400, 0]]
+        return httpx.Response(200, json={"status": "success", "data": {"candles": rows}}, request=request)
+
+    provider = UpstoxMarketDataProvider("token", http_client=httpx.Client(transport=httpx.MockTransport(answer)))
+    bars = provider.get_historical_candles("NIFTY", "15minute", 10)
+    assert [bar["ts"][5:16] for bar in bars] == ["12-21T15:00", "12-21T15:15", "12-22T10:00", "12-22T10:15"]
 
 
 def test_candle_cache_cannot_grow_with_the_universe(market):

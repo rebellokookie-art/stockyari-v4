@@ -210,11 +210,18 @@ class TestStockYariV41TelegramAndWorkflow(unittest.TestCase):
                     })
                 return {"data": candles}
 
+        # The candles above belong to this day, so every module has to see it as today.
+        now = datetime(2026, 12, 11, 10, 30, tzinfo=IST)
+        for module in ("kotak_neo_provider", "failover_manager"):
+            clock = patch(f"app.data.{module}.datetime", wraps=datetime)
+            clock.start().now.return_value = now
+            self.addCleanup(clock.stop)
+
         kotak = KotakNeoMarketDataProvider(consumer_key="k", client_factory=lambda **kw: LiveFakeNeo())
         kotak.login_totp(totp="123456", mobile_number="9999999999", ucc="UCC1", mpin="1234")
         failover = MarketDataFailoverManager(kotak=kotak)
         quotes = failover.get_quotes(["NIFTY", "RELIANCE"])
-        cands = build_scanner_candidates(quotes, failover)
+        cands = build_scanner_candidates(quotes, failover, now_ist=now)
         self.assertGreater(len(cands), 0)
         self.assertGreaterEqual(cands[0]["quality_score"], 70.0)
 
@@ -230,10 +237,7 @@ class TestStockYariV41TelegramAndWorkflow(unittest.TestCase):
         )
         failover.set_instrument_master(master)
 
-        now = datetime(2026, 12, 11, 10, 30, tzinfo=IST)
-        with patch("app.data.kotak_neo_provider.datetime", wraps=datetime) as clock:
-            clock.now.return_value = now
-            tick = run_single_worker_tick(orch, failover, now_ist=now)
+        tick = run_single_worker_tick(orch, failover, now_ist=now)
         self.assertEqual(tick["cycle"]["status"], "OK")
         self.assertGreater(len(tick["cycle"]["new_orders"]), 0)
         self.assertGreaterEqual(mock_http.post.call_count, 1)

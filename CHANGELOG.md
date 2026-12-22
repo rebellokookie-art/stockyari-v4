@@ -19,7 +19,8 @@
 - Reads Kotak's official instrument files: symbols, strikes, expiries and tokens were wrong or rejected before.
 - Works within the limits measured on the live Kotak API: 40 quotes per call and one candle request per second.
 - Fixed: a broker clock slightly ahead of the server made every price unusable.
-- Fixed: Upstox prices of closed or untraded stocks were shown as live.
+- Fixed: Upstox prices of closed or untraded stocks were shown as live, and its candles left out the running day.
+- Candles that end before today are no longer used for signals during the session.
 - Corrected the 2026 holiday list against NSE's circulars. A new year stays blocked until its holidays are set.
 
 ### AI review (optional)
