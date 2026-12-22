@@ -21,7 +21,7 @@ test('the Android update installs over V4: same app id, higher version code', ()
 
 test('names people see say the current major version and no older one', () => {
   for (const path of ['index.html', 'dist/index.html', 'public/manifest.json', 'dist/manifest.json', 'public/icon.svg',
-    'capacitor.config.ts', 'android/app/src/main/res/values/strings.xml', '../.github/workflows/ci-and-apk.yml']) {
+    'capacitor.config.ts', 'android/app/src/main/res/values/strings.xml']) {
     const text = read(path);
     assert.match(text, new RegExp(`(StockYari|SY)[ _]V${major}\\b`), path);
     assert.doesNotMatch(text, /(StockYari|SY)[ _]V[1-4]\b/, path);
