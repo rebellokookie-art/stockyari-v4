@@ -1,4 +1,4 @@
-"""Central Supervisor / Monitoring Bot for StockYari V4.
+"""Central Supervisor / Monitoring Bot for StockYari V5.
 
 Supervises all 4 independent strategy agents (Stock Scanner, Intraday, Swing, Options),
 tracks per-agent health, errors, stale feeds, missed cycles, recovery, trade provenance,

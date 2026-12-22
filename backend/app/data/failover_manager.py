@@ -1,4 +1,4 @@
-"""Validated Automatic Provider Failover Manager for StockYari V4.
+"""Validated Automatic Provider Failover Manager for StockYari V5.
 
 Priority order:
 1. Kotak Neo (Primary) -> LIVE / DELAYED

@@ -1,4 +1,4 @@
-"""Persistent Demo Account & Per-Agent Virtual Capital Allocation for StockYari V4.
+"""Persistent Demo Account & Per-Agent Virtual Capital Allocation for StockYari V5.
 
 - Default virtual starting capital: ₹1,00,000 (configurable).
 - Equal or custom per-agent allocations across the 10 independent AI trading agents.

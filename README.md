@@ -1,80 +1,84 @@
 # MY STOCK YAARI AI (StockYari V5.0.0)
 
-Autonomous Indian Market (NSE/BSE) Paper-Trading & AI Intelligence Platform (`PAPER_ONLY` permanently enforced).
+Autonomous **paper trading** for Indian equities (NSE and BSE): an Android app, an API and an always-on worker.
+A central strategy cycle and ten independent agents scan the live market, trade with virtual money, and explain every decision.
 
-Release version: **5.0.0** across backend, PWA, Android, and CI release metadata. Independent equity agents rotate through the active instrument master in bounded six-symbol pages; the options specialist stays on supported index underlyings.
+**No real money is ever used.** The app has no order route. Kotak Neo and Upstox supply prices, candles, option chains
+and instrument lists, nothing else. `PAPER_ONLY` is fixed in code and cannot be changed by configuration.
 
-## Non-Negotiable Safety Rules
-- **100% PAPER_ONLY**: Never places real broker orders or calls `place_order()`.
-- **Market Data Only**: Kotak Neo (primary) and Upstox (backup) are used strictly for quotes, historical candles, and option chains.
-- **Data Labelling & Blocking**: `LIVE`, `DELAYED`, `CACHED`, `DEMO_SAMPLE`, and `UNAVAILABLE` are visibly labeled; `CACHED`, `DEMO_SAMPLE`, `INVALID`, and stale (`>15s`) quotes are blocked from opening paper trades.
-- **Deterministic Python Risk Engine**:
-  - Combined Intraday + Options daily risk budget: **₹3,000** (warning at **₹2,400**, hard daily loss lock at **₹3,000**).
-  - Swing risk cap: **₹3,000** per trade (target range **1:2 to 1:3**, ₹6,000–₹9,000).
-  - Intraday/Options entry cutoff: **14:50 IST**; forced square-off: **15:00 IST** (Swing positions preserved).
-  - Entry price validated within **2%** of live market quote.
+- Deploying, connecting the app, upgrading from V4: [V5_DEPLOYMENT_AND_ENV_GUIDE.md](V5_DEPLOYMENT_AND_ENV_GUIDE.md)
+- What changed: [CHANGELOG.md](CHANGELOG.md)
 
-## Replit Deployment (Primary)
+## Limits enforced on every trade
 
-1. Import this repository into Replit and use the configured `start_replit.sh` deployment command.
-2. Add the following values in **Replit Secrets** (never commit real values to GitHub):
-   - `STOCKYARI_ENV=production`
-   - `EXECUTION_MODE=PAPER_ONLY`
-   - `STOCKYARI_API_KEY` — generate a strong private key.
-   - `DATABASE_URL` — PostgreSQL connection string for persistent production data.
-   - Kotak Neo data-only credentials: `KOTAK_CONSUMER_KEY`, `KOTAK_MOBILE_NUMBER`, `KOTAK_UCC`, `KOTAK_MPIN`, `KOTAK_TOTP_SECRET`.
-   - Optional Upstox backup data token: `UPSTOX_ACCESS_TOKEN`.
-   - Optional Telegram notifications: `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_NOTIFICATIONS_ENABLED=true`.
-3. Deploy and copy the HTTPS service URL.
-4. In the Android app, open **Control → API, Theme & System Health**, enter the HTTPS API URL and the same private API key, then tap **Test Connection**.
-5. Confirm the response reports `PAPER_ONLY`, a healthy database, and a running worker before relying on market scans.
+They are checked in one place, for the central cycle, the ten agents and manual trades alike, and survive a restart.
 
-The Replit startup script rebuilds the React frontend from source, applies Alembic migrations, starts the autonomous worker, and then starts FastAPI. A blank `DATABASE_URL` falls back to local SQLite and is not the recommended persistent production setup.
+| Limit | Value |
+|---|---|
+| Intraday and options risk per day | ₹3,000 in total, warning at ₹2,400. Used risk is not returned when a trade closes. |
+| Loss lock | No new intraday entries for the day once losses reach ₹3,000 |
+| Swing risk | ₹3,000 per trade and in total, reward at least twice the risk |
+| Open positions | 5 intraday, 3 swing, 1 per stock, 2 per sector¹ |
+| Losing streak | 3 losses in a row stop entries until a win or the next trading day |
+| Capital | A trade must fit its agent's own wallet (₹10,000 each of ₹1,00,000). Manual trades may use the account's free cash. |
+| Hours | Entries 09:15–14:50 IST, intraday square-off at 15:00, nothing on NSE holidays |
+| Data | A price older than 15 seconds, cached, invalid or simulated never opens or closes a trade |
 
-## Database Setup
-- **Local SQLite (default)**: Leave `DATABASE_URL` unset; `SQLITE_PATH=stockyari_v4_ledger.db` is created automatically on startup.
-- **Production PostgreSQL**:
-  1. Provision a PostgreSQL database and set `DATABASE_URL=postgresql://user:password@host:5432/stockyari_v4`.
-  2. Run Alembic migrations from `backend/`:
-     ```bash
-     cd backend
-     PYTHONPATH=. alembic upgrade head
-     ```
+**Emergency Pause** stops autonomous entries, even in the middle of a scan; open positions are still managed.
+**Emergency stop** (`POST /api/risk/emergency-stop`) also blocks manual entries.
 
-## Telegram Bot Setup (Paper Trade Notifications)
-1. Open **@BotFather** on Telegram and send `/newbot`. Follow the prompts to name your bot and copy the **Bot Token**.
-2. Start a chat with your new bot (send `/start`), then find your **Chat ID** via **@userinfobot** or by visiting `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates`.
-3. Set environment variables on your backend & worker:
-   ```env
-   TELEGRAM_BOT_TOKEN=your-bot-token
-   TELEGRAM_CHAT_ID=your-chat-id
-   TELEGRAM_NOTIFICATIONS_ENABLED=true
-   ```
-4. Verify in the app under **Settings -> Telegram Trade Notifications -> Send Test Telegram Alert** (or `POST /api/alerts/telegram/test`).
+¹ For about 90 large companies. Broker files carry no sector data, so other stocks are not covered.
 
-## Local Development & Verification
+## How the market is scanned
+
+1. The worker downloads Kotak's instrument files each trading day at 08:45 IST and retries every five minutes until all
+   four have arrived. Upstox is the backup source. Without an instrument list nothing is scanned or traded.
+2. The central cycle takes 60 symbols per scan, F&O stocks first, then the rest of NSE, then companies listed only on BSE.
+   It requests candles for the 25 biggest movers among them.
+3. Each agent takes its own page of six symbols per scan and continues where it left off. The options agent rotates
+   through every underlying that has live option contracts. No symbol is hard-coded.
+4. Stops and targets are checked every 10 seconds, independently of the scan.
+
+Kotak serves only about one candle request per second, which the API and worker share. A scan therefore takes roughly
+40 seconds. With 5,000 listed companies the central cycle comes round in about an hour, and one agent in about a day and a half.
+
+## Every December: set next year's holidays
+
+The app knows NSE's holidays up to the end of 2026 and **blocks all trading in a year it does not know**. When NSE
+publishes the list for the next year, set `NSE_HOLIDAYS_JSON` on both services, for example
+`{"2027-01-26": "Republic Day"}` with every weekday holiday in it, or add the dates to `backend/app/data/nse_calendar.py`.
+As of 21 December 2026 NSE had not published the 2027 list.
+
+## Not included
+
+- **Options trades.** Options are analysed, but opening them is blocked until each leg can be priced and closed safely.
+- **Swing trades from the central cycle.** They need delivery volumes, which neither broker supplies.
+  The institutional agent does open swing trades.
+
+## Development
+
 ```bash
-# Backend tests
+# Backend (Python 3.11)
 cd backend
 pip install -r requirements.txt
-PYTHONPATH=. python3 -m unittest discover -s tests -v
-PYTHONPATH=. pytest -v
+PYTHONPATH=. python -m unittest discover -s tests -v
+PYTHONPATH=. pytest -v                        # add TEST_POSTGRES_URL=... to include the PostgreSQL tests
 
-# Start Backend API & Worker
-uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000
-PYTHONPATH=backend python3 -m app.worker
+# API and worker, from the repository root
+uvicorn app.main:app --app-dir backend --port 8000
+PYTHONPATH=backend python -m app.worker
 
-# Frontend TypeScript check & production build
+# The API with a simulated broker, always at Tuesday 10:30, to try the app at any hour
+cd backend && pip install time-machine && PYTHONPATH=. python -m tests.e2e_server --api-key any-key
+
+# Frontend (Node 22)
 cd frontend
-npm ci
-npx tsc --noEmit
-npm run build
+npm ci && npm test && npx tsc --noEmit && npm run build
+
+# Android (Java 17 and the Android SDK)
 npx cap sync android
+cd android && ./gradlew testDebugUnitTest assembleDebug
 ```
 
-## Android APK Build
-Build via GitHub Actions (`.github/workflows/ci-and-apk.yml`) or locally with Android SDK (`ANDROID_HOME`) configured:
-```bash
-cd frontend/android
-./gradlew assembleDebug --no-daemon
-```
+`.github/workflows/ci-and-apk.yml` runs all of this on every pull request, then installs the finished APK on an
+Android 14 emulator and drives it against that simulated backend. On `main` it also publishes the APK as a release.

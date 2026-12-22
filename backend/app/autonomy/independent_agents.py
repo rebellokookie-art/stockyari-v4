@@ -1,4 +1,4 @@
-"""Ten Independent Autonomous AI Paper-Trading Agents for StockYari V4.
+"""Ten Independent Autonomous AI Paper-Trading Agents for StockYari V5.
 
 Each of the 10 agents operates its own independent cycle:
 1. technical_analysis        - Multi-timeframe EMA/RSI/MACD/VWAP/ADX/Supertrend momentum & breakouts

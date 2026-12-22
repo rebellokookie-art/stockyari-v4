@@ -1,4 +1,4 @@
-"""Multi-Agent Quantitative Intelligence Architecture for StockYari V4.3-V4.6.
+"""Multi-Agent Quantitative Intelligence Architecture for StockYari V5.
 
 Implements the 10 independent specialist agents and the central StockYariAIOrchestrator:
 A. TechnicalAnalysisAgent

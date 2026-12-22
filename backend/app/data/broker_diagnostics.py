@@ -1,4 +1,4 @@
-"""Read-Only Broker Connection Diagnostics for Kotak Neo & Upstox (StockYari V4.3).
+"""Read-Only Broker Connection Diagnostics for Kotak Neo & Upstox (StockYari V5).
 
 Tests:
 - Kotak Neo auth handshake (using KOTAK_* env vars) & live LTP fetch for NIFTY 50 & RELIANCE

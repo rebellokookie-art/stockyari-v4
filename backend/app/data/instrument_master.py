@@ -1028,9 +1028,9 @@ class InstrumentMasterService:
                     (func.upper(InstrumentModel.company_name).like(f"{q_upper}%"), 2),
                     else_=3,
                 )
-                stmt = stmt.order_by(rank_expr, InstrumentModel.exchange.asc(), InstrumentModel.trading_symbol.asc())
+                stmt = stmt.order_by(rank_expr, InstrumentModel.exchange.desc(), InstrumentModel.trading_symbol.asc())
             else:
-                stmt = stmt.order_by(InstrumentModel.exchange.asc(), InstrumentModel.trading_symbol.asc())
+                stmt = stmt.order_by(InstrumentModel.exchange.desc(), InstrumentModel.trading_symbol.asc())
 
             total = stmt.count()
             rows = stmt.offset((page - 1) * page_size).limit(page_size).all()
@@ -1157,10 +1157,19 @@ class InstrumentMasterService:
         return sorted({float(c["strike"]) for c in contracts if c.get("strike") is not None})
 
     def get_lot_size(self, underlying: str, exchange: Optional[str] = None) -> Optional[int]:
-        contracts = self.get_fno_contracts(underlying, exchange=exchange)
-        if not contracts:
-            return None
-        return int(contracts[0]["lot_size"])
+        """Lot size of the nearest contract."""
+        with self.SessionLocal() as session:
+            stmt = session.query(InstrumentModel.lot_size).filter(
+                InstrumentModel.underlying_symbol == underlying.strip().upper(),
+                InstrumentModel.is_active == True,  # noqa: E712
+                InstrumentModel.is_valid == True,  # noqa: E712
+                InstrumentModel.instrument_type.in_(["FUTIDX", "FUTSTK", "OPTIDX", "OPTSTK"]),
+                InstrumentModel.expiry >= _now_ist().strftime("%Y-%m-%d"),
+            )
+            if exchange:
+                stmt = stmt.filter(InstrumentModel.exchange == exchange.strip().upper())
+            row = stmt.order_by(InstrumentModel.expiry.asc()).first()
+            return int(row[0]) if row else None
 
     def get_stats(self) -> Dict[str, Any]:
         with self.SessionLocal() as session:

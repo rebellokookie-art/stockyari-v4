@@ -135,6 +135,16 @@ def test_instrument_counts_pages_and_derivatives_filter(market, web):
     assert [f["symbol"] for f in futures] == ["STOCK00026DECFUT"]
 
 
+def test_search_lists_nse_first_and_shows_the_contract_lot(market, web):
+    master = api._instrument_master
+    master.ingest_segment_records([listing("STOCK000", "500000", "bse_cm")], "bse_cm", "KOTAK_NEO_API")
+    master.ingest_segment_records([listing("STOCK00026DECFUT", "9001", "nse_fo", "FUTSTK", underlying_symbol="STOCK000",
+                                           expiry="2026-12-29", lot_size=500)], "nse_fo", "KOTAK_NEO_API")
+    master.refresh_fno_flags()
+    found = web.client.get("/api/instruments/search?q=STOCK000&limit=2").json()["instruments"]
+    assert [(i["exchange"], i["is_fo_eligible"], i["lot_size"]) for i in found] == [("NSE", True, 500), ("BSE", False, 1)]
+
+
 def test_live_updates_carry_the_same_fields_as_the_quotes_request(market, web):
     with web.client.websocket_connect("/ws/quotes") as ws:
         ws.send_json({"type": "auth", "api_key": HEADERS["X-Stockyari-API-Key"]})

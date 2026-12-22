@@ -1,4 +1,4 @@
-"""Market Data Reliability & Validation Layer for StockYari V4.
+"""Market Data Reliability & Validation Layer for StockYari V5.
 
 Implements strict validation without silent fallbacks:
 - Exchange timestamp & stale-data rejection

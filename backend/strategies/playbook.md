@@ -1,7 +1,7 @@
-# StockYari V4 — Indian Market Trading Playbook (PAPER_ONLY)
+# StockYari V5 — Indian Market Trading Playbook (PAPER_ONLY)
 
 ## 1. Non-Negotiable Risk Rules
-- **Execution Mode:** `PAPER_ONLY` forever until 100+ verified paper trades.
+- **Execution Mode:** `PAPER_ONLY`, permanently. There is no live order route.
 - **Intraday + Options Shared Daily Budget:** ₹3,000 max risk per day.
   - Warning threshold: ₹2,400.
   - Hard daily loss lock: ₹3,000 realized loss.

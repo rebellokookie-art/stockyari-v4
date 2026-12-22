@@ -57,7 +57,7 @@ jobs:
         run: |
           test -f unittest.log && echo "::notice title=unittest::$(grep '^Ran ' unittest.log) - $(tail -1 unittest.log)"
           test -f pytest.log && echo "::notice title=pytest::$(tail -1 pytest.log | tr -d '=')"
-          cat unittest.log pytest.log 2>/dev/null | grep -E "^(FAIL|ERROR|FAILED)[: ]" | head -9 | cut -c1-600 \
+          cat unittest.log pytest.log 2>/dev/null | grep -E "^(FAIL|ERROR): |^(FAILED|ERROR) tests/" | head -9 | cut -c1-600 \
             | while read -r line; do echo "::error title=Failing test::$line"; done || true
 
   frontend-and-android-apk:

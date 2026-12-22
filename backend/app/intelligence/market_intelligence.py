@@ -1,4 +1,4 @@
-"""Market Intelligence Engine for StockYari V4.3.
+"""Market Intelligence Engine for StockYari V5.
 
 Provides evidence-backed analysis across:
 - FII/DII institutional flow

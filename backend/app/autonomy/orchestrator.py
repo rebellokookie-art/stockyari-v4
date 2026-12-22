@@ -347,6 +347,7 @@ class AutonomousOrchestrator:
                     "stop_loss": order.stop_loss,
                     "target_price": target_1,
                     "target_2": target_2,
+                    "allocated_risk": filled_risk,
                     "market_regime": proposal.market_regime.value,
                     "reasoning": proposal.reasoning,
                     "indicators": ctx.get("indicators") or {},

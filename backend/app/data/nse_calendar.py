@@ -32,7 +32,8 @@ NSE_HOLIDAYS: Dict[str, str] = {
     "2025-10-22": "Diwali Balipratipada",
     "2025-11-05": "Prakash Gurpurb Sri Guru Nanak Dev",
     "2025-12-25": "Christmas",
-    # 2026
+    # 2026: circulars NSE/CMTR/71775 (12 December 2025) and NSE/CMTR/72260 (12 January 2026)
+    "2026-01-15": "Municipal Corporation Election in Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -40,30 +41,28 @@ NSE_HOLIDAYS: Dict[str, str] = {
     "2026-04-03": "Good Friday",
     "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
     "2026-05-01": "Maharashtra Day",
-    "2026-05-27": "Bakri Id",
+    "2026-05-28": "Bakri Id",
     "2026-06-26": "Muharram",
     "2026-09-14": "Ganesh Chaturthi",
     "2026-10-02": "Mahatma Gandhi Jayanti",
     "2026-10-20": "Dussehra",
-    "2026-11-09": "Diwali Balipratipada",
+    "2026-11-10": "Diwali Balipratipada",
     "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
     "2026-12-25": "Christmas",
 }
 
 
 def _load_holiday_map() -> Dict[str, str]:
-    holidays = dict(NSE_HOLIDAYS)
+    """Built-in holidays plus those of NSE_HOLIDAYS_JSON, or nothing if that variable is malformed."""
     raw_override = os.getenv("NSE_HOLIDAYS_JSON", "").strip()
-    if raw_override:
-        try:
-            extra = json.loads(raw_override)
-            if isinstance(extra, dict):
-                for k, v in extra.items():
-                    holidays[str(k)] = str(v)
-        except Exception:
-            # Fail-safe handled by caller if calendar cannot be verified
-            return {}
-    return holidays
+    if not raw_override:
+        return dict(NSE_HOLIDAYS)
+    try:
+        extra = {datetime.strptime(day, "%Y-%m-%d").strftime("%Y-%m-%d"): str(name)
+                 for day, name in json.loads(raw_override).items()}
+    except (ValueError, TypeError, AttributeError):
+        return {}
+    return {**NSE_HOLIDAYS, **extra}
 
 
 def is_nse_trading_day(dt_ist: datetime) -> Tuple[bool, str]:
@@ -74,12 +73,13 @@ def is_nse_trading_day(dt_ist: datetime) -> Tuple[bool, str]:
         day_name = "Saturday" if dt.weekday() == 5 else "Sunday"
         return False, f"Weekend ({day_name}): NSE market closed."
 
-    if dt.year not in VERIFIED_YEARS and not os.getenv("NSE_HOLIDAYS_JSON", "").strip():
-        return False, f"Unverified NSE holiday calendar for year {dt.year}; trading blocked safely."
-
     holiday_map = _load_holiday_map()
     if not holiday_map:
         return False, "NSE holiday calendar failed verification (invalid NSE_HOLIDAYS_JSON)."
+
+    # Every year has holidays, so a year without a single one has not been filled in yet.
+    if dt.year not in VERIFIED_YEARS and not any(day.startswith(f"{dt.year}-") for day in holiday_map):
+        return False, f"Unverified NSE holiday calendar for year {dt.year}; trading blocked safely."
 
     date_key = dt.strftime("%Y-%m-%d")
     if date_key in holiday_map:

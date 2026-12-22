@@ -1,4 +1,4 @@
-"""Autonomous Defined-Risk Options Candidate Generator & Validator for StockYari V4.1.
+"""Autonomous Defined-Risk Options Candidate Generator & Validator for StockYari V5.
 
 Strictly requires LIVE or DELAYED option-chain data from Kotak Neo / Upstox.
 Validates expiry, strike, lot size, premiums, liquidity, bid-ask spreads, IV, and Greeks.

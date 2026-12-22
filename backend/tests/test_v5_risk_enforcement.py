@@ -120,6 +120,13 @@ def test_partial_exit_losses_count_at_once_and_do_not_free_daily_budget(desk):
     assert restarted.risk.daily_loss_locked
 
 
+def test_trade_explanation_states_the_real_risk(desk):
+    order = enter(desk, "ABC", risk=500)["order"]
+    detail = desk.get_trade_detail(order["order_id"])
+    assert detail["allocated_risk"] == 500
+    assert "Allocated risk ₹500.00" in detail["risk_reward_and_check"]["summary"]
+
+
 def test_partial_swing_exit_releases_its_share_of_swing_risk(desk):
     order = enter(desk, "ABC", risk=3000, swing=True)["order"]
     desk.partial_close_trade_by_id(order["order_id"], 100, 110.0, now_ist=NOW)

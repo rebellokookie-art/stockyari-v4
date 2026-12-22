@@ -1,3 +1,5 @@
+> **Archived.** Describes V3.0 and no longer matches the code. See [README](../../README.md) and [CHANGELOG](../../CHANGELOG.md) for V5.
+
 # MY STOCK YAARI AI — V3.0 Upgrade Log
 
 ## Upgraded from V2.0 -> V3.0

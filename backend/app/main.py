@@ -936,6 +936,8 @@ def telegram_daily_report():
 
 
 def _format_instrument_for_ui(row: Dict[str, Any]) -> Dict[str, Any]:
+    if row.get("has_fno"):  # a share's own lot is 1; its derivatives have another
+        row = {**row, "lot_size": _instrument_master.get_lot_size(row["trading_symbol"], row["exchange"]) or row["lot_size"]}
     return {
         **row,
         "instrument_id": row.get("instrument_uid", ""),

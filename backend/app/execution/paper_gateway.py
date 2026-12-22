@@ -1,4 +1,4 @@
-"""Internal Paper Execution Simulator for StockYari V4.3-V4.6 (PAPER_ONLY).
+"""Internal Paper Execution Simulator for StockYari V5 (PAPER_ONLY).
 
 - Permanently enforces PAPER_ONLY: rejects any non-paper / live order attempt.
 - Prevents duplicate orders via proposal_id idempotency.

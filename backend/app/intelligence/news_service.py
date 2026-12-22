@@ -1,4 +1,4 @@
-"""Live NSE Corporate Announcements & Market News Service for StockYari V4.3.
+"""Live NSE Corporate Announcements & Market News Service for StockYari V5.
 
 Polls NSE corporate announcements asynchronously/synchronously, classifies
 earnings, board meetings, order wins, dividends, block deals, and regulatory

@@ -1,4 +1,4 @@
-"""Deterministic risk engine for StockYari V4 (PAPER_ONLY).
+"""Deterministic risk engine for StockYari V5 (PAPER_ONLY).
 
 This module is the FINAL authority on whether a paper trade may open.
 No AI output can bypass it. It performs no network or broker calls.
