@@ -103,8 +103,8 @@ class TelegramNotifier:
                 if self.ledger.has_sent_telegram_notification(dedup_key):
                     self._sent_trade_keys.add(dedup_key)
                     return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to query Telegram dedup store: %s", exc)
         return False
 
     def _record_delivery(self, dedup_key: str, event_type: str, symbol: str, status: str, attempts: int, error: str = "") -> None:
@@ -397,14 +397,96 @@ class TelegramNotifier:
     def send_connection_failure(self, component: str, reason: str, trade_date: str) -> bool:
         """Send Telegram alert when an agent or broker market-data feed fails."""
         comp = str(component).upper()
+        masked_reason = self._mask_secret(str(reason))
         msg = (
             "STOCKYARI AI — CONNECTION / AGENT FAILURE\n\n"
             f"Component: {comp}\n"
-            f"Reason: {self._mask_secret(str(reason))}\n"
+            f"Reason: {masked_reason}\n"
             f"Date: {trade_date}\n"
             "Status: FAILOVER / SAFE-HALT ACTIVE"
         )
-        return self.send_safe(msg, dedup_key=f"FAIL:{comp}:{trade_date}:{str(reason)[:40]}", event_type="CONNECTION_FAILURE", symbol=comp)
+        return self.send_safe(
+            msg,
+            dedup_key=f"FAIL:{comp}:{trade_date}:{masked_reason[:40]}",
+            event_type="CONNECTION_FAILURE",
+            symbol=comp,
+        )
+
+    def send_agent_signal_alert(
+        self,
+        agent_id: str,
+        agent_name: str,
+        symbol: str,
+        action: str,
+        entry_price: float,
+        stop_loss: float,
+        target_price: float,
+        risk_amount: float,
+        reward_amount: float,
+        confidence: float,
+        reasoning: str,
+        trade_date_hour: str,
+    ) -> bool:
+        """Send deduplicated Telegram notification for qualifying autonomous agent signals."""
+        sym = str(symbol).upper()
+        act = str(action).upper()
+        risk_u = abs(float(entry_price) - float(stop_loss))
+        rew_u = abs(float(target_price) - float(entry_price))
+        rr = (rew_u / risk_u) if risk_u > 0 else 0.0
+        msg = (
+            "STOCKYARI AI — AGENT SIGNAL\n\n"
+            f"Agent: {agent_name}\n"
+            f"Symbol: {sym} ({act})\n"
+            f"Entry: {format_inr(entry_price)} | SL: {format_inr(stop_loss)} | Target: {format_inr(target_price)}\n"
+            f"Risk: {format_inr(risk_amount)} | Reward: {format_inr(reward_amount)} | R:R {_format_ratio(rr)}\n"
+            f"Confidence: {round(float(confidence) * 100, 1)}%\n"
+            f"Reason: {self._mask_secret(str(reasoning))[:240]}\n"
+            "Mode: PAPER_ONLY"
+        )
+        return self.send_safe(
+            msg,
+            dedup_key=f"SIG:{agent_id}:{sym}:{act}:{trade_date_hour}",
+            event_type="AGENT_SIGNAL",
+            symbol=sym,
+        )
+
+    def send_partial_exit(
+        self,
+        trade: dict,
+        exit_qty: int,
+        exit_price: float,
+        remaining_qty: int,
+        partial_pnl: Dict[str, Any],
+    ) -> bool:
+        """Send Telegram alert when a partial target exit is booked."""
+        raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
+        sym = str(trade.get("symbol", "")).upper()
+        msg = (
+            "STOCKYARI AI — PARTIAL TARGET BOOKED\n\n"
+            f"Symbol: {sym} ({trade.get('side')})\n"
+            f"Exited Qty: {exit_qty} @ {format_inr(exit_price)} | Remaining Qty: {remaining_qty}\n"
+            f"Entry: {format_inr(float(trade.get('entry_price') or 0))}\n"
+            f"Realized Net P&L: {format_inr(float(partial_pnl.get('net_pnl') or 0))} "
+            f"(Charges: {format_inr(float(partial_pnl.get('charges') or 0))})\n"
+            "Status: OPEN (PARTIAL_EXIT)"
+        )
+        dedup_key = f"PARTIAL:{raw_id}:{remaining_qty}" if raw_id else ""
+        return self.send_safe(msg, dedup_key=dedup_key, event_type="PARTIAL_EXIT", symbol=sym)
+
+    def send_emergency_stop(self, reason: str, trade_date: str) -> bool:
+        """Send Telegram alert when emergency stop is activated."""
+        masked = self._mask_secret(str(reason))
+        msg = (
+            "STOCKYARI AI — EMERGENCY STOP ACTIVATED\n\n"
+            f"Reason: {masked}\n"
+            f"Date: {trade_date}\n"
+            "Status: ALL NEW PAPER ENTRIES BLOCKED"
+        )
+        return self.send_safe(
+            msg,
+            dedup_key=f"ESTOP:{trade_date}:{masked[:40]}",
+            event_type="EMERGENCY_STOP",
+        )
 
     def send_daily_performance_report(
         self,

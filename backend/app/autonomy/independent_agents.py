@@ -655,6 +655,24 @@ class IndependentAgentManager:
             if prop is None or opened_trade is not None:
                 continue
 
+            risk_unit = abs(prop.entry_price - prop.stop_loss)
+            reward_unit = abs(prop.target_price - prop.entry_price)
+            est_qty_sig = max(1, int(prop.proposed_risk / max(0.01, risk_unit)))
+            self.orchestrator.notifier.send_agent_signal_alert(
+                agent_id=agent_id,
+                agent_name=profile.agent_name,
+                symbol=sym,
+                action=prop.side.value,
+                entry_price=prop.entry_price,
+                stop_loss=prop.stop_loss,
+                target_price=prop.target_price,
+                risk_amount=round(risk_unit * est_qty_sig, 2),
+                reward_amount=round(reward_unit * est_qty_sig, 2),
+                confidence=float(sig.get("confidence") or profile.min_confidence),
+                reasoning=prop.reasoning,
+                trade_date_hour=now.strftime("%Y%m%d%H"),
+            )
+
             # Independent Risk Auditor inspection
             audit_rep = self.specialists["independent_risk_auditor"].execute(
                 AgentInput(

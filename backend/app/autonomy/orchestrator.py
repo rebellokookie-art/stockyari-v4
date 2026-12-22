@@ -553,6 +553,13 @@ class AutonomousOrchestrator:
                 "net_pnl": pnl["net_pnl"],
             },
         )
+        self.notifier.send_partial_exit(
+            trade=trade,
+            exit_qty=exit_qty,
+            exit_price=float(exit_price),
+            remaining_qty=rem_qty,
+            partial_pnl=pnl,
+        )
         return trade
 
     def force_square_off_intraday(self, quotes: Dict[str, MarketDataRecord], now_ist: Optional[datetime] = None) -> List[str]:

@@ -93,14 +93,15 @@ class MarketDataValidator:
         outlier = False
         if sym in self._last_seen:
             prev_ts, prev_ltp = self._last_seen[sym]
-            if check_duplicate and ex_ts == prev_ts and rec.ltp == prev_ltp:
-                dup = True
-                warnings.append(f"Duplicate quote timestamp/price for {sym}")
-            if prev_ltp > 0 and rec.ltp > 0:
-                jump = abs(rec.ltp - prev_ltp) / prev_ltp
-                if jump > self.max_tick_jump_pct:
-                    outlier = True
-                    reasons.append(f"Outlier price jump {jump*100:.1f}% ({prev_ltp} -> {rec.ltp}) for {sym}")
+            if abs((ex_ts - prev_ts).total_seconds()) <= 3600.0:
+                if check_duplicate and ex_ts == prev_ts and rec.ltp == prev_ltp:
+                    dup = True
+                    warnings.append(f"Duplicate quote timestamp/price for {sym}")
+                if prev_ltp > 0 and rec.ltp > 0:
+                    jump = abs(rec.ltp - prev_ltp) / prev_ltp
+                    if jump > self.max_tick_jump_pct:
+                        outlier = True
+                        reasons.append(f"Outlier price jump {jump*100:.1f}% ({prev_ltp} -> {rec.ltp}) for {sym}")
 
         if not reasons:
             self._last_seen[sym] = (ex_ts, rec.ltp)

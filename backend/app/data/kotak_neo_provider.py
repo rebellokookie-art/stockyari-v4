@@ -12,6 +12,7 @@ import inspect
 import logging
 import math
 import os
+import threading
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1365,3 +1366,109 @@ class KotakSFeedClient:
                 await task
             except asyncio.CancelledError:
                 pass
+
+
+class KotakSFeedBridge:
+    """Thread-safe synchronous bridge for KotakSFeedClient (official sync-integration pattern).
+
+    Owns one dedicated daemon thread + asyncio event loop per process so the synchronous
+    APScheduler worker consumes live SFeed ticks via provider._cache without fork/loop hazards.
+    """
+
+    def __init__(
+        self,
+        provider: KotakNeoMarketDataProvider,
+        reconnect_delay: float = 2.0,
+        max_reconnect_attempts: int = 5,
+    ):
+        self.provider = provider
+        self.client = KotakSFeedClient(
+            provider=provider,
+            reconnect_delay=reconnect_delay,
+            max_reconnect_attempts=max_reconnect_attempts,
+        )
+        self._lock = threading.RLock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._subscribed: List[str] = []
+        self._on_tick: Optional[Callable[[MarketDataRecord], Any]] = None
+
+    @property
+    def connected(self) -> bool:
+        return self.client.connected
+
+    @property
+    def reconnect_count(self) -> int:
+        return self.client.reconnect_count
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self.client.last_error
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._thread is not None and self._thread.is_alive()
+
+    def start(self, symbols: List[str], on_tick: Optional[Callable[[MarketDataRecord], Any]] = None) -> bool:
+        norm = list(dict.fromkeys(s.strip().upper() for s in symbols if s and s.strip()))
+        if not norm or not self.provider.is_ws_ready():
+            return False
+        with self._lock:
+            if self.is_running() and set(norm) == set(self._subscribed):
+                return True
+            if self.is_running():
+                self.stop()
+            self._subscribed = norm
+            self._on_tick = on_tick
+            ready = threading.Event()
+            loop_holder: Dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _runner() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                loop_holder["loop"] = loop
+                self._loop = loop
+                ready.set()
+                try:
+                    loop.run_until_complete(self.client.stream_symbols(self._subscribed, on_tick=self._on_tick))
+                except Exception as exc:
+                    self.client.last_error = f"SFeedBridge exited ({type(exc).__name__})"
+                finally:
+                    try:
+                        loop.close()
+                    except Exception:
+                        pass
+                    self._loop = None
+
+            self._thread = threading.Thread(target=_runner, name="kotak-sfeed-bridge", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=2.0)
+            return True
+
+    def stop(self, timeout: float = 3.0) -> None:
+        with self._lock:
+            loop = self._loop
+            thread = self._thread
+            if loop is not None and loop.is_running():
+                try:
+                    fut = asyncio.run_coroutine_threadsafe(self.client.astop(), loop)
+                    fut.result(timeout=timeout)
+                except Exception:
+                    self.client.stop()
+            else:
+                self.client.stop()
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout)
+            self._thread = None
+            self._loop = None
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "provider": self.provider.provider_name(),
+            "running": self.is_running(),
+            "connected": self.connected,
+            "subscribed_count": len(self._subscribed),
+            "reconnect_count": self.reconnect_count,
+            "last_error": self.last_error,
+        }
+

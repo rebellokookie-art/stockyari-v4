@@ -7,6 +7,7 @@ services:
   - type: web
     name: stockyari-backend
     env: python
+    healthCheckPath: /api/health
     buildCommand: pip install -r backend/requirements.txt && (cd frontend && npm ci && npm run build)
     startCommand: sh -c "cd backend && PYTHONPATH=. alembic upgrade head && cd .. && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT"
     envVars:
@@ -16,6 +17,8 @@ services:
         value: PAPER_ONLY
       - key: STOCKYARI_API_KEY
         generateValue: true
+      - key: STOCKYARI_CORS_ORIGINS
+        sync: false
       - key: TELEGRAM_NOTIFICATIONS_ENABLED
         value: "true"
       - key: TELEGRAM_BOT_TOKEN
@@ -34,7 +37,17 @@ services:
         sync: false
       - key: UPSTOX_ACCESS_TOKEN
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ANTHROPIC_MODEL
+        sync: false
       - key: NSE_HOLIDAYS_JSON
+        sync: false
+      - key: NSE_SPECIAL_SESSIONS_JSON
         sync: false
       - key: DATABASE_URL
         fromDatabase:
@@ -69,7 +82,17 @@ services:
         sync: false
       - key: UPSTOX_ACCESS_TOKEN
         sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: ANTHROPIC_MODEL
+        sync: false
       - key: NSE_HOLIDAYS_JSON
+        sync: false
+      - key: NSE_SPECIAL_SESSIONS_JSON
         sync: false
       - key: DATABASE_URL
         fromDatabase:

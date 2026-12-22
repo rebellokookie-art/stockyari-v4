@@ -100,6 +100,7 @@ def run_broker_diagnostics(failover: MarketDataFailoverManager, attempt_kotak_lo
             "session_active": kotak.session_active,
             "rest_ready": getattr(kotak, "rest_ready", False),
             "ws_ready": kotak.is_ws_ready() if hasattr(kotak, "is_ws_ready") else kotak.session_active,
+            "ws_stream": failover.kotak_ws.status() if hasattr(failover, "kotak_ws") else None,
             "healthy": kotak.is_healthy(),
             "last_login_at": kotak.last_login_at,
             "last_error": kotak.last_error,
@@ -108,8 +109,10 @@ def run_broker_diagnostics(failover: MarketDataFailoverManager, attempt_kotak_lo
         "upstox": {
             "role": "FALLBACK",
             "configured": upstox_configured,
+            "ws_stream": failover.upstox_ws.status() if hasattr(failover, "upstox_ws") else None,
             "healthy": upstox.is_healthy(),
             "last_error": upstox.last_error,
             "quotes": upstox_quotes,
         },
+        "reconciliation_nifty": failover.reconcile_quote("NIFTY") if hasattr(failover, "reconcile_quote") else None,
     }

@@ -1,7 +1,11 @@
 from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Dict
+from zoneinfo import ZoneInfo
 from app.models.schemas import DataStatus, MarketDataRecord
+
+IST = ZoneInfo("Asia/Kolkata")
+
 
 class MarketDataProvider(ABC):
     @abstractmethod
@@ -20,7 +24,7 @@ class DemoMarketDataProvider(MarketDataProvider):
         return "DEMO_MODE_SIMULATOR"
 
     def get_quote(self, symbol: str) -> MarketDataRecord:
-        now = datetime.utcnow()
+        now = datetime.now(IST)
         return MarketDataRecord(
             symbol=symbol,
             ltp=self.DEMO_PRICES.get(symbol, 100.0),
@@ -39,7 +43,7 @@ class KotakNeoDataAdapter(MarketDataProvider):
         return "KOTAK_NEO_API"
 
     def get_quote(self, symbol: str) -> MarketDataRecord:
-        now = datetime.utcnow()
+        now = datetime.now(IST)
         if not self.access_token:
             return MarketDataRecord(symbol, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
         raise NotImplementedError("Configure live Kotak Neo TOTP session in cloud environment.")
@@ -53,7 +57,7 @@ class UpstoxDataAdapter(MarketDataProvider):
         return "UPSTOX_API"
 
     def get_quote(self, symbol: str) -> MarketDataRecord:
-        now = datetime.utcnow()
+        now = datetime.now(IST)
         if not self.access_token:
             return MarketDataRecord(symbol, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
         raise NotImplementedError("Configure live Upstox OAuth token in cloud environment.")
@@ -68,7 +72,7 @@ class ZerodhaKiteDataAdapter(MarketDataProvider):
         return "ZERODHA_KITE_CONNECT"
 
     def get_quote(self, symbol: str) -> MarketDataRecord:
-        now = datetime.utcnow()
+        now = datetime.now(IST)
         if not self.api_key or not self.access_token:
             return MarketDataRecord(symbol, 0.0, self.provider_name(), now, now, DataStatus.INVALID)
         raise NotImplementedError("Configure live Zerodha Kite Connect session in cloud environment.")

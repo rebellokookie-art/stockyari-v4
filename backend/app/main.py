@@ -395,6 +395,12 @@ def market_history(symbol: str, interval: str = "15m", days: int = 10):
     }
 
 
+@app.get("/api/market/calendar", dependencies=[Depends(verify_api_key)])
+def market_calendar():
+    from app.data.nse_calendar import get_market_session_status
+    return get_market_session_status(datetime.now(IST))
+
+
 @app.get("/api/market/expiries/{symbol}", dependencies=[Depends(verify_api_key)])
 def market_expiries(symbol: str = "NIFTY"):
     return _failover.get_expiries(symbol.upper())
@@ -1182,6 +1188,7 @@ def trigger_emergency_stop(reason: str = "User triggered emergency stop"):
     _orchestrator.risk.trigger_emergency_stop(reason)
     _ledger.save_state("emergency_stop_state", {"active": True, "reason": reason})
     _ledger.append_audit_log("EMERGENCY_STOP", {"reason": reason})
+    _notifier.send_emergency_stop(reason, datetime.now(IST).strftime("%Y-%m-%d"))
     return {"emergency_stop_active": True, "reason": reason}
 
 
