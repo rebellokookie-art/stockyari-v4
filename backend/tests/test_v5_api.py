@@ -79,6 +79,8 @@ def test_api_shows_the_progress_of_the_worker_process(market, web):
     run_single_worker_tick(worker, failover)
     status = web.client.get("/api/autonomy/status").json()
     assert status["current_agent_state"] == "MONITORING" and status["last_scan_at"]
+    used = sum(t["allocated_risk"] for t in worker.ledger.get_open_trades())
+    assert status["daily_risk_consumed"] == pytest.approx(used, abs=0.01) and used > 0
     dashboard = web.client.get("/api/agents/dashboard").json()
     assert (dashboard["current_regime"], dashboard["total_cycles_run"]) == ("STRONG_BULLISH", 1)
 

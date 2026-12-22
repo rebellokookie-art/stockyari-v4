@@ -269,9 +269,14 @@ def health():
     }
 
 
+def _control_status() -> Dict[str, Any]:
+    _orchestrator.refresh_risk(datetime.now(IST))  # the worker, another process, opens and closes the trades
+    return _orchestrator.get_control_center_status()
+
+
 @app.get("/api/autonomy/status", dependencies=[Depends(verify_api_key)])
 def autonomy_status():
-    return _orchestrator.get_control_center_status()
+    return _control_status()
 
 
 @app.post("/api/autonomy/control", dependencies=[Depends(verify_api_key)])
@@ -280,7 +285,7 @@ def update_autonomy_control(payload: ControlUpdate):
     _orchestrator.set_operator_controls(**updates)
     _ledger.append_audit_log("CONTROL_UPDATE", updates)
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "CONTROL_UPDATE", "details": updates})
-    return _orchestrator.get_control_center_status()
+    return _control_status()
 
 
 @app.post("/api/autonomy/pause", dependencies=[Depends(verify_api_key)])
@@ -288,7 +293,7 @@ def emergency_pause():
     _orchestrator.set_operator_controls(emergency_pause=True)
     _ledger.append_audit_log("EMERGENCY_PAUSE", {})
     _audit_logs.append({"ts": datetime.now(IST).isoformat(), "action": "EMERGENCY_PAUSE"})
-    return _orchestrator.get_control_center_status()
+    return _control_status()
 
 
 @app.post("/api/autonomy/run-cycle", dependencies=[Depends(verify_api_key)])
