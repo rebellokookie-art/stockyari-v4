@@ -425,7 +425,7 @@ def test_kotak_to_upstox_failover_and_strict_status_labels():
     mock_resp = MagicMock()
     mock_resp.json.return_value = {
         "status": "success",
-        "data": {"NSE_EQ:RELIANCE": {"last_price": 1330.0, "volume": 80000}},
+        "data": {"NSE_EQ:RELIANCE": {"last_price": 1330.0, "volume": 80000, "last_trade_time": str(int(time.time() * 1000))}},
     }
     mock_resp.raise_for_status.return_value = None
     mock_http.get.return_value = mock_resp

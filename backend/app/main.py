@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -38,6 +38,7 @@ from app.strategies.stock_scanner import StockScannerAgent, scanner_row
 from app.worker import SCANNER_STATE_KEY, _compute_nifty_change_pct, run_single_worker_tick
 
 IST = ZoneInfo("Asia/Kolkata")
+WORKER_STALLED_SECONDS = 300  # it reports every 30 seconds, or after a scan of about a minute
 API_CANDLE_SECONDS = 6.0  # candles arrive about one per second and the app stops waiting after ten seconds
 
 app = FastAPI(title="MY STOCK YAARI AI (STOCKYARI) V5", version=APP_VERSION)
@@ -62,6 +63,7 @@ _notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
+_failover.kotak.share_history_allowance(_ledger)
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
 _intelligence = MarketIntelligenceEngine()
@@ -96,6 +98,12 @@ try:
 except Exception:
     pass
 _audit_logs: List[Dict[str, Any]] = []
+
+
+def _seconds_since(timestamp: str) -> float:
+    then = datetime.fromisoformat(timestamp)
+    # Releases before V5 stored UTC without an offset.
+    return (datetime.now(IST) - (then if then.tzinfo else then.replace(tzinfo=timezone.utc))).total_seconds()
 
 
 def verify_api_key(x_stockyari_api_key: str = Header(default="")):
@@ -235,7 +243,9 @@ def health():
     agents_snap = _ledger.load_state("agents_dashboard_snapshot") if _ledger.check_health() else None
     if not isinstance(agents_snap, dict):
         agents_snap = _orchestrator.build_agents_dashboard()
-    hb_details = (heartbeat or {}).get("details") or {}
+    if heartbeat and _seconds_since(heartbeat["last_heartbeat"]) > WORKER_STALLED_SECONDS:
+        heartbeat = {**heartbeat, "status": "STALLED"}
+    hb_details = (heartbeat or {}).get("last_cycle_summary") or {}
     return {
         "status": "ok",
         "version": APP_VERSION,
@@ -336,6 +346,20 @@ def broker_status():
 
 
 # --- Market Data, Charts, Options & Scanner ---
+def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
+    return {
+        "symbol": q.symbol,
+        "ltp": q.ltp,
+        "source": q.source,
+        "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
+        "bid": q.bid,
+        "ask": q.ask,
+        "volume": q.volume,
+        "exchange_timestamp": q.exchange_timestamp.isoformat(),
+        "delay_seconds": round(q.delay_seconds, 2),
+    }
+
+
 @app.get("/api/market/quotes", dependencies=[Depends(verify_api_key)])
 def market_quotes(symbols: Optional[str] = None):
     sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()] if symbols else DEFAULT_UNIVERSE
@@ -343,20 +367,7 @@ def market_quotes(symbols: Optional[str] = None):
     return {
         "data_status": _failover.active_data_status,
         "provider": _failover.active_provider,
-        "quotes": {
-            sym: {
-                "symbol": q.symbol,
-                "ltp": q.ltp,
-                "source": q.source,
-                "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
-                "bid": q.bid,
-                "ask": q.ask,
-                "volume": q.volume,
-                "exchange_timestamp": q.exchange_timestamp.isoformat(),
-                "delay_seconds": round(q.delay_seconds, 2),
-            }
-            for sym, q in quotes.items()
-        },
+        "quotes": {sym: _quote_for_app(q) for sym, q in quotes.items()},
     }
 
 
@@ -1202,7 +1213,7 @@ async def ws_quotes(websocket: WebSocket):
             await websocket.send_json({
                 "data_status": _failover.active_data_status,
                 "provider": _failover.active_provider,
-                "quotes": {s: {"symbol": q.symbol, "ltp": q.ltp, "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value} for s, q in quotes.items()},
+                "quotes": {sym: _quote_for_app(q) for sym, q in quotes.items()},
             })
             await asyncio.sleep(5)
     except WebSocketDisconnect:

@@ -565,6 +565,7 @@ def run_worker_forever(poll_seconds: int = 30):
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
+    failover.kotak.share_history_allowance(ledger)
     instrument_master = InstrumentMasterService(
         ledger.SessionLocal,
         kotak_provider=failover.kotak,

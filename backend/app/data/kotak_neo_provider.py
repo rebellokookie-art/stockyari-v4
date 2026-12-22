@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from app.data.providers import MarketDataProvider
-from app.data.rate_limiter import TokenBucketRateLimiter
+from app.data.rate_limiter import SharedPacer, TokenBucketRateLimiter
 from app.models.schemas import DataStatus, MarketDataRecord
 from app.strategies.options import black_scholes_greeks, implied_volatility
 
@@ -75,9 +75,21 @@ VALID_EXCHANGE_SEGMENTS = {
 }
 
 
-def _parse_exchange_ts(raw_ts: Any, fallback: datetime) -> datetime:
-    dt, _ = _parse_exchange_ts_with_status(raw_ts, fallback)
-    return dt
+# How far a broker's clock may run ahead of ours before its timestamp counts as wrong.
+MAX_CLOCK_LEAD_SECONDS = 5.0
+
+
+def quote_freshness(raw_ts: Any, now: datetime) -> Tuple[datetime, DataStatus]:
+    """Time of the last trade and whether that is LIVE.
+
+    A missing, zero, unparseable or future timestamp is never LIVE and never fresh enough to trade on.
+    A lead of a few seconds is only clock skew, so the trade counts as having happened just now.
+    """
+    exch_ts, valid = _parse_exchange_ts_with_status(raw_ts, now)
+    if not valid or (exch_ts - now).total_seconds() > MAX_CLOCK_LEAD_SECONDS:
+        return now - timedelta(seconds=60), DataStatus.DELAYED
+    exch_ts = min(exch_ts, now)
+    return exch_ts, DataStatus.DELAYED if (now - exch_ts).total_seconds() > 5.0 else DataStatus.LIVE
 
 
 def _parse_exchange_ts_with_status(raw_ts: Any, fallback: datetime) -> Tuple[datetime, bool]:
@@ -175,7 +187,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         rate_limiter: Optional[TokenBucketRateLimiter] = None,
         timeout: float = 10.0,
         max_retries: int = 2,
-        history_limiter: Optional[TokenBucketRateLimiter] = None,
+        history_limiter: Optional[Any] = None,
     ):
         self.consumer_key = (consumer_key or os.getenv("KOTAK_CONSUMER_KEY", "")).strip()
         self.environment = environment
@@ -194,10 +206,15 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         self._failure_count: int = 0
         self._circuit_open_until: float = 0.0
         self._cache: Dict[str, MarketDataRecord] = {}
+        self._index_history_token: Dict[str, str] = {}
         self._ws_client: Optional[Any] = None
 
     def set_instrument_master(self, instrument_master: Any) -> None:
         self.instrument_master = instrument_master
+
+    def share_history_allowance(self, ledger: Any) -> None:
+        """Take turns with the other process that uses this consumer key."""
+        self.history_limiter = SharedPacer(ledger, "kotak_history", HISTORY_REQUESTS_PER_SEC)
 
     def provider_name(self) -> str:
         return "KOTAK_NEO_API"
@@ -387,7 +404,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         fn: Callable[..., Any],
         *args: Any,
         rate_timeout: float = 2.0,
-        limiter: Optional[TokenBucketRateLimiter] = None,
+        limiter: Optional[Any] = None,
         backoff: float = 0.15,
         **kwargs: Any,
     ) -> Any:
@@ -510,14 +527,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             or row.get("last_traded_time")
             or row.get("timestamp")
         )
-        exch_ts, has_valid_ts = _parse_exchange_ts_with_status(raw_ts, now)
-        if not has_valid_ts or (exch_ts - now).total_seconds() > 5.0:
-            # Missing, zero, unparseable, or future timestamps must NEVER be labelled LIVE.
-            exch_ts = now - timedelta(seconds=60)
-            status = DataStatus.DELAYED
-        else:
-            delay_s = max(0.0, (now - exch_ts).total_seconds())
-            status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+        exch_ts, status = quote_freshness(raw_ts, now)
 
         raw_pct = row.get("per_change") if row.get("per_change") is not None else row.get("percentage_change")
         change_pct = _safe_float(raw_pct) if raw_pct is not None else None
@@ -793,6 +803,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     )
                 candles = self._normalize_candles(self._raw_candles(resp))
                 if candles:
+                    self._index_history_token[sym] = token
                     return candles
             return None
         except RateLimitExceeded:
@@ -809,7 +820,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             return [name]
         listed = self.instrument_master.get_instrument(sym) if self.instrument_master is not None else None
         file_token = (listed or {}).get("kotak_token")
-        return list(dict.fromkeys(token for token in (file_token, name, name.upper()) if token))
+        candidates = (self._index_history_token.get(sym), file_token, name, name.upper())
+        return list(dict.fromkeys(token for token in candidates if token))
 
     @staticmethod
     def _raw_candles(resp: Any) -> Any:
@@ -1224,13 +1236,7 @@ class KotakSFeedClient:
         sym = self._token_to_symbol.get(f"{seg}|{tok}") or self._token_to_symbol.get(tok)
         if not sym:
             return None
-        exch_ts, has_valid_ts = _parse_exchange_ts_with_status(ts_raw, now)
-        if not has_valid_ts or (exch_ts - now).total_seconds() > 5.0:
-            exch_ts = now - timedelta(seconds=60)
-            ws_status = DataStatus.DELAYED
-        else:
-            delay_s = max(0.0, (now - exch_ts).total_seconds())
-            ws_status = DataStatus.DELAYED if delay_s > 5.0 else DataStatus.LIVE
+        exch_ts, ws_status = quote_freshness(ts_raw, now)
         rec = MarketDataRecord(
             symbol=sym,
             ltp=ltp,

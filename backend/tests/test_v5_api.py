@@ -135,6 +135,23 @@ def test_instrument_counts_pages_and_derivatives_filter(market, web):
     assert [f["symbol"] for f in futures] == ["STOCK00026DECFUT"]
 
 
+def test_live_updates_carry_the_same_fields_as_the_quotes_request(market, web):
+    with web.client.websocket_connect("/ws/quotes") as ws:
+        ws.send_json({"type": "auth", "api_key": HEADERS["X-Stockyari-API-Key"]})
+        pushed = ws.receive_json()["quotes"]["NIFTY"]
+    assert pushed.keys() == web.client.get("/api/market/quotes").json()["quotes"]["NIFTY"].keys()
+    assert (pushed["bid"], pushed["volume"]) == (24599.95, 900000)
+
+
+def test_health_shows_market_updates_and_notices_a_dead_worker(market, web):
+    run_single_worker_tick(*build_stack(market, web.db))
+    health = web.client.get("/api/health").json()
+    assert health["worker_heartbeat"]["status"] == "RUNNING"
+    assert health["last_market_data_update"].startswith("2026-12-22T10:3")
+    market.now += timedelta(minutes=6)
+    assert web.client.get("/api/health").json()["worker_heartbeat"]["status"] == "STALLED"
+
+
 def test_health_reports_the_brokers_last_error(market, web):
     assert web.client.get("/api/health").json()["latest_error"] is None
     api._failover.kotak.last_error = "Kotak Neo TOTP login failed (ValueError)"

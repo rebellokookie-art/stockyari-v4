@@ -1,5 +1,6 @@
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime
 from unittest.mock import MagicMock, patch
@@ -109,7 +110,7 @@ class TestStockYariV4Integration(unittest.TestCase):
         mock_resp = MagicMock()
         mock_resp.json.return_value = {
             "status": "success",
-            "data": {"NSE_EQ:RELIANCE": {"last_price": 1320.0, "volume": 10000, "depth": {"buy": [{"price": 1319.5}], "sell": [{"price": 1320.5}]}}},
+            "data": {"NSE_EQ:RELIANCE": {"last_price": 1320.0, "volume": 10000, "last_trade_time": str(int(time.time() * 1000)), "depth": {"buy": [{"price": 1319.5}], "sell": [{"price": 1320.5}]}}},
         }
         mock_resp.raise_for_status.return_value = None
         mock_http.get.return_value = mock_resp

@@ -1,5 +1,6 @@
 """Login, market data and instrument sync through the real vendored SDK over HTTP."""
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -95,6 +96,41 @@ def test_history_is_paced_retried_after_throttling_and_accepts_rows_without_open
     assert time.monotonic() - started > 1.0
     assert failover.get_historical_candles("BAJAJ-AUTO", "15m", 10)["data_status"] == "UNAVAILABLE"
     assert kotak.is_healthy()
+
+
+def test_api_and_worker_take_turns_on_the_history_endpoint(server, tmp_path):
+    db = str(tmp_path / "ledger.db")
+    processes = []
+    for _ in range(2):
+        kotak, master, failover = stack()
+        master.sync_all(segments=["nse_cm"])
+        kotak.share_history_allowance(PersistentLedgerStore(db))
+        processes.append(failover)
+    throttled = []
+    reply = server.RequestHandlerClass._fault
+
+    def recording(handler, status, message):
+        throttled.append(status)
+        reply(handler, status, message)
+
+    server.RequestHandlerClass._fault = recording
+    try:
+        jobs = [(failover, sym) for failover in processes for sym in ("RELIANCE", "NIFTY")]
+        with ThreadPoolExecutor(4) as pool:
+            results = list(pool.map(lambda job: job[0].get_historical_candles(job[1], "15m", 10), jobs))
+    finally:
+        server.RequestHandlerClass._fault = reply
+    assert [r["data_status"] for r in results] == ["LIVE"] * 4
+    assert throttled == []
+
+
+def test_option_chain_gets_its_spot_from_the_index_quote_and_real_greeks(server):
+    _, _, failover = stack()
+    chain = failover.get_option_chain("NIFTY")
+    assert (chain["spot"], chain["lot_size"], len(chain["chain"])) == (24600.0, 65, 21)
+    assert chain["data_status"] == "DELAYED"  # Kotak sends no timestamp, so it cannot be called live
+    atm = next(row for row in chain["chain"] if row["strike"] == 24600)
+    assert 5 < atm["ce_iv"] < 60 and 0.4 < atm["ce_greeks"]["delta"] < 0.7
 
 
 def test_a_whole_session_never_calls_an_order_endpoint(server):

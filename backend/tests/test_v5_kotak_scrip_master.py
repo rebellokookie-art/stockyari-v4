@@ -25,6 +25,7 @@ NSE_CM = CASH_HEADER + (
     "2885,EQ,nse_cm,,RELIANCE,RELIANCE-EQ,,INE002A01018,RELIANCE INDUSTRIES LTD,10,1,-1,-1,\n"
     "16669,EQ,nse_cm,,BAJAJ-AUTO,BAJAJ-AUTO-EQ,,INE917I01010,BAJAJ AUTO LIMITED,50,1,-1,-1,\n"
     "10576,EQ,nse_cm,,NIFTYBEES,NIFTYBEES-EQ,,INF204KB14I2,NIP IND ETF NIFTY BEES,1,1,-1,-1,\n"
+    "26000,,nse_cm,,NIFTY,NIFTY,,,NIFTY,5,1,-1,-1,\n"  # an index: no series, no ISIN
 )
 BSE_CM = CASH_HEADER + (
     "500325,A,bse_cm,,RELIANCE,RELIANCE,,INE002A01018,RELIANCE INDUSTRIES LTD,5,1,-1,-1,\n"
@@ -68,6 +69,12 @@ def test_official_cash_rows_resolve_to_the_bare_symbol_and_regular_market_token(
     assert svc.get_instrument("NIFTYBEES")["instrument_type"] == "ETF"
     assert svc.get_instrument("9XYZ27") is None
     assert svc.get_instrument("YESBANK-BL") is None
+
+
+def test_index_rows_are_kept_apart_from_shares(svc):
+    nifty = svc.get_instrument("NIFTY")
+    assert (nifty["instrument_type"], nifty["kotak_token"]) == ("INDEX", "26000")
+    assert "NIFTY" not in {r["trading_symbol"] for r in svc.get_scan_universe()}
 
 
 def test_official_option_rows_get_rupee_strikes_expiries_and_fno_flags(svc):

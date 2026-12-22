@@ -2,7 +2,7 @@ import type { CapacitorConfig } from "@capacitor/cli";
 
 const config: CapacitorConfig = {
   appId: "com.stockyari.v4",
-  appName: "StockYari V4",
+  appName: "StockYari V5",
   webDir: "dist",
   server: {
     androidScheme: "https",

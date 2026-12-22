@@ -13,7 +13,9 @@ import pyotp
 CONSUMER_KEY = "consumer-key"
 TOTP_SECRET = "JBSWY3DPEHPK3PXP"
 CREDENTIALS = {"mobileNumber": "+919999999999", "ucc": "ABC12", "mpin": "123456"}
-INDEX_PRICES = {"Nifty 50": 24600.0, "Nifty Bank": 52100.0, "India VIX": 14.0}
+INDEX_PRICES = {"Nifty 50": 24600.0, "Nifty Bank": 52100.0, "India VIX": 14.0}  # names the quotes endpoint knows
+OPTION_SPOTS = {"NIFTY": (24600.0, 50, 65), "BANKNIFTY": (52100.0, 100, 30)}  # spot, strike step, lot size
+INDEX_HISTORY = {"26000": 24600.0, "26009": 52100.0, "26017": 14.0, "INDIA VIX": 14.0}  # and the history endpoint
 
 
 class KotakServer(ThreadingHTTPServer):
@@ -101,8 +103,34 @@ class _Handler(BaseHTTPRequestHandler):
             self._quotes(path.split("/")[5].split(","))
         elif path == "/market-data/1.0/historical/details":
             self._history(query["neosymbol"])
+        elif path == "/market-data/1.0/watchlist/expiries" and query["underlying"] in OPTION_SPOTS:
+            self._reply(200, {"exchange": query["exchange"], "underlying": query["underlying"], "expiries": self._expiries()})
+        elif path == "/market-data/1.0/watchlist/option-chain" and query["underlying"] in OPTION_SPOTS:
+            self._option_chain(query["underlying"], query.get("expiry") or self._expiries()[0])
         else:
             self._fault(400, "No data found")
+
+    def _expiries(self):
+        return [time.strftime("%Y-%m-%d", time.gmtime(self.server.clock() + 19800 + days * 86400)) for days in (7, 14)]
+
+    def _option_chain(self, underlying, expiry):
+        spot, step, lot = OPTION_SPOTS[underlying]
+        sides = {"CE": [], "PE": []}
+        for i in range(-10, 11):
+            strike = round(spot / step) * step + i * step
+            for side in sides:
+                intrinsic = max(0.0, spot - strike if side == "CE" else strike - spot)
+                premium = intrinsic + spot * 0.006 * 0.75 ** (abs(strike - spot) / step)
+                sides[side].append({
+                    "instrument": {"neoSymbol": f"nse_fo|{strike}", "symbol": f"{underlying}{strike}{side}",
+                                   "optionType": side, "strikePrice": str(strike), "moneyness": "ATM" if i == 0 else "OTM"},
+                    "quote": {"ltp": f"{premium:.4f}", "volume": 900000, "close": None},
+                    "openInterest": {"current": 4000000 - abs(i) * 150000, "previous": 3500000, "change": 100000, "changePct": 2.9},
+                })
+        # The documented response has no timestamp and no spot price.
+        self._reply(200, {"data": {"common_data": {"mktLot": str(lot), "multiplier": "1", "unlSymbol": underlying,
+                                                   "exSeg": "nse_fo", "expiryDt": expiry},
+                                   "call": sides["CE"], "put": sides["PE"]}})
 
     def _quotes(self, symbols):
         if len(symbols) >= 50:
@@ -128,7 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._fault(429, "Message throttled out")
         self.server.last_history = now
         segment, token = neosymbol.split("|", 1)
-        price = self.server.prices.get((segment, token)) or {k.upper(): v for k, v in INDEX_PRICES.items()}.get(token)
+        price = INDEX_HISTORY.get(token) or self.server.prices.get((segment, token))
         if not price:
             return self._fault(400, "Invalid neosymbol")
         step, start, candles = price * 0.0016, self.server.clock() - 60 * 900, []

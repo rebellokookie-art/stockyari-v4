@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { apiFetch } from "../api";
+import { formatTime } from "../market";
+
+// One cycle asks the broker for up to six candle series, which it serves about one per second.
+const AGENT_CYCLE_TIMEOUT_MS = 30000;
 
 interface InstrumentItem {
   instrument_id: string;
@@ -126,7 +130,7 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
     setBusy(true);
     setErr("");
     try {
-      await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/run-cycle`, { method: "POST" });
+      await apiFetch(`/api/agents/${encodeURIComponent(agentId)}/run-cycle`, { method: "POST" }, AGENT_CYCLE_TIMEOUT_MS);
       await loadDashboard();
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "Agent cycle failed");
@@ -139,7 +143,11 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
     setBusy(true);
     setErr("");
     try {
-      const res = await apiFetch<{ dashboard: AgentsDashboardResponse }>("/api/agents/run-all-cycles", { method: "POST" });
+      const res = await apiFetch<{ dashboard: AgentsDashboardResponse }>(
+        "/api/agents/run-all-cycles",
+        { method: "POST" },
+        AGENT_CYCLE_TIMEOUT_MS * dashboard!.total_agents
+      );
       if (res.dashboard) setDashboard(res.dashboard);
     } catch (e: unknown) {
       setErr(e instanceof Error ? e.message : "All-agent cycle failed");
@@ -369,9 +377,9 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                   </div>
                   {isOpen && (
                     <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 11 }}>
-                      <div>Watchlist: {(ag.watchlist || []).join(", ") || "--"}</div>
-                      <div>Last Heartbeat: {ag.last_heartbeat || "--"}</div>
-                      <div>Last Analysis: {ag.last_analysis_at || "Awaiting cycle"}</div>
+                      <div>Last scanned: {(ag.watchlist || []).join(", ") || "--"}</div>
+                      <div>Last Heartbeat: {formatTime(ag.last_heartbeat) || "--"}</div>
+                      <div>Last Analysis: {formatTime(ag.last_analysis_at) || "Awaiting cycle"}</div>
                       {ag.decision_logs && ag.decision_logs.length > 0 && (
                         <div style={{ marginTop: 4 }}>
                           <strong>Decision Log:</strong>
