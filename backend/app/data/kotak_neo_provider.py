@@ -650,8 +650,11 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     rate_timeout=3.0,
                 )
                 resp_now = datetime.now(IST)
-                if self._error_text(resp):
-                    raise ValueError(self._error_text(resp))
+                err_text = self._error_text(resp)
+                if err_text:
+                    if "neosymbol" in err_text.lower():
+                        raise SymbolUnavailable(err_text)
+                    raise ValueError(err_text)
                 data_list = resp.get("data") if isinstance(resp, dict) else resp
                 if not isinstance(data_list, list):
                     raise ValueError("Invalid batch quote response from Kotak Neo")
@@ -687,7 +690,7 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     if sym not in matched_syms and sym not in results:
                         results[sym] = self._cached_or_unavailable(sym, resp_now)
                 self._failure_count = 0
-            except RateLimitExceeded:
+            except (RateLimitExceeded, SymbolUnavailable):
                 err_now = datetime.now(IST)
                 for sym, _ in chunk:
                     results[sym] = self._cached_or_unavailable(sym, err_now)

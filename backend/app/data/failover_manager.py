@@ -397,7 +397,7 @@ class MarketDataFailoverManager:
         opened = now.replace(hour=9, minute=15, second=0, microsecond=0)
         first_bars_due = opened + timedelta(seconds=max(1800, 2 * CANDLE_REUSE_SECONDS.get(interval, 900)))
         if not first_bars_due <= now < opened + timedelta(hours=6, minutes=15) or not is_nse_trading_day(now)[0]:
-            return True
+            return last_day >= (now - timedelta(days=5)).date().isoformat()
         return last_day == now.date().isoformat()
 
     def _remember_candles(self, cache_key: str, res: Dict[str, Any]) -> None:

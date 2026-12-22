@@ -337,7 +337,8 @@ class AutonomousOrchestrator:
 
         setattr(self.risk, bucket, getattr(self.risk, bucket) - val.allocated_risk + filled_risk)
         val.allocated_risk = filled_risk
-        agent_name = "Manual Paper Trade" if proposal.strategy_name == "MANUAL_PAPER" else "Strategy Agent"
+        ctx_agent_name = (proposal.trade_context or {}).get("agent_name")
+        agent_name = "Manual Paper Trade" if proposal.strategy_name == "MANUAL_PAPER" else (ctx_agent_name or "Strategy Agent")
         risk_unit = max(0.01, abs(order.fill_price - order.stop_loss))
         target_1 = order.target_price
         target_2 = proposal.target_2

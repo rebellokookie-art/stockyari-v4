@@ -603,7 +603,7 @@ export default function App() {
             STOCKYARI <span style={{ color: "var(--blue)" }}>V{version}</span>
           </div>
           <div style={{ fontSize: 11, color: "var(--muted)" }}>
-            {health?.data_provider || "Connecting..."} · {wsConnected ? "Connected" : "Polling"}
+            {health?.data_provider || (loadingSync ? "Connecting..." : "Disconnected")} · {wsConnected ? "Connected" : health ? "Polling" : "Offline"}
           </div>
         </div>
 
@@ -837,7 +837,7 @@ export default function App() {
               <div className="card">
                 <div className="card-title">
                   <span>Market Breadth & Sector Heatmap</span>
-                  <span className="badge badge-LIVE">
+                  <span className={`badge badge-${intel.breadth_and_sectors.status || "UNAVAILABLE"}`}>
                     {intel.breadth_and_sectors.market_regime || intel.regime.label}
                   </span>
                 </div>
