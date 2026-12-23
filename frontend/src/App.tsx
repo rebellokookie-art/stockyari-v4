@@ -70,6 +70,8 @@ export default function App() {
   const [newsItems, setNewsItems] = useState<MarketNewsItem[]>([]);
   const [brokerHealth, setBrokerHealth] = useState<any>(null);
   const [systemHealth, setSystemHealth] = useState<any>(null);
+  const [marketCalendar, setMarketCalendar] = useState<any>(null);
+  const [telegramStatus, setTelegramStatus] = useState<any>(null);
   const [loadingIntel, setLoadingIntel] = useState<boolean>(false);
 
   const [optSymbol, setOptSymbol] = useState<"NIFTY" | "BANKNIFTY">("NIFTY");
@@ -145,6 +147,9 @@ export default function App() {
     apiFetch<{ setups: ScannerSetup[] }>("/api/scanner/run")
       .then((s) => setSetups(s.setups))
       .catch(() => setSetups([]));
+    apiFetch<any>("/api/market/calendar")
+      .then((cal) => setMarketCalendar(cal))
+      .catch(() => {});
     try {
       const [h, q, p, t, a] = await Promise.all([
         apiFetch<HealthStatus>("/api/health"),
@@ -279,7 +284,7 @@ export default function App() {
 
   async function loadBrainAndControl() {
     try {
-      const [b, j, l, bs, sup, bh, sh] = await Promise.all([
+      const [b, j, l, bs, sup, bh, sh, tg] = await Promise.all([
         apiFetch<any>("/api/ai/brain"),
         apiFetch<{ entries: any[] }>("/api/journal"),
         apiFetch<{ logs: any[] }>("/api/logs"),
@@ -287,6 +292,7 @@ export default function App() {
         apiFetch<any>("/api/supervisor/overview").catch(() => null),
         apiFetch<any>("/api/health/brokers").catch(() => null),
         apiFetch<any>("/api/health/system").catch(() => null),
+        apiFetch<any>("/api/alerts/telegram/status").catch(() => null),
       ]);
       setBrain(b);
       setJournal(j.entries || []);
@@ -295,6 +301,7 @@ export default function App() {
       if (sup) setSupervisorOverview(sup);
       if (bh) setBrokerHealth(bh);
       if (sh) setSystemHealth(sh);
+      if (tg) setTelegramStatus(tg);
     } catch {
       // ignore
     }
@@ -668,9 +675,10 @@ export default function App() {
 
         {tab === "radar" && (
           <>
-            <div className="grid-3">
-              {["NIFTY", "BANKNIFTY", "INDIAVIX"].map((idx) => {
+            <div className="grid-4">
+              {["NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX"].map((idx) => {
                 const q = quotes[idx];
+                const chg = q?.change_pct;
                 return (
                   <div
                     className="card"
@@ -679,15 +687,36 @@ export default function App() {
                     style={{ cursor: idx !== "INDIAVIX" ? "pointer" : "default" }}
                   >
                     <div className="row">
-                      <span className="kpi-label">{idx}</span>
+                      <span className="kpi-label">{idx === "NIFTY" ? "NIFTY 50" : idx === "BANKNIFTY" ? "BANK NIFTY" : idx === "INDIAVIX" ? "INDIA VIX" : idx}</span>
                       <span className={`badge badge-${q?.status || "UNAVAILABLE"}`}>{q?.status || "UNAVAILABLE"}</span>
                     </div>
                     <div className="kpi-value">
                       {quotePrice(q, idx !== "INDIAVIX")}
                     </div>
+                    {chg != null && (
+                      <div className={`tabular ${chg >= 0 ? "text-green" : "text-red"}`} style={{ fontSize: 11, fontWeight: 700, marginTop: 2 }}>
+                        {chg >= 0 ? "+" : ""}{chg.toFixed(2)}%
+                      </div>
+                    )}
                   </div>
                 );
               })}
+            </div>
+
+            <div className="card" style={{ padding: "10px 14px" }}>
+              <div className="row" style={{ flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span className={`badge ${marketCalendar?.session_open ? "badge-LIVE" : "badge-CACHED"}`}>
+                    {marketCalendar ? (marketCalendar.session_open ? "NSE/BSE OPEN" : "MARKET CLOSED") : "SESSION CHECKING"}
+                  </span>
+                  <span style={{ color: "var(--muted)" }}>
+                    {marketCalendar?.reason || "09:15–15:30 IST"}
+                  </span>
+                </div>
+                <div style={{ color: "var(--muted)", fontSize: 11 }} className="tabular">
+                  Source: <strong>{health?.data_provider || "NONE"}</strong> · Updated: <strong>{formatTime(lastMarketUpdate || health?.last_market_data_update) || "—"}</strong>
+                </div>
+              </div>
             </div>
 
             {intel && (
@@ -728,6 +757,7 @@ export default function App() {
                 symbol={chartSym}
                 interval={chartReturnedInterval || chartInterval}
                 indicators={indicators}
+                trades={trades}
                 onIntervalChange={setChartInterval}
               />
               <div className="grid-3" style={{ marginTop: 10 }}>
@@ -750,6 +780,75 @@ export default function App() {
               </div>
             </div>
 
+            {(() => {
+              const equities = Object.values(quotes).filter(
+                (q) => !["NIFTY", "BANKNIFTY", "SENSEX", "INDIAVIX"].includes(q.symbol) && (q.status === "LIVE" || q.status === "DELAYED") && q.ltp > 0
+              );
+              const withChg = equities.filter((q) => q.change_pct != null);
+              const gainers = [...withChg].sort((a, b) => (b.change_pct || 0) - (a.change_pct || 0)).slice(0, 3);
+              const losers = [...withChg].sort((a, b) => (a.change_pct || 0) - (b.change_pct || 0)).slice(0, 3);
+              const highVol = [...equities].sort((a, b) => Math.abs(b.change_pct || 0) - Math.abs(a.change_pct || 0) || (b.volume || 0) - (a.volume || 0)).slice(0, 3);
+              const near52H = equities.filter((q) => q.high_52w && q.high_52w > 0).sort((a, b) => (a.high_52w! - a.ltp) / a.high_52w! - (b.high_52w! - b.ltp) / b.high_52w!).slice(0, 2);
+              const near52L = equities.filter((q) => q.low_52w && q.low_52w > 0).sort((a, b) => (a.ltp - a.low_52w!) / a.low_52w! - (b.ltp - b.low_52w!) / b.low_52w!).slice(0, 2);
+              return (
+                <div className="card">
+                  <div className="card-title">
+                    <span>Market Movers & 52W Extremes</span>
+                    <span className={`badge badge-${dataMode}`}>{equities.length} Priced</span>
+                  </div>
+                  {equities.length === 0 ? (
+                    <div className="kpi-label">Waiting for verified LIVE/DELAYED equity quotes to compute gainers, losers, and 52-week highs/lows.</div>
+                  ) : (
+                    <div className="grid-4">
+                      <div className="kpi-box">
+                        <div className="kpi-label">Top Gainers</div>
+                        {gainers.length ? gainers.map((g) => (
+                          <div key={g.symbol} className="row tabular" style={{ fontSize: 11, marginTop: 4, cursor: "pointer" }} onClick={() => setChartSym(g.symbol)}>
+                            <strong>{g.symbol}</strong>
+                            <span className="text-green">+{Number(g.change_pct).toFixed(2)}%</span>
+                          </div>
+                        )) : <div className="kpi-label" style={{ marginTop: 4 }}>—</div>}
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">Top Losers</div>
+                        {losers.length ? losers.map((l) => (
+                          <div key={l.symbol} className="row tabular" style={{ fontSize: 11, marginTop: 4, cursor: "pointer" }} onClick={() => setChartSym(l.symbol)}>
+                            <strong>{l.symbol}</strong>
+                            <span className="text-red">{Number(l.change_pct).toFixed(2)}%</span>
+                          </div>
+                        )) : <div className="kpi-label" style={{ marginTop: 4 }}>—</div>}
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">High Volatility</div>
+                        {highVol.map((v) => (
+                          <div key={v.symbol} className="row tabular" style={{ fontSize: 11, marginTop: 4, cursor: "pointer" }} onClick={() => setChartSym(v.symbol)}>
+                            <strong>{v.symbol}</strong>
+                            <span>₹{v.ltp.toLocaleString("en-IN")}</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="kpi-box">
+                        <div className="kpi-label">52W High / Low</div>
+                        {near52H.map((h) => (
+                          <div key={`h-${h.symbol}`} className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                            <strong className="text-green">H {h.symbol}</strong>
+                            <span>₹{h.high_52w?.toLocaleString("en-IN")}</span>
+                          </div>
+                        ))}
+                        {near52L.map((l) => (
+                          <div key={`l-${l.symbol}`} className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                            <strong className="text-red">L {l.symbol}</strong>
+                            <span>₹{l.low_52w?.toLocaleString("en-IN")}</span>
+                          </div>
+                        ))}
+                        {!near52H.length && !near52L.length && <div className="kpi-label" style={{ marginTop: 4 }}>Provider 52W fields unavailable</div>}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
             <div className="card">
               <div className="card-title">
                 <span>Watchlist</span>
@@ -762,6 +861,7 @@ export default function App() {
                     <tr>
                       <th>Symbol</th>
                       <th>LTP</th>
+                      <th>Chg%</th>
                       <th>Bid / Ask</th>
                       <th>Volume</th>
                       <th>Status</th>
@@ -771,7 +871,10 @@ export default function App() {
                     {Object.values(quotes).filter(q => q.symbol.includes(watchFilter.trim().toUpperCase())).map((q) => (
                       <tr key={q.symbol} onClick={() => q.symbol !== "INDIAVIX" && setChartSym(q.symbol)} style={{ cursor: "pointer" }}>
                         <td><strong>{q.symbol}</strong></td>
-                        <td>{quotePrice(q, q.symbol !== "INDIAVIX")}</td>
+                        <td className="tabular">{quotePrice(q, q.symbol !== "INDIAVIX")}</td>
+                        <td className={`tabular ${(q.change_pct ?? 0) >= 0 ? "text-green" : "text-red"}`}>
+                          {q.change_pct != null ? `${q.change_pct >= 0 ? "+" : ""}${q.change_pct.toFixed(2)}%` : "—"}
+                        </td>
                         <td>{q.bid && q.ask ? `${q.bid} / ${q.ask}` : "--"}</td>
                         <td>{(q.volume || 0).toLocaleString("en-IN")}</td>
                         <td><span className={`badge badge-${q.status}`}>{q.status}</span></td>
@@ -1118,9 +1221,12 @@ export default function App() {
                 ) : <div className="kpi-value">₹{analytics.current_equity.toLocaleString("en-IN")}</div>}
               </div>
               <div className="card">
-                <div className="kpi-label">Total P&L</div>
+                <div className="kpi-label">Total P&L (Real / MTM)</div>
                 <div className={`kpi-value ${analytics.total_pnl >= 0 ? "text-green" : "text-red"}`}>
                   ₹{analytics.total_pnl.toFixed(2)}
+                </div>
+                <div className="kpi-label tabular" style={{ marginTop: 2 }}>
+                  R: ₹{analytics.realized_net_pnl.toFixed(0)} · U: ₹{analytics.unrealized_pnl.toFixed(0)}
                 </div>
               </div>
               <div className="card">
@@ -1224,6 +1330,51 @@ export default function App() {
               </div>
             </div>
 
+            {((analytics.agent_performance?.length || 0) > 0 || (analytics.instrument_performance?.length || 0) > 0) && (
+              <div className="grid-2">
+                <div className="card">
+                  <div className="card-title">Performance by Agent</div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>Agent</th><th>Trades</th><th>Win%</th><th>Net P&L</th></tr>
+                      </thead>
+                      <tbody>
+                        {(analytics.agent_performance || []).map((a) => (
+                          <tr key={a.agent}>
+                            <td><strong>{a.agent}</strong></td>
+                            <td>{a.trades}</td>
+                            <td>{a.win_rate}%</td>
+                            <td className={a.net_pnl >= 0 ? "text-green" : "text-red"}>₹{a.net_pnl.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+                <div className="card">
+                  <div className="card-title">Performance by Instrument</div>
+                  <div className="table-wrap">
+                    <table>
+                      <thead>
+                        <tr><th>Symbol</th><th>Trades</th><th>Win%</th><th>Net P&L</th></tr>
+                      </thead>
+                      <tbody>
+                        {(analytics.instrument_performance || []).slice(0, 10).map((inst) => (
+                          <tr key={inst.symbol}>
+                            <td><strong>{inst.symbol}</strong></td>
+                            <td>{inst.trades}</td>
+                            <td>{inst.win_rate}%</td>
+                            <td className={inst.net_pnl >= 0 ? "text-green" : "text-red"}>₹{inst.net_pnl.toFixed(2)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="card">
               <div className="card-title">
                 <span>Open Paper Positions ({openTrades.length})</span>
@@ -1233,44 +1384,58 @@ export default function App() {
                 <div className="kpi-label">No open paper positions.</div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                  {openTrades.map((t) => (
-                    <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
-                      <div className="row">
-                        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <strong>{t.symbol} ({t.side} · {t.asset_type})</strong>
-                          {t.data_status && <span className={`badge badge-${t.data_status}`}>{t.data_status}</span>}
-                        </span>
-                        <span className="tabular">Qty {t.quantity}</span>
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0 8px" }} className="tabular">
-                        Entry ₹{t.entry_price} · SL ₹{t.stop_loss} · T1 ₹{t.target_price}
-                      </div>
-                      <div className="row" style={{ gap: 6 }}>
-                        {t.quantity > 1 && (
+                  {openTrades.map((t) => {
+                    const liveQ = quotes[t.symbol];
+                    const hasLtp = liveQ && (liveQ.status === "LIVE" || liveQ.status === "DELAYED") && liveQ.ltp > 0;
+                    const ltp = hasLtp ? liveQ.ltp : null;
+                    const upnl = ltp != null ? ((t.side === "BUY" ? ltp - t.entry_price : t.entry_price - ltp) * t.quantity) : null;
+                    const rewardPot = Math.abs(t.target_price - t.entry_price) * t.quantity;
+                    return (
+                      <div key={t.order_id} className="kpi-box clickable" onClick={() => openTradeDetail(t.order_id)}>
+                        <div className="row">
+                          <span style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <strong>{t.symbol} ({t.side} · {t.asset_type})</strong>
+                            <span className={`badge badge-${(hasLtp ? liveQ.status : t.data_status) || "CACHED"}`}>
+                              {t.data_provider || (hasLtp ? liveQ.source : t.data_status) || "PAPER"}
+                            </span>
+                          </span>
+                          <span className={`tabular ${upnl == null ? "" : upnl >= 0 ? "text-green" : "text-red"}`} style={{ fontWeight: 700 }}>
+                            {upnl != null ? `${upnl >= 0 ? "+" : ""}₹${upnl.toFixed(2)}` : `Qty ${t.quantity}`}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--muted)", margin: "4px 0" }} className="tabular">
+                          Qty {t.quantity} · Entry ₹{t.entry_price} · LTP {ltp != null ? `₹${ltp.toFixed(2)}` : "—"} · SL ₹{t.stop_loss} · T1 ₹{t.target_price}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 8 }} className="tabular">
+                          Agent: <strong>{t.agent_name || t.strategy_name}</strong> · Risk ₹{t.allocated_risk.toFixed(0)} · Reward ₹{rewardPot.toFixed(0)} · {formatTime(t.opened_at)}
+                        </div>
+                        <div className="row" style={{ gap: 6 }}>
+                          {t.quantity > 1 && (
+                            <button
+                              className="btn btn-secondary btn-sm"
+                              style={{ flex: 1 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                partialCloseTrade(t.order_id, t.quantity);
+                              }}
+                            >
+                              Partial Exit ({Math.floor(t.quantity / 2)})
+                            </button>
+                          )}
                           <button
-                            className="btn btn-secondary btn-sm"
+                            className="btn btn-amber btn-sm"
                             style={{ flex: 1 }}
                             onClick={(e) => {
                               e.stopPropagation();
-                              partialCloseTrade(t.order_id, t.quantity);
+                              closeTrade(t.order_id);
                             }}
                           >
-                            Partial Exit ({Math.floor(t.quantity / 2)})
+                            Close Position
                           </button>
-                        )}
-                        <button
-                          className="btn btn-amber btn-sm"
-                          style={{ flex: 1 }}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            closeTrade(t.order_id);
-                          }}
-                        >
-                          Close Position
-                        </button>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1477,14 +1642,27 @@ export default function App() {
             </div>
 
             <div className="card">
-              <div className="card-title">Telegram Trade Notifications</div>
+              <div className="card-title">
+                <span>Telegram Trade Notifications</span>
+                {telegramStatus && (
+                  <span className={`badge ${telegramStatus.configured && telegramStatus.enabled ? "badge-LIVE" : "badge-CACHED"}`}>
+                    {telegramStatus.configured ? (telegramStatus.enabled ? "CONFIGURED" : "DISABLED") : "UNCONFIGURED"}
+                  </span>
+                )}
+              </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {telegramStatus && (
+                  <div className="kpi-box" style={{ fontSize: 12 }}>
+                    Enabled: <strong>{String(telegramStatus.enabled)}</strong> · Bot Token: <strong>{telegramStatus.bot_token_set ? "SET" : "MISSING"}</strong> · Chat ID: <strong>{telegramStatus.chat_id_set ? "SET" : "MISSING"}</strong> · Sent: <strong>{telegramStatus.sent_notifications_count ?? 0}</strong>
+                  </div>
+                )}
                 <button
                   className="btn btn-primary"
                   onClick={async () => {
                     try {
                       const res = await apiFetch<{ ok: boolean; detail: string }>("/api/alerts/telegram/test", { method: "POST" });
                       notify(res.detail || (res.ok ? "Test Telegram alert sent" : "Telegram test failed"));
+                      loadBrainAndControl();
                     } catch (e: any) {
                       notify(e.message);
                     }
@@ -1520,10 +1698,17 @@ export default function App() {
                 </div>
               )}
               {systemHealth && (
-                <div className="kpi-box" style={{ fontSize: 12, marginBottom: 8 }}>
-                  DB Backend: <strong>{systemHealth.database?.backend}</strong> (RW OK: {String(systemHealth.database?.ok)}) ·
-                  PAPER_ONLY: <strong>{String(systemHealth.paper_only)}</strong> · TZ: <strong>{systemHealth.timezone}</strong>
-                </div>
+                <>
+                  <div className="kpi-box" style={{ fontSize: 12, marginBottom: 8 }}>
+                    DB Backend: <strong>{systemHealth.database?.backend}</strong> (RW OK: {String(systemHealth.database?.ok)}) ·
+                    PAPER_ONLY: <strong>{String(systemHealth.paper_only)}</strong> · TZ: <strong>{systemHealth.timezone}</strong>
+                  </div>
+                  {systemHealth.risk_limits && (
+                    <div className="kpi-box tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
+                      Risk Policy: Daily Intraday/Options Cap <strong>₹{systemHealth.risk_limits.combined_daily_intraday_options_limit}</strong> (Warn ₹{systemHealth.risk_limits.daily_warning_threshold}) · Swing Cap <strong>₹{systemHealth.risk_limits.swing_risk_limit}</strong> · Cutoff <strong>{systemHealth.risk_limits.intraday_entry_cutoff} IST</strong> · Square-off <strong>{systemHealth.risk_limits.intraday_force_squareoff} IST</strong>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 
@@ -1545,6 +1730,7 @@ export default function App() {
                         await saveApiConfig(cfgUrl, cfgKey);
                         notify("API settings saved securely on this device");
                         refreshAll();
+                        loadBrainAndControl();
                       } catch (error) {
                         const msg = error instanceof Error ? error.message : "Invalid API settings";
                         setLatestError(msg);
@@ -1566,6 +1752,7 @@ export default function App() {
                         setLatestError(result.latest_error || "");
                         notify(`Backend connected · ${result.version} · ${result.execution_mode}`);
                         refreshAll();
+                        loadBrainAndControl();
                       } catch (error) {
                         const msg = error instanceof Error ? error.message : String(error);
                         setLatestError(msg);

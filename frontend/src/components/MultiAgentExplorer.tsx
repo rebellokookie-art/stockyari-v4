@@ -44,17 +44,23 @@ interface MultiAgentResponse {
 interface AgentDashboardItem {
   agent_id: string;
   agent_name: string;
+  enabled?: boolean;
+  execution_mode?: string;
   strategy_scope: string;
   watchlist?: string[];
   status: string;
   last_heartbeat?: string | null;
   last_analysis_at?: string | null;
   cycles_run: number;
+  signals_generated?: number;
+  trades_taken?: number;
   current_strategy: string;
   current_market_regime: string;
   allocated_capital?: number;
   available_capital?: number;
   open_exposure?: number;
+  risk_used?: number;
+  last_rejection_reason?: string;
   equity?: number;
   latest_signals: Array<{ symbol: string; direction: string; confidence: number; status: string; data_status: string; evidence: string[] }>;
   decision_logs?: Array<{ ts?: string; symbol: string; action: string; reason: string }>;
@@ -347,20 +353,26 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                 <div key={ag.agent_id} className="kpi-box" style={{ cursor: "pointer" }} onClick={() => setExpandedAgent(isOpen ? null : ag.agent_id)}>
                   <div className="row">
                     <strong style={{ fontSize: 13 }}>{ag.agent_name}</strong>
-                    <span className={`badge ${ag.status === "ONLINE" ? "badge-LIVE" : ag.status === "DEGRADED" ? "badge-SAMPLE" : "badge-CACHED"}`}>
-                      {ag.status}
-                    </span>
+                    <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                      {ag.execution_mode === "ANALYSIS_ONLY" && (
+                        <span className="badge badge-CACHED">ANALYSIS ONLY</span>
+                      )}
+                      <span className={`badge ${ag.status === "ONLINE" ? "badge-LIVE" : ag.status === "ANALYSIS_ONLY" ? "badge-DELAYED" : ag.status === "DEGRADED" ? "badge-SAMPLE" : "badge-CACHED"}`}>
+                        {ag.status}
+                      </span>
+                    </div>
                   </div>
                   <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>{ag.current_strategy}</div>
                   <div className="row tabular" style={{ fontSize: 11, marginTop: 6 }}>
                     <span>Regime: <strong>{ag.current_market_regime}</strong></span>
                     <span>Cycles: <strong>{ag.cycles_run}</strong></span>
+                    <span>Signals: <strong>{ag.signals_generated ?? ag.latest_signals.length}</strong></span>
                     <span>Win: <strong>{ag.win_rate}%</strong></span>
                   </div>
                   <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
-                    <span>Cap: <strong>₹{(ag.allocated_capital ?? 10000).toLocaleString("en-IN")}</strong></span>
                     <span>Avail: <strong>₹{(ag.available_capital ?? 10000).toLocaleString("en-IN")}</strong></span>
-                    <span>Open: {ag.active_positions_count}</span>
+                    <span>Risk: <strong>₹{(ag.risk_used ?? 0).toFixed(0)}</strong></span>
+                    <span>Open/Tot: <strong>{ag.active_positions_count}/{ag.trades_taken ?? (ag.active_positions_count + ag.closed_trades)}</strong></span>
                   </div>
                   <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
                     <span>Closed: {ag.closed_trades}</span>
@@ -375,8 +387,14 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                       Run Cycle
                     </button>
                   </div>
+                  {ag.last_rejection_reason && (
+                    <div style={{ fontSize: 10, color: "var(--amber)", marginTop: 4, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      Note: {ag.last_rejection_reason}
+                    </div>
+                  )}
                   {isOpen && (
                     <div style={{ marginTop: 8, paddingTop: 6, borderTop: "1px solid var(--border)", fontSize: 11 }}>
+                      <div>Mode: <strong>{ag.execution_mode || "AUTONOMOUS_PAPER"}</strong> · Enabled: <strong>{String(ag.enabled ?? true)}</strong></div>
                       <div>Last scanned: {(ag.watchlist || []).join(", ") || "--"}</div>
                       <div>Last Heartbeat: {formatTime(ag.last_heartbeat) || "--"}</div>
                       <div>Last Analysis: {formatTime(ag.last_analysis_at) || "Awaiting cycle"}</div>

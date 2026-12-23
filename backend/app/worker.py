@@ -593,6 +593,7 @@ def run_worker_forever(poll_seconds: int = 30):
         lambda: run_single_worker_tick(orchestrator, failover),
         trigger=IntervalTrigger(seconds=poll_seconds),
         id="market_scan_heartbeat",
+        next_run_time=datetime.now(IST),
         max_instances=1,
         coalesce=True,
     )

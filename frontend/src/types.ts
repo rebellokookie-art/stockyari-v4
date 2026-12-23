@@ -42,6 +42,9 @@ export interface QuoteItem {
   bid?: number | null;
   ask?: number | null;
   volume?: number;
+  change_pct?: number | null;
+  high_52w?: number | null;
+  low_52w?: number | null;
   exchange_timestamp: string;
   delay_seconds?: number;
 }
@@ -103,6 +106,7 @@ export interface TradeRecord {
   asset_type: string;
   side: string;
   strategy_name: string;
+  agent_name?: string;
   quantity: number;
   entry_price: number;
   stop_loss: number;
@@ -119,6 +123,7 @@ export interface TradeRecord {
   closed_at?: string | null;
   reasoning: string;
   data_status?: string;
+  data_provider?: string;
 }
 
 export interface TradeTimelineStage {
@@ -226,6 +231,20 @@ export interface PortfolioAnalytics extends PortfolioSummary {
   }>;
   segment_performance: Array<{
     segment: string;
+    trades: number;
+    wins: number;
+    win_rate: number;
+    net_pnl: number;
+  }>;
+  agent_performance?: Array<{
+    agent: string;
+    trades: number;
+    wins: number;
+    win_rate: number;
+    net_pnl: number;
+  }>;
+  instrument_performance?: Array<{
+    symbol: string;
     trades: number;
     wins: number;
     win_rate: number;

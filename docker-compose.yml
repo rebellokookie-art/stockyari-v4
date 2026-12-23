@@ -1,0 +1,77 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: stockyari_v4
+      POSTGRES_USER: stockyari
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-stockyari_local_pg_pass}
+    volumes:
+      - stockyari_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U stockyari -d stockyari_v4"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      STOCKYARI_ENV: ${STOCKYARI_ENV:-production}
+      EXECUTION_MODE: PAPER_ONLY
+      STOCKYARI_API_KEY: ${STOCKYARI_API_KEY:?Set STOCKYARI_API_KEY in .env or shell}
+      STOCKYARI_CORS_ORIGINS: ${STOCKYARI_CORS_ORIGINS:-http://localhost:8000,https://localhost,capacitor://localhost}
+      DATABASE_URL: postgresql+psycopg2://stockyari:${POSTGRES_PASSWORD:-stockyari_local_pg_pass}@postgres:5432/stockyari_v4
+      PORT: 8000
+      KOTAK_CONSUMER_KEY: ${KOTAK_CONSUMER_KEY:-}
+      KOTAK_MOBILE_NUMBER: ${KOTAK_MOBILE_NUMBER:-}
+      KOTAK_UCC: ${KOTAK_UCC:-}
+      KOTAK_MPIN: ${KOTAK_MPIN:-}
+      KOTAK_TOTP_SECRET: ${KOTAK_TOTP_SECRET:-}
+      UPSTOX_ACCESS_TOKEN: ${UPSTOX_ACCESS_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_NOTIFICATIONS_ENABLED: ${TELEGRAM_NOTIFICATIONS_ENABLED:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    ports:
+      - "${PORT:-8000}:8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:8000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["sh", "-c", "cd /app/backend && PYTHONPATH=. alembic upgrade head && exec python -m app.worker"]
+    environment:
+      STOCKYARI_ENV: ${STOCKYARI_ENV:-production}
+      EXECUTION_MODE: PAPER_ONLY
+      DATABASE_URL: postgresql+psycopg2://stockyari:${POSTGRES_PASSWORD:-stockyari_local_pg_pass}@postgres:5432/stockyari_v4
+      KOTAK_CONSUMER_KEY: ${KOTAK_CONSUMER_KEY:-}
+      KOTAK_MOBILE_NUMBER: ${KOTAK_MOBILE_NUMBER:-}
+      KOTAK_UCC: ${KOTAK_UCC:-}
+      KOTAK_MPIN: ${KOTAK_MPIN:-}
+      KOTAK_TOTP_SECRET: ${KOTAK_TOTP_SECRET:-}
+      UPSTOX_ACCESS_TOKEN: ${UPSTOX_ACCESS_TOKEN:-}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_NOTIFICATIONS_ENABLED: ${TELEGRAM_NOTIFICATIONS_ENABLED:-true}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    restart: unless-stopped
+
+volumes:
+  stockyari_pg_data:

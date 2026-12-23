@@ -464,6 +464,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 last_updated_at=cached.last_updated_at or cached.received_timestamp,
                 change_pct=cached.change_pct,
                 ohlc=cached.ohlc,
+                high_52w=cached.high_52w,
+                low_52w=cached.low_52w,
             )
         return MarketDataRecord(sym, 0.0, self.provider_name(), now, now, DataStatus.UNAVAILABLE)
 
@@ -543,6 +545,9 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             if h_val > 0 or c_val > 0 or o_val > 0:
                 ohlc_parsed = {"open": o_val, "high": h_val, "low": l_val, "close": c_val}
 
+        high_52w = _safe_float(row.get("yearly_high") or row.get("year_high") or row.get("52_week_high"), 0.0) or None
+        low_52w = _safe_float(row.get("yearly_low") or row.get("year_low") or row.get("52_week_low"), 0.0) or None
+
         rec = MarketDataRecord(
             symbol=sym,
             ltp=ltp,
@@ -560,6 +565,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             last_updated_at=now,
             change_pct=change_pct,
             ohlc=ohlc_parsed,
+            high_52w=high_52w,
+            low_52w=low_52w,
         )
         self._cache[sym] = rec
         return rec
@@ -1153,10 +1160,11 @@ class KotakSFeedClient:
         self.last_error: Optional[str] = None
         self._token_to_symbol: Dict[str, str] = {}
 
-    def _build_ws_tokens(self, symbols: List[str]) -> List[Any]:
+    def _split_ws_tokens(self, symbols: List[str]) -> Tuple[List[Any], List[Any]]:
         from neo_api_client.websocket.feed import WsToken
 
-        tokens: List[Any] = []
+        index_tokens: List[Any] = []
+        scrip_tokens: List[Any] = []
         seen: set[Tuple[str, str]] = set()
         self._token_to_symbol.clear()
         for sym in symbols:
@@ -1170,10 +1178,18 @@ class KotakSFeedClient:
             if key in seen:
                 continue
             seen.add(key)
-            tokens.append(WsToken(seg, tok))
+            ws_tok = WsToken(seg, tok)
+            if s_u in CORE_INDEX_FALLBACK:
+                index_tokens.append(ws_tok)
+            else:
+                scrip_tokens.append(ws_tok)
             self._token_to_symbol[f"{seg}|{tok}"] = s_u
             self._token_to_symbol[tok] = s_u
-        return tokens
+        return index_tokens, scrip_tokens
+
+    def _build_ws_tokens(self, symbols: List[str]) -> List[Any]:
+        index_tokens, scrip_tokens = self._split_ws_tokens(symbols)
+        return [*index_tokens, *scrip_tokens]
 
     def handle_feed_message(self, msg: Any) -> Optional[MarketDataRecord]:
         """Normalize an SFeedScrip / SFeedScripLite / SFeedIndex (or dict) into MarketDataRecord & cache it."""
@@ -1208,6 +1224,8 @@ class KotakSFeedClient:
                 or msg.get("last_trade_time")
                 or msg.get("exchange_timestamp")
             )
+            high_52w = _safe_float(msg.get("yearly_high") or msg.get("year_high"), 0.0) or None
+            low_52w = _safe_float(msg.get("yearly_low") or msg.get("year_low"), 0.0) or None
         else:
             tok = str(getattr(msg, "instrument_token", "") or getattr(msg, "token", "") or "")
             seg = str(getattr(msg, "exchange_segment", "") or getattr(msg, "exchange", "") or "")
@@ -1234,6 +1252,8 @@ class KotakSFeedClient:
                 raw_pct = getattr(msg, "net_chg_percent", None)
             pct = _safe_float(raw_pct) if raw_pct is not None else None
             ts_raw = getattr(msg, "last_update_time", None) or getattr(msg, "last_trade_time", None)
+            high_52w = _safe_float(getattr(msg, "yearly_high", None), 0.0) or None
+            low_52w = _safe_float(getattr(msg, "yearly_low", None), 0.0) or None
 
         if ltp <= 0:
             return None
@@ -1253,6 +1273,8 @@ class KotakSFeedClient:
             volume=vol,
             last_updated_at=now,
             change_pct=pct,
+            high_52w=high_52w,
+            low_52w=low_52w,
         )
         self.provider._cache[sym] = rec
         return rec
@@ -1272,8 +1294,8 @@ class KotakSFeedClient:
         on_tick: Optional[Callable[[MarketDataRecord], Any]] = None,
     ) -> None:
         """Connect to SFeedWebSocket, subscribe to symbols, and enforce bounded reconnection."""
-        tokens = self._build_ws_tokens(symbols)
-        if not tokens:
+        index_tokens, scrip_tokens = self._split_ws_tokens(symbols)
+        if not index_tokens and not scrip_tokens:
             return
         self._running = True
         self._stop_event = asyncio.Event()
@@ -1290,7 +1312,13 @@ class KotakSFeedClient:
                 try:
                     async with ws as stream:
                         self.connected = True
-                        await stream.subscribe_scrips(tokens)
+                        if index_tokens:
+                            if hasattr(stream, "subscribe_index"):
+                                await stream.subscribe_index(index_tokens)
+                            else:
+                                await stream.subscribe_scrips(index_tokens)
+                        if scrip_tokens:
+                            await stream.subscribe_scrips(scrip_tokens)
                         async for msg in stream:
                             if not self._running:
                                 break
