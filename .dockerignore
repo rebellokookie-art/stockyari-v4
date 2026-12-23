@@ -1,0 +1,16 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/.venv
+**/node_modules
+frontend/android
+screenshots
+*.log
+*.apk
+.env
+.env.*
+!.env.example

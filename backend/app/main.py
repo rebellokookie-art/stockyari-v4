@@ -360,6 +360,9 @@ def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
         "bid": q.bid,
         "ask": q.ask,
         "volume": q.volume,
+        "change_pct": round(q.change_pct, 2) if q.change_pct is not None else None,
+        "high_52w": q.high_52w,
+        "low_52w": q.low_52w,
         "exchange_timestamp": q.exchange_timestamp.isoformat(),
         "delay_seconds": round(q.delay_seconds, 2),
     }

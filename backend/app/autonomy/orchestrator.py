@@ -1115,6 +1115,33 @@ class AutonomousOrchestrator:
             })
         strategy_perf.sort(key=lambda x: x["net_pnl"], reverse=True)
 
+        agent_map: Dict[str, Dict[str, Any]] = {}
+        instrument_map: Dict[str, Dict[str, Any]] = {}
+        for t in closed_sorted:
+            npnl = float(t.get("net_pnl") or 0.0)
+            ag_name = str(t.get("agent_name") or (t.get("trade_context") or {}).get("agent_name") or "Strategy Agent")
+            ab = agent_map.setdefault(ag_name, {"agent": ag_name, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            ab["trades"] += 1
+            if npnl > 0:
+                ab["wins"] += 1
+            ab["net_pnl"] = round(ab["net_pnl"] + npnl, 2)
+
+            sym = str(t.get("symbol") or "UNKNOWN").upper()
+            ib = instrument_map.setdefault(sym, {"symbol": sym, "trades": 0, "wins": 0, "net_pnl": 0.0})
+            ib["trades"] += 1
+            if npnl > 0:
+                ib["wins"] += 1
+            ib["net_pnl"] = round(ib["net_pnl"] + npnl, 2)
+
+        agent_perf = [
+            {**ab, "win_rate": round((ab["wins"] / ab["trades"]) * 100.0, 1) if ab["trades"] > 0 else 0.0}
+            for ab in sorted(agent_map.values(), key=lambda x: x["net_pnl"], reverse=True)
+        ]
+        instrument_perf = [
+            {**ib, "win_rate": round((ib["wins"] / ib["trades"]) * 100.0, 1) if ib["trades"] > 0 else 0.0}
+            for ib in sorted(instrument_map.values(), key=lambda x: x["net_pnl"], reverse=True)
+        ]
+
         segment_perf = []
         for seg_b in segment_map.values():
             cnt = seg_b["trades"]
@@ -1135,6 +1162,8 @@ class AutonomousOrchestrator:
             "max_drawdown_pct": round(max_dd_pct, 2),
             "strategy_performance": strategy_perf,
             "segment_performance": segment_perf,
+            "agent_performance": agent_perf,
+            "instrument_performance": instrument_perf,
             "equity_curve": equity_curve[-60:],
         }
 
@@ -1252,6 +1281,7 @@ class AutonomousOrchestrator:
             dom_realized = float(wallet.get("realized_pnl") or 0.0)
             dom_unrealized = float(wallet.get("unrealized_pnl") or 0.0)
             dom_win_rate = float(wallet.get("win_rate") or 0.0)
+            dom_risk_used = round(sum(float(t.get("allocated_risk") or 0.0) for t in dom_open), 2)
 
             decision_logs = list(runtime.get("decision_logs") or [])
             # Agent-specific rejections
@@ -1261,7 +1291,7 @@ class AutonomousOrchestrator:
                 agent_rejects = [
                     {"ts": d.get("ts"), "action": d.get("action"), "symbol": d.get("symbol", ""), "reason": d.get("reason", "")}
                     for d in decision_logs
-                    if "REJECTED" in str(d.get("action", "")) or "BLOCKED" in str(d.get("action", ""))
+                    if "REJECTED" in str(d.get("action", "")) or "BLOCKED" in str(d.get("action", "")) or "LOCKED" in str(d.get("action", ""))
                 ][:5] or rejected_events[:2]
 
             err_logs = [
@@ -1272,29 +1302,43 @@ class AutonomousOrchestrator:
 
             agent_cycles = int(runtime.get("cycles_run") or 0) or cycles_run
             last_analysis = runtime.get("last_cycle_at") or self.last_cycle_at
+            is_options_agent = aid == "options_intelligence"
             if self.control.emergency_pause or not self.control.master_autonomous_mode:
                 status = "PAUSED"
             elif is_open:
                 status = "DEGRADED"
+            elif is_options_agent and (last_analysis or signals):
+                status = "ANALYSIS_ONLY"
             elif last_analysis or signals:
                 status = "ONLINE"
             else:
                 status = "IDLE"
 
+            active_sigs = [s for s in signals if str(s.get("direction", "")).upper() in ("BULLISH", "BEARISH")]
+            last_rej_reason = agent_rejects[0]["reason"] if agent_rejects else (
+                "Options paper execution locked pending leg-level MTM" if is_options_agent else ""
+            )
+
             agents_out.append({
                 "agent_id": aid,
                 "agent_name": agent.agent_name,
+                "enabled": not (self.control.emergency_pause or not self.control.master_autonomous_mode),
+                "execution_mode": "ANALYSIS_ONLY" if is_options_agent else "AUTONOMOUS_PAPER",
                 "strategy_scope": strategy_scopes.get(aid, "Autonomous specialist"),
                 "watchlist": runtime.get("scan_symbols") or [],
                 "status": status,
                 "last_heartbeat": last_analysis or now.isoformat(),
                 "last_analysis_at": last_analysis,
                 "cycles_run": agent_cycles,
+                "signals_generated": len(active_sigs),
+                "trades_taken": len(dom_open) + len(dom_closed),
                 "current_strategy": profile.strategy_scope if profile else strategy_scopes.get(aid, "Autonomous specialist"),
                 "current_market_regime": runtime.get("last_regime") or current_regime,
                 "allocated_capital": float(wallet.get("allocated_capital") or 0.0),
                 "available_capital": float(wallet.get("available_capital") or 0.0),
                 "open_exposure": float(wallet.get("open_exposure") or 0.0),
+                "risk_used": dom_risk_used,
+                "last_rejection_reason": last_rej_reason,
                 "equity": float(wallet.get("equity") or 0.0),
                 "latest_signals": signals[:5],
                 "decision_logs": decision_logs[:8],

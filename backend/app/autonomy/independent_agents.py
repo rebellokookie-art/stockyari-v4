@@ -636,6 +636,8 @@ class IndependentAgentManager:
         # Only symbols that traded in the last few seconds are worth a candle or option-chain request.
         # Those requests take time, so the survivors are priced again right before the decision.
         quotes = failover.get_quotes_batch(scan_symbols)
+        if self.orchestrator.advance_decline_ratio is None and len(quotes) >= 10:
+            self.orchestrator.update_market_breadth(quotes)
         priced_at = clock()
         active = [
             sym
@@ -653,6 +655,16 @@ class IndependentAgentManager:
             )
             signals.append(sig)
             if prop is None or opened_trade is not None:
+                continue
+
+            if agent_id == "options_intelligence" or prop.asset_type == AssetType.OPTIONS:
+                self._record_decision(
+                    runtime,
+                    now.isoformat(),
+                    sym,
+                    "ANALYSIS_ONLY_LOCKED",
+                    "Options analysis active; paper execution locked until leg-level MTM and safe exit valuation are implemented.",
+                )
                 continue
 
             risk_unit = abs(prop.entry_price - prop.stop_loss)

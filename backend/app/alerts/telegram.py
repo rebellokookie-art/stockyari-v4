@@ -191,6 +191,37 @@ class TelegramNotifier:
             )
         return ok
 
+    @staticmethod
+    def _trade_duration(trade: dict) -> str:
+        opened = trade.get("opened_at")
+        closed = trade.get("closed_at")
+        if not opened or not closed:
+            return "N/A"
+        try:
+            from datetime import datetime
+            t0 = datetime.fromisoformat(str(opened))
+            t1 = datetime.fromisoformat(str(closed))
+            secs = max(0, int((t1 - t0).total_seconds()))
+            mins, s = divmod(secs, 60)
+            hrs, m = divmod(mins, 60)
+            if hrs > 0:
+                return f"{hrs}h {m}m"
+            if m > 0:
+                return f"{m}m {s}s"
+            return f"{s}s"
+        except Exception:
+            return "N/A"
+
+    @staticmethod
+    def _return_pct(trade: dict) -> str:
+        entry = float(trade.get("entry_price") or 0.0)
+        exit_px = float(trade.get("exit_price") or 0.0)
+        if entry <= 0 or exit_px <= 0:
+            return "0.00%"
+        side = str(trade.get("side") or "BUY").upper()
+        pct = ((exit_px - entry) / entry) * 100.0 if side == "BUY" else ((entry - exit_px) / entry) * 100.0
+        return f"{pct:+.2f}%"
+
     def format_trade_open_message(self, trade: dict) -> str:
         symbol = str(trade.get("symbol", "")).upper()
         action = str(trade.get("side", "BUY")).upper()
@@ -207,7 +238,13 @@ class TelegramNotifier:
         total_reward = reward_per_unit * qty if qty > 0 else 0.0
         rr_ratio = (reward_per_unit / risk_per_unit) if risk_per_unit > 0 else 0.0
 
-        agent_name = _infer_agent_name(trade.get("strategy_name", ""), trade.get("agent_name"))
+        strategy = str(trade.get("strategy_name") or "N/A")
+        ctx = trade.get("trade_context") if isinstance(trade.get("trade_context"), dict) else {}
+        agent_name = _infer_agent_name(strategy, trade.get("agent_name") or ctx.get("agent_name"))
+        exchange = str(trade.get("exchange") or ctx.get("exchange") or ("BFO" if symbol in ("SENSEX", "BANKEX") else "NSE"))
+        data_source = str(trade.get("data_provider") or trade.get("data_status") or "VERIFIED")
+        trade_id = str(trade.get("order_id") or trade.get("proposal_id") or "N/A")
+        timestamp = str(trade.get("opened_at") or "N/A")
 
         risk_line = f"Risk: {format_inr(risk_per_unit)} {unit_label}"
         reward_line = f"Reward: {format_inr(reward_per_unit)} {unit_label}"
@@ -218,9 +255,15 @@ class TelegramNotifier:
             risk_line += f" (Total: {format_inr(total_risk)})"
 
         lines = [
+            "StockYari V5 — PAPER TRADE",
             "STOCKYARI AI — NEW PAPER TRADE",
             "",
+            f"Agent: {agent_name}",
+            f"Strategy: {strategy}",
+            f"Instrument: {symbol}",
             f"Symbol: {symbol}",
+            f"Exchange: {exchange}",
+            f"Direction: {action}",
             f"Action: {action}",
             f"Entry Price: {format_inr(entry)}",
             f"Stop Loss: {format_inr(sl)}",
@@ -232,9 +275,12 @@ class TelegramNotifier:
         lines.extend([
             risk_line,
             reward_line,
+            f"Potential Reward: {format_inr(total_reward)}",
             f"Risk/Reward: {_format_ratio(rr_ratio)}",
+            f"Data Source: {data_source}",
+            f"Trade ID: {trade_id}",
+            f"Timestamp: {timestamp}",
             "",
-            f"Agent: {agent_name}",
             "Status: PAPER TRADE EXECUTED",
         ])
         return "\n".join(lines)
@@ -254,16 +300,36 @@ class TelegramNotifier:
             symbol=str(trade.get("symbol", "")).upper(),
         )
 
+    def _format_exit_details(self, trade: dict, status: str) -> str:
+        raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "N/A")
+        sym = str(trade.get("symbol", "")).upper()
+        ctx = trade.get("trade_context") if isinstance(trade.get("trade_context"), dict) else {}
+        agent_name = _infer_agent_name(str(trade.get("strategy_name") or ""), trade.get("agent_name") or ctx.get("agent_name"))
+        entry = float(trade.get("entry_price") or 0.0)
+        exit_px = float(trade.get("exit_price") or 0.0)
+        net_pnl = float(trade.get("net_pnl") or 0.0)
+        return (
+            f"Agent: {agent_name}\n"
+            f"Instrument: {sym}\n"
+            f"Symbol: {sym} ({trade.get('side')}) | Qty: {trade.get('quantity')}\n"
+            f"Entry Price: {format_inr(entry)}\n"
+            f"Exit Price: {format_inr(exit_px)}\n"
+            f"Entry: {format_inr(entry)} -> Exit: {format_inr(exit_px)}\n"
+            f"Exit Reason: {status}\n"
+            f"Realized P&L: {format_inr(net_pnl)} (Charges: {format_inr(float(trade.get('charges') or 0))})\n"
+            f"Net P&L: {format_inr(net_pnl)}\n"
+            f"Percentage Return: {self._return_pct(trade)}\n"
+            f"Trade Duration: {self._trade_duration(trade)}\n"
+            f"Trade ID: {raw_id}"
+        )
+
     def send_stop_loss_hit(self, trade: dict) -> bool:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
             "STOCKYARI AI — STOP LOSS HIT\n\n"
-            f"Symbol: {sym} ({trade.get('side')})\n"
-            f"Qty: {trade.get('quantity')}\n"
-            f"Entry: {format_inr(float(trade.get('entry_price') or 0))} -> Exit: {format_inr(float(trade.get('exit_price') or 0))}\n"
-            f"Net P&L: {format_inr(float(trade.get('net_pnl') or 0))} (Charges: {format_inr(float(trade.get('charges') or 0))})\n"
-            "Status: CLOSED (STOP_LOSS_HIT)"
+            + self._format_exit_details(trade, "STOP_LOSS_HIT")
+            + "\nStatus: CLOSED (STOP_LOSS_HIT)"
         )
         return self.send_safe(msg, dedup_key=f"SL_HIT:{raw_id}" if raw_id else "", event_type="STOP_LOSS_HIT", symbol=sym)
 
@@ -272,11 +338,8 @@ class TelegramNotifier:
         sym = str(trade.get("symbol", "")).upper()
         msg = (
             "STOCKYARI AI — TARGET HIT\n\n"
-            f"Symbol: {sym} ({trade.get('side')})\n"
-            f"Qty: {trade.get('quantity')}\n"
-            f"Entry: {format_inr(float(trade.get('entry_price') or 0))} -> Exit: {format_inr(float(trade.get('exit_price') or 0))}\n"
-            f"Net P&L: {format_inr(float(trade.get('net_pnl') or 0))} (Charges: {format_inr(float(trade.get('charges') or 0))})\n"
-            "Status: CLOSED (TARGET_HIT)"
+            + self._format_exit_details(trade, "TARGET_HIT")
+            + "\nStatus: CLOSED (TARGET_HIT)"
         )
         return self.send_safe(msg, dedup_key=f"TARGET_HIT:{raw_id}" if raw_id else "", event_type="TARGET_HIT", symbol=sym)
 
@@ -337,12 +400,8 @@ class TelegramNotifier:
         sym = str(trade.get("symbol", "")).upper()
         msg = (
             f"STOCKYARI AI — PAPER TRADE CLOSED ({status})\n\n"
-            f"Symbol: {sym} | Qty: {trade.get('quantity')}\n"
-            f"Entry: {format_inr(float(trade.get('entry_price') or 0))} -> "
-            f"Exit: {format_inr(float(trade.get('exit_price') or 0))}\n"
-            f"Gross P&L: {format_inr(float(trade.get('gross_pnl') or 0))} | "
-            f"Charges: {format_inr(float(trade.get('charges') or 0))}\n"
-            f"Net P&L: {format_inr(float(trade.get('net_pnl') or 0))}"
+            + self._format_exit_details(trade, status)
+            + f"\nGross P&L: {format_inr(float(trade.get('gross_pnl') or 0))}"
         )
         return self.send_safe(msg, dedup_key=f"CLOSE:{raw_id}:{status}" if raw_id else "", event_type="TRADE_CLOSE", symbol=sym)
 

@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from "react";
-import { Candle } from "../types";
+import { Candle, TradeRecord } from "../types";
 
 interface Props {
   candles: Candle[];
   symbol: string;
   interval: string;
   indicators?: Record<string, number>;
+  trades?: TradeRecord[];
   onIntervalChange?: (iv: string) => void;
 }
 
@@ -31,18 +32,48 @@ function calcVwapSeries(candles: Candle[]): number[] {
   });
 }
 
+function calcBollingerSeries(closes: number[], period = 20, mult = 2): { upper: number[]; lower: number[]; mid: number[] } {
+  const upper: number[] = [];
+  const lower: number[] = [];
+  const mid: number[] = [];
+  for (let i = 0; i < closes.length; i++) {
+    const start = Math.max(0, i - period + 1);
+    const win = closes.slice(start, i + 1);
+    const mean = win.reduce((a, b) => a + b, 0) / win.length;
+    const variance = win.reduce((a, b) => a + (b - mean) ** 2, 0) / win.length;
+    const std = Math.sqrt(variance);
+    mid.push(mean);
+    upper.push(mean + mult * std);
+    lower.push(mean - mult * std);
+  }
+  return { upper, lower, mid };
+}
+
+function calcRsiSeries(closes: number[], period = 14): number[] {
+  if (closes.length < 2) return closes.map(() => 50);
+  const out: number[] = [];
+  for (let i = 0; i < closes.length; i++) {
+    if (i < period) {
+      out.push(50);
+      continue;
+    }
+    let gains = 0;
+    let losses = 0;
+    for (let j = i - period + 1; j <= i; j++) {
+      const diff = closes[j] - closes[j - 1];
+      if (diff >= 0) gains += diff;
+      else losses -= diff;
+    }
+    if (losses === 0) out.push(100);
+    else out.push(100 - 100 / (1 + gains / losses));
+  }
+  return out;
+}
+
 function calcRsi(closes: number[], period = 14): number | null {
   if (closes.length < period + 1) return null;
-  let gains = 0;
-  let losses = 0;
-  for (let i = closes.length - period; i < closes.length; i++) {
-    const diff = closes[i] - closes[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
-  }
-  if (losses === 0) return 100;
-  const rs = gains / losses;
-  return Math.round((100 - 100 / (1 + rs)) * 10) / 10;
+  const s = calcRsiSeries(closes, period);
+  return Math.round(s[s.length - 1] * 10) / 10;
 }
 
 function calcAtr(candles: Candle[], period = 14): number | null {
@@ -57,10 +88,12 @@ function calcAtr(candles: Candle[], period = 14): number | null {
   return Math.round((sum / period) * 100) / 100;
 }
 
-export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, indicators, onIntervalChange }) => {
+export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, indicators, trades = [], onIntervalChange }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [showEma, setShowEma] = useState(true);
   const [showVwap, setShowVwap] = useState(true);
+  const [showBB, setShowBB] = useState(false);
+  const [showOsc, setShowOsc] = useState(false);
   const [showSR, setShowSR] = useState(true);
 
   const slice = useMemo(() => candles.slice(-50), [candles]);
@@ -69,31 +102,47 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
   const fullEma21 = useMemo(() => calcEmaSeries(closes, 21), [closes]);
   const fullEma12 = useMemo(() => calcEmaSeries(closes, 12), [closes]);
   const fullEma26 = useMemo(() => calcEmaSeries(closes, 26), [closes]);
+  const fullBB = useMemo(() => calcBollingerSeries(closes, 20, 2), [closes]);
+  const fullRsi = useMemo(() => calcRsiSeries(closes, 14), [closes]);
+  const fullMacd = useMemo(() => fullEma12.map((v, i) => v - (fullEma26[i] ?? v)), [fullEma12, fullEma26]);
+  const fullMacdSig = useMemo(() => calcEmaSeries(fullMacd, 9), [fullMacd]);
+
   const ema9 = useMemo(() => fullEma9.slice(-slice.length), [fullEma9, slice.length]);
   const ema21 = useMemo(() => fullEma21.slice(-slice.length), [fullEma21, slice.length]);
+  const bbUpper = useMemo(() => fullBB.upper.slice(-slice.length), [fullBB.upper, slice.length]);
+  const bbLower = useMemo(() => fullBB.lower.slice(-slice.length), [fullBB.lower, slice.length]);
+  const rsiSlice = useMemo(() => fullRsi.slice(-slice.length), [fullRsi, slice.length]);
+  const macdSlice = useMemo(() => fullMacd.slice(-slice.length), [fullMacd, slice.length]);
+  const macdSigSlice = useMemo(() => fullMacdSig.slice(-slice.length), [fullMacdSig, slice.length]);
   const vwapSeries = useMemo(() => calcVwapSeries(slice), [slice]);
 
   const rsiVal = indicators?.rsi_14 ?? calcRsi(closes);
   const atrVal = indicators?.atr_14 ?? calcAtr(candles);
   const macdVal =
     indicators?.macd ??
-    (fullEma12.length && fullEma26.length
-      ? Math.round((fullEma12[fullEma12.length - 1] - fullEma26[fullEma26.length - 1]) * 100) / 100
-      : null);
+    (fullMacd.length ? Math.round(fullMacd[fullMacd.length - 1] * 100) / 100 : null);
   const vwapLatest = indicators?.vwap ?? (vwapSeries.length ? Math.round(vwapSeries[vwapSeries.length - 1] * 100) / 100 : null);
 
   if (!slice.length) {
     return <div className="kpi-label">No candle data available for {symbol}.</div>;
   }
 
+  const symbolTrades = trades.filter((t) => t.symbol.toUpperCase() === symbol.toUpperCase());
+  const activeTrade = symbolTrades.find((t) => t.status === "OPEN") || symbolTrades[0];
+
   const w = 640;
   const priceH = 175;
-  const volH = 42;
-  const h = priceH + volH + 14;
+  const volH = 40;
+  const oscH = showOsc ? 56 : 0;
+  const h = priceH + volH + oscH + 14;
   const padX = 8;
 
   const highs = slice.map((c) => c.high);
   const lows = slice.map((c) => c.low);
+  if (showBB && bbUpper.length) {
+    highs.push(...bbUpper);
+    lows.push(...bbLower);
+  }
   const maxP = Math.max(...highs);
   const minP = Math.min(...lows);
   const rangeP = maxP - minP || 1;
@@ -118,10 +167,15 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
   const stepX = (w - padX * 2) / Math.max(1, slice.length);
   const barW = Math.max(3, Math.min(10, stepX * 0.65));
   const yForPrice = (p: number) => 12 + ((maxP - p) / rangeP) * (priceH - 20);
-  const linePoints = (series: number[]) =>
+  const linePoints = (series: number[], yFn: (v: number) => number = yForPrice) =>
     series
-      .map((val, i) => `${(padX + i * stepX + stepX / 2).toFixed(1)},${yForPrice(val).toFixed(1)}`)
+      .map((val, i) => `${(padX + i * stepX + stepX / 2).toFixed(1)},${yFn(val).toFixed(1)}`)
       .join(" ");
+
+  const oscTop = priceH + volH + 8;
+  const yForRsi = (r: number) => oscTop + ((100 - Math.max(0, Math.min(100, r))) / 100) * (oscH - 8);
+  const macdMaxAbs = Math.max(0.01, ...macdSlice.map((v) => Math.abs(v)), ...macdSigSlice.map((v) => Math.abs(v)));
+  const yForMacd = (m: number) => oscTop + ((macdMaxAbs - m) / (2 * macdMaxAbs)) * (oscH - 8);
 
   const activeCandle = hoverIdx !== null && slice[hoverIdx] ? slice[hoverIdx] : slice[slice.length - 1];
   const firstClose = slice[0].close;
@@ -149,24 +203,11 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
                 {iv}
               </button>
             ))}
-          <button
-            className={`btn btn-sm ${showEma ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => setShowEma((v) => !v)}
-          >
-            EMA
-          </button>
-          <button
-            className={`btn btn-sm ${showVwap ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => setShowVwap((v) => !v)}
-          >
-            VWAP
-          </button>
-          <button
-            className={`btn btn-sm ${showSR ? "btn-primary" : "btn-secondary"}`}
-            onClick={() => setShowSR((v) => !v)}
-          >
-            S/R
-          </button>
+          <button className={`btn btn-sm ${showEma ? "btn-primary" : "btn-secondary"}`} onClick={() => setShowEma((v) => !v)}>EMA</button>
+          <button className={`btn btn-sm ${showVwap ? "btn-primary" : "btn-secondary"}`} onClick={() => setShowVwap((v) => !v)}>VWAP</button>
+          <button className={`btn btn-sm ${showBB ? "btn-primary" : "btn-secondary"}`} onClick={() => setShowBB((v) => !v)}>BB</button>
+          <button className={`btn btn-sm ${showOsc ? "btn-primary" : "btn-secondary"}`} onClick={() => setShowOsc((v) => !v)}>RSI/MACD</button>
+          <button className={`btn btn-sm ${showSR ? "btn-primary" : "btn-secondary"}`} onClick={() => setShowSR((v) => !v)}>S/R</button>
         </div>
       </div>
 
@@ -192,7 +233,7 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
         viewBox={`0 0 ${w} ${h}`}
         style={{
           width: "100%",
-          height: 225,
+          height: showOsc ? 280 : 225,
           background: "var(--chart-bg)",
           borderRadius: 10,
           border: "1px solid var(--border)",
@@ -218,6 +259,34 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
           </>
         )}
 
+        {activeTrade && activeTrade.entry_price >= minP * 0.85 && activeTrade.entry_price <= maxP * 1.15 && (
+          <>
+            <line x1={padX} y1={yForPrice(activeTrade.entry_price)} x2={w - padX} y2={yForPrice(activeTrade.entry_price)} stroke="var(--blue)" strokeWidth={1.1} strokeDasharray="5 2" />
+            <text x={padX + 4} y={Math.max(11, yForPrice(activeTrade.entry_price) - 3)} fontSize="9" fill="var(--blue)">
+              {activeTrade.side} ₹{activeTrade.entry_price.toFixed(1)}
+            </text>
+            {activeTrade.stop_loss > 0 && (
+              <>
+                <line x1={padX} y1={yForPrice(activeTrade.stop_loss)} x2={w - padX} y2={yForPrice(activeTrade.stop_loss)} stroke="var(--red)" strokeWidth={1} strokeDasharray="2 2" />
+                <text x={padX + 4} y={Math.min(priceH - 2, yForPrice(activeTrade.stop_loss) + 9)} fontSize="9" fill="var(--red)">
+                  SL ₹{activeTrade.stop_loss.toFixed(1)}
+                </text>
+              </>
+            )}
+            {activeTrade.target_price > 0 && (
+              <>
+                <line x1={padX} y1={yForPrice(activeTrade.target_price)} x2={w - padX} y2={yForPrice(activeTrade.target_price)} stroke="var(--green)" strokeWidth={1} strokeDasharray="2 2" />
+                <text x={padX + 4} y={Math.max(11, yForPrice(activeTrade.target_price) - 3)} fontSize="9" fill="var(--green)">
+                  TGT ₹{activeTrade.target_price.toFixed(1)}
+                </text>
+              </>
+            )}
+            {activeTrade.exit_price && activeTrade.exit_price > 0 && (
+              <circle cx={w - padX - stepX / 2} cy={yForPrice(activeTrade.exit_price)} r={3.5} fill="var(--amber)" />
+            )}
+          </>
+        )}
+
         {slice.map((c, i) => {
           const cx = padX + i * stepX + stepX / 2;
           const isUp = c.close >= c.open;
@@ -230,7 +299,7 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
           const bodyH = Math.max(1.5, Math.abs(yC - yO));
 
           const vh = Math.max(2, ((c.volume || 0) / maxV) * (volH - 6));
-          const vy = h - vh - 4;
+          const vy = priceH + volH - vh;
 
           return (
             <g key={i} onMouseEnter={() => setHoverIdx(i)} onClick={() => setHoverIdx(i)}>
@@ -241,6 +310,13 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
             </g>
           );
         })}
+
+        {showBB && slice.length >= 2 && (
+          <>
+            <polyline fill="none" stroke="rgba(148,163,184,0.65)" strokeWidth={1} strokeDasharray="3 3" points={linePoints(bbUpper)} />
+            <polyline fill="none" stroke="rgba(148,163,184,0.65)" strokeWidth={1} strokeDasharray="3 3" points={linePoints(bbLower)} />
+          </>
+        )}
 
         {showEma && slice.length >= 2 && (
           <>
@@ -264,6 +340,19 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
             );
           })}
 
+        {showOsc && slice.length >= 2 && (
+          <>
+            <line x1={0} y1={oscTop - 4} x2={w} y2={oscTop - 4} stroke="var(--border)" strokeWidth={1} />
+            <line x1={padX} y1={yForRsi(70)} x2={w - padX} y2={yForRsi(70)} stroke="var(--red)" strokeDasharray="2 3" strokeWidth={0.7} opacity={0.5} />
+            <line x1={padX} y1={yForRsi(30)} x2={w - padX} y2={yForRsi(30)} stroke="var(--green)" strokeDasharray="2 3" strokeWidth={0.7} opacity={0.5} />
+            <polyline fill="none" stroke="#38bdf8" strokeWidth={1.3} points={linePoints(rsiSlice, yForRsi)} />
+            <polyline fill="none" stroke="#10b981" strokeWidth={1.1} opacity={0.85} points={linePoints(macdSlice, yForMacd)} />
+            <polyline fill="none" stroke="#f59e0b" strokeWidth={1} opacity={0.75} strokeDasharray="2 2" points={linePoints(macdSigSlice, yForMacd)} />
+            <text x={padX + 4} y={oscTop + 8} fontSize="8" fill="#38bdf8">RSI(14)</text>
+            <text x={padX + 48} y={oscTop + 8} fontSize="8" fill="#10b981">MACD</text>
+          </>
+        )}
+
         {hoverIdx !== null && slice[hoverIdx] && (
           <line
             x1={padX + hoverIdx * stepX + stepX / 2}
@@ -281,6 +370,7 @@ export const CandlestickChart: React.FC<Props> = ({ candles, symbol, interval, i
         <span style={{ color: "#3b82f6" }}>EMA9: ₹{ema9[ema9.length - 1]?.toFixed(1)}</span>
         <span style={{ color: "#f59e0b" }}>EMA21: ₹{ema21[ema21.length - 1]?.toFixed(1)}</span>
         <span style={{ color: "#a855f7" }}>VWAP: {vwapLatest != null ? `₹${vwapLatest}` : "--"}</span>
+        {showBB && <span>BB(20,2): ₹{bbLower[bbLower.length - 1]?.toFixed(1)}–₹{bbUpper[bbUpper.length - 1]?.toFixed(1)}</span>}
         <span>RSI(14): {rsiVal != null ? rsiVal : "--"}</span>
         <span>MACD: {macdVal != null ? macdVal : "--"}</span>
         <span>ATR(14): {atrVal != null ? `₹${atrVal}` : "--"}</span>
