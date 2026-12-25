@@ -42,7 +42,8 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           packages: "platform-tools platforms;android-36 build-tools;36.0.0"
-          log-accepted-licences: true
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: true
 
       - name: Build web app and sync Capacitor
         working-directory: caia-studio
@@ -55,8 +56,27 @@ jobs:
       - name: Build debug APK
         working-directory: caia-studio/android
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon 2>&1 | tee gradle-build.log
+
+      - name: Explain a Gradle failure
+        if: failure()
+        working-directory: caia-studio/android
+        run: |
+          grep -A6 -E "What went wrong|FAILURE:|Execution failed|error:|Could not|Failed to|Exception|BUILD FAILED" gradle-build.log 2>/dev/null | head -120 | while IFS= read -r line; do
+            clean=$(printf '%s' "$line" | tr '\n' ' ' | cut -c1-500)
+            if [ -n "$clean" ]; then echo "::error title=Gradle::$clean"; fi
+          done
+
+      - name: Upload Gradle log on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: CAIA-Studio-gradle-log
+          path: caia-studio/android/gradle-build.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Verify APK contents and identity
         run: |
