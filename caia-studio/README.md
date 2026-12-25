@@ -10,6 +10,17 @@ npm install
 npm run dev   # http://localhost:5173
 ```
 
+## Android APK
+
+The app includes a Capacitor Android wrapper (`android/`, package `com.caia.studio`). On a machine with JDK 21 and Android SDK 36 installed:
+
+```bash
+npm run android:apk
+# Output: android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+The GitHub workflow **CAIA Studio Android APK** also builds and verifies the same debug APK and uploads it as the `CAIA-Studio-debug-apk` artifact. This is a sideloadable test build, not a Play Store release build.
+
 ## Official 2027 exam windows
 
 CAIA Level I is **not** offered in April. The official 2027 Level I windows are:

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">CAIA Studio</string>
+    <string name="title_activity_main">CAIA Studio</string>
+    <string name="package_name">com.caia.studio</string>
+    <string name="custom_url_scheme">com.caia.studio</string>
+</resources>
