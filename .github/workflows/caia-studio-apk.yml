@@ -21,6 +21,8 @@ jobs:
     name: Build and verify debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
@@ -97,3 +99,15 @@ jobs:
           path: CAIA-Studio.apk
           if-no-files-found: error
           retention-days: 90
+
+      - name: Publish APK to GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: caia-studio-latest
+          name: CAIA Studio Android APK (Latest)
+          body: |
+            Sideloadable debug/test APK for CAIA Studio 1.0.0.
+            Package: com.caia.studio
+            Enable installation from unknown sources / browser files if Android asks.
+          files: CAIA-Studio.apk
+          prerelease: false
