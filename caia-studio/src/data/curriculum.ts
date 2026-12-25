@@ -1,9 +1,11 @@
 import type { Chapter } from '../types'
 
 // ============================================================================
-// CAIA Level 1 Curriculum — 7 topics, broken into lectures with key terms,
-// formulas and a chapter-end quiz. Content is educational and exam-aligned.
-// Weights are approximate shares of a 300-hour plan and are adjustable.
+// CAIA Level 1 Curriculum (2027) — six study chapters covering the seven
+// official topic areas (Private Equity and Private Debt are combined here),
+// broken into lectures with key terms, formulas, and chapter-end quizzes.
+// Weights are normalized study-hour shares based on the official 2027
+// topic-weight ranges and sum to 100.
 // ============================================================================
 
 export const CURRICULUM: Chapter[] = [
@@ -15,7 +17,7 @@ export const CURRICULUM: Chapter[] = [
     index: 1,
     title: 'Introduction to Alternative Investments',
     subtitle: 'Foundations: what alts are, the environment, and the math you need',
-    weight: 12,
+    weight: 24,
     accent: '#6366f1',
     lectures: [
       {
@@ -208,7 +210,7 @@ export const CURRICULUM: Chapter[] = [
     index: 2,
     title: 'Real Assets',
     subtitle: 'Real estate, infrastructure, commodities, natural resources, and tangibles',
-    weight: 18,
+    weight: 19,
     accent: '#10b981',
     lectures: [
       {
@@ -493,8 +495,8 @@ export const CURRICULUM: Chapter[] = [
     id: 'pepd',
     index: 4,
     title: 'Private Equity & Private Debt',
-    subtitle: 'Venture, growth, buyout, private credit, and structuring',
-    weight: 18,
+    subtitle: 'Two official topic areas combined: venture, growth, buyout, private credit, and structuring',
+    weight: 24,
     accent: '#ec4899',
     lectures: [
       {
@@ -670,7 +672,7 @@ export const CURRICULUM: Chapter[] = [
     index: 5,
     title: 'Digital Assets',
     subtitle: 'Distributed ledger technology and allocating to cryptocurrencies',
-    weight: 10,
+    weight: 6,
     accent: '#06b6d4',
     lectures: [
       {
@@ -728,78 +730,14 @@ export const CURRICULUM: Chapter[] = [
   },
 
   // --------------------------------------------------------------------------
-  // CHAPTER 6 — FUNDS OF FUNDS
-  // --------------------------------------------------------------------------
-  {
-    id: 'fof',
-    index: 6,
-    title: 'Funds of Funds',
-    subtitle: 'Multi-manager investing, access, diversification, and fee layers',
-    weight: 8,
-    accent: '#8b5cf6',
-    lectures: [
-      {
-        id: 'l1',
-        title: 'Funds of Funds',
-        summary: 'How FoFs provide access, diversification, and due diligence.',
-        estMinutes: 35,
-        content: [
-          'A **fund of funds (FoF)** invests in a portfolio of underlying funds (typically hedge funds or private funds) rather than directly in securities. It exists to provide **access** (to managers with high minimums), **diversification** across strategies/managers, and **professional due diligence**.',
-          'Benefits: **dilution of idiosyncratic manager risk**, **scale/negotiating power**, **operational due diligence**, and **liquidity layering**. For smaller investors, a FoF is often the only practical way into top private/hedge strategies.',
-          'The cost is **additional fees** (a second "2 and 20" layer → "fees on fees") and potential **style drift / overlap (crowding)** among managers. **Transparency** is lower (the FoF knows positions, not the end investor). Net-of-fee returns must clear both layers to beat direct investing.',
-        ],
-        keyTerms: [
-          { term: 'Fund of funds (FoF)', definition: 'A fund that invests in a portfolio of other (often hedge/private) funds.' },
-          { term: 'Fees on fees', definition: 'Paying the FoF’s fee on top of the underlying funds’ fees, compounding costs.' },
-          { term: 'Operational due diligence', definition: 'Review of a manager’s custody, admin, audit, and controls — not just strategy.' },
-          { term: 'Liquidity layering', definition: 'Structuring exposures so the aggregate portfolio meets an investor’s liquidity needs.' },
-        ],
-        examTips: [
-          'FoF = access + diversification + DD, at the cost of an extra fee layer.',
-          'Net returns must beat direct investing after BOTH fee layers.',
-        ],
-      },
-      {
-        id: 'l2',
-        title: 'Selecting and Monitoring Managers',
-        summary: 'Due diligence, monitoring, and the LP’s role.',
-        estMinutes: 30,
-        content: [
-          'Manager selection combines **investment due diligence** (strategy, edge,capacity, track record) and **operational due diligence** (people, process, custody, technology, valuation, compliance). **Capacity** matters: a strategy that takes too much capital loses its edge.',
-          'Ongoing **monitoring** tracks performance attribution, risk exposures, liquidity, and **drawdowns** versus mandate. LPs should understand the **limited partnership agreement (LPA)** terms: fees, gates, side pockets, and reporting.',
-          'For the exam, the key trade-off is **access/cost/transparency**: FoFs and managed accounts improve access and oversight but add fees and may reduce transparency to the underlying positions.',
-        ],
-        keyTerms: [
-          { term: 'Capacity', definition: 'The amount of capital a strategy can absorb before its edge degrades.' },
-          { term: 'Side pocket', definition: 'A segregated account for illiquid/hard-to-value holdings, separate from the main fund.' },
-          { term: 'Limited Partnership Agreement (LPA)', definition: 'The governing contract setting fees, terms, and LP/GP rights.' },
-          { term: 'Managed account', definition: 'An investor-controlled account holding the strategy’s positions directly, boosting transparency.' },
-        ],
-        examTips: [
-          'Both investment AND operational DD matter; capacity limits a strategy’s scalability.',
-          'Managed accounts increase transparency vs commingled FoF structures.',
-        ],
-      },
-    ],
-    quiz: [
-      { id: 'q1', question: 'A primary benefit of a fund of funds is:', options: ['Eliminating all fees', 'Access to managers with high minimums and diversification', 'Guaranteed outperformance', 'Full transparency to underlying positions'], correct: 1, explanation: 'FoFs mainly provide access, diversification, and professional due diligence for investors who couldn’t otherwise invest.' },
-      { id: 'q2', question: 'The main drawback of a FoF is:', options: ['No diversification', 'An additional fee layer ("fees on fees")', 'Too much transparency', 'Zero due diligence'], correct: 1, explanation: 'FoFs charge their own fee on top of underlying fund fees, compounding costs.' },
-      { id: 'q3', question: '"Capacity" of a strategy refers to:', options: ['Its historical return', 'How much capital it can absorb before its edge degrades', 'Its liquidity', 'Its fee level'], correct: 1, explanation: 'Capacity is the capital a strategy can take before crowding/illiquidity erodes its advantage.' },
-      { id: 'q4', question: 'A side pocket is used to:', options: ['Hide fees', 'Segregate illiquid/hard-to-value holdings', 'Increase leverage', 'Avoid taxes'], correct: 1, explanation: 'Side pockets separate illiquid or hard-to-value assets from the main fund NAV.' },
-      { id: 'q5', question: 'A managed account improves:', options: ['Capacity', 'Transparency (investor controls the positions)', 'Guaranteed returns', 'Regulatory immunity'], correct: 1, explanation: 'In a managed account the investor holds positions directly, increasing transparency vs a commingled fund.' },
-      { id: 'q6', question: 'Operational due diligence focuses on:', options: ['Only past returns', 'Custody, admin, audit, controls, and valuation', 'Marketing materials', 'The fund’s logo'], correct: 1, explanation: 'Operational DD reviews people, process, custody, technology, valuation, and compliance — not just performance.' },
-    ],
-  },
-
-  // --------------------------------------------------------------------------
-  // CHAPTER 7 — ETHICS & PROFESSIONAL STANDARDS
+  // CHAPTER 6 — ETHICS & PROFESSIONAL STANDARDS
   // --------------------------------------------------------------------------
   {
     id: 'ethics',
-    index: 7,
+    index: 6,
     title: 'Ethics & Professional Standards',
     subtitle: 'CAIA Ethical Principles, professionalism, and fiduciary duties',
-    weight: 16,
+    weight: 9,
     accent: '#ef4444',
     lectures: [
       {
@@ -858,4 +796,30 @@ export const CURRICULUM: Chapter[] = [
   },
 ]
 
-export const DEFAULT_EXAM_DATE = '2027-04-15' // mid-April target
+// CAIA does not offer a Level I sitting in April. The official 2027 Level I
+// windows are 1–12 March 2027 and 30 August–10 September 2027. The planner
+// uses the first day of the selected window as the conservative study-
+// completion target; candidates then book an available appointment in-window.
+export const DEFAULT_EXAM_DATE = '2027-03-01'
+
+export interface OfficialExamWindow {
+  label: string
+  start: string
+  end: string
+  registrationClose: string
+}
+
+export const OFFICIAL_EXAM_WINDOWS: OfficialExamWindow[] = [
+  {
+    label: 'March 2027 Level I window',
+    start: '2027-03-01',
+    end: '2027-03-12',
+    registrationClose: '2027-02-01',
+  },
+  {
+    label: 'August–September 2027 Level I window',
+    start: '2027-08-30',
+    end: '2027-09-10',
+    registrationClose: '2027-08-02',
+  },
+]

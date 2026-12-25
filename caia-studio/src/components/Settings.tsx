@@ -1,6 +1,7 @@
 import React, { useState } from 'react'
 import { useStore } from '../state/store'
 import { IconTrash, IconCheck } from './Icons'
+import { OFFICIAL_EXAM_WINDOWS } from '../data/curriculum'
 
 export function Settings() {
   const { state, updateSettings, resetAll } = useStore()
@@ -29,7 +30,7 @@ export function Settings() {
             <input value={s.examName} onChange={(e) => set('examName', e.target.value)} />
           </label>
           <label>
-            <span>Exam date</span>
+            <span>Study-completion target (first day of exam window)</span>
             <input type="date" value={s.examDate} onChange={(e) => set('examDate', e.target.value)} />
           </label>
           <label>
@@ -41,7 +42,19 @@ export function Settings() {
             <input type="number" min={0} step={0.5} value={s.dailyStudyHours} onChange={(e) => set('dailyStudyHours', +e.target.value)} />
           </label>
         </div>
-        <p className="hint">The planner splits your {s.totalHours}h budget across chapters by exam weight and tells you the daily hours needed to finish by {s.examDate}.</p>
+        <div className="window-presets">
+          <span>Official 2027 Level I windows:</span>
+          {OFFICIAL_EXAM_WINDOWS.map((window) => (
+            <button
+              key={window.start}
+              className={`btn-ghost window-preset ${s.examDate === window.start ? 'active-preset' : ''}`}
+              onClick={() => set('examDate', window.start)}
+            >
+              {window.label} · {window.start} to {window.end}
+            </button>
+          ))}
+        </div>
+        <p className="hint">CAIA does not offer a Level I exam in April. The planner splits your {s.totalHours}h budget across chapters by exam weight and calculates the daily hours needed to finish by {s.examDate}. March 2027 registration closes on 1 February 2027.</p>
       </section>
 
       <section className="panel">

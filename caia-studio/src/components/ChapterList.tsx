@@ -10,7 +10,7 @@ export function ChapterList({ onOpenLecture, onOpenQuiz }: { onOpenLecture: (c: 
     <div className="chapterlist">
       <div className="cl-head">
         <h1>Curriculum</h1>
-        <p>7 topics · {CURRICULUM.reduce((s, c) => s + c.lectures.length, 0)} lectures · zero-to-exam path</p>
+        <p>{CURRICULUM.length} chapters covering 7 official 2027 topic areas · {CURRICULUM.reduce((s, c) => s + c.lectures.length, 0)} lectures · zero-to-exam path</p>
       </div>
       {CURRICULUM.map((chapter) => {
         const total = chapter.lectures.length

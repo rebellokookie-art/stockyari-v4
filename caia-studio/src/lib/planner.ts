@@ -1,5 +1,5 @@
 import type { AppState, Chapter, QuizAttempt } from '../types'
-import { CURRICULUM } from '../data/curriculum'
+import { CURRICULUM, OFFICIAL_EXAM_WINDOWS } from '../data/curriculum'
 
 export interface ChapterPlan {
   chapter: Chapter
@@ -115,13 +115,26 @@ export function computePlan(state: AppState): Plan {
 
   // Notifications
   const notifications: Notification[] = []
+  const officialWindow = OFFICIAL_EXAM_WINDOWS.find(
+    (window) => examDate >= window.start && examDate <= window.end,
+  )
   if (daysRemaining === 0) {
-    notifications.push({ id: 'exam', level: 'warn', text: `Exam day (${examDate}) is here — you've got this!` })
+    notifications.push({ id: 'exam', level: 'warn', text: `Your study target date (${examDate}) is here — you've got this!` })
   } else {
     notifications.push({
       id: 'countdown',
       level: daysRemaining <= 45 ? 'warn' : 'info',
-      text: `${daysRemaining} days until ${state.settings.examName} (${examDate}).`,
+      text: officialWindow
+        ? `${daysRemaining} days until the ${officialWindow.label} opens (${officialWindow.start}–${officialWindow.end}).`
+        : `${daysRemaining} days until ${state.settings.examName} (${examDate}).`,
+    })
+  }
+
+  if (officialWindow && todayISO <= officialWindow.registrationClose) {
+    notifications.push({
+      id: `registration-${officialWindow.start}`,
+      level: 'warn',
+      text: `Registration for the ${officialWindow.label} closes on ${officialWindow.registrationClose}.`,
     })
   }
 

@@ -11,7 +11,7 @@ export function Dashboard({ onNav, onOpenChapter }: { onNav: (v: string) => void
     <div className="dashboard">
       <div className="hero">
         <div className="hero-main">
-          <div className="hero-kicker">{plan.examName} · target {plan.examDate}</div>
+          <div className="hero-kicker">{plan.examName} · study-completion target {plan.examDate}</div>
           <h1>Your 300-hour mission to {plan.examName}</h1>
           <p className="hero-sub">
             You have <strong>{plan.daysRemaining} days</strong> and <strong>{plan.hoursRemaining.toFixed(0)} study hours</strong> left in your {plan.totalBudgetHours}-hour budget.

@@ -277,6 +277,9 @@ button.side-head{margin-bottom:0;width:100%;text-align:left}
 .form-grid label>span{font-size:13px;font-weight:700;color:var(--muted)}
 .form-grid input{background:#0a1222;border:1.5px solid var(--line2);border-radius:11px;padding:11px 13px;font-size:14.5px;width:100%}
 .form-grid input:focus{border-color:var(--blue);outline:none}
+.window-presets{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:16px;color:var(--muted);font-size:13px;font-weight:700}
+.window-preset{font-size:12.5px;padding:8px 12px}
+.window-preset.active-preset{color:#fff;border-color:var(--blue);background:rgba(56,189,248,.14)}
 .hint{color:var(--muted2);font-size:13px;line-height:1.6;margin-top:14px}
 .toggle-row{display:flex;justify-content:space-between;align-items:center;gap:18px;padding-bottom:18px;margin-bottom:18px;border-bottom:1px solid var(--line)}
 .toggle-row p{color:var(--muted);font-size:13px;margin-top:3px;line-height:1.5;max-width:520px}

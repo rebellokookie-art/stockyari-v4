@@ -3,6 +3,9 @@ import { DEFAULT_EXAM_DATE } from '../data/curriculum'
 
 const STORAGE_KEY = 'caia-studio-state-v1'
 export const STATE_VERSION = 1
+// CAIA has no April Level I window. This was the incorrect first-release
+// default, so existing browser saves using it are migrated automatically.
+const LEGACY_INCORRECT_EXAM_DATE = '2027-04-15'
 
 export const defaultSettings: Settings = {
   examDate: DEFAULT_EXAM_DATE,
@@ -33,8 +36,13 @@ export function loadState(): AppState {
     if (!raw) return defaultState()
     const parsed = JSON.parse(raw) as AppState
     if (!parsed || parsed.version !== STATE_VERSION) return defaultState()
-    // merge settings defaults in case schema changed
-    return { ...defaultState(), ...parsed, settings: { ...defaultSettings, ...parsed.settings } }
+    // Merge settings defaults in case the schema changed, then migrate the
+    // one incorrect April 2027 default to the official March 2027 window.
+    const settings = { ...defaultSettings, ...parsed.settings }
+    if (settings.examDate === LEGACY_INCORRECT_EXAM_DATE) {
+      settings.examDate = DEFAULT_EXAM_DATE
+    }
+    return { ...defaultState(), ...parsed, settings }
   } catch {
     return defaultState()
   }
