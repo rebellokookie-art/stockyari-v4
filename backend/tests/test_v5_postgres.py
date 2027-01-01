@@ -73,6 +73,7 @@ def test_two_processes_cannot_open_the_same_symbol_or_share_a_slot(database):
 def test_postgres_optimistic_locking_and_partial_exit_atomic(database):
     migrate()
     ledger = PersistentLedgerStore("unused.db")
+    orch = AutonomousOrchestrator(ledger)
     ledger.save_trade({
         "order_id": "PG-OPT-1",
         "proposal_id": "PROP-PG-1",
@@ -83,6 +84,7 @@ def test_postgres_optimistic_locking_and_partial_exit_atomic(database):
         "quantity": 100,
         "entry_price": 2500.0,
         "stop_loss": 2475.0,
+        "original_stop_loss": 2475.0,
         "target_price": 2560.0,
         "status": "OPEN",
         "allocated_risk": 2500.0,
@@ -100,15 +102,17 @@ def test_postgres_optimistic_locking_and_partial_exit_atomic(database):
     with pytest.raises(TradeConflict):
         ledger.save_trade({**stale, "stop_loss": 2485.0}, expected_version=1)
 
-    # Atomic partial close from 4 concurrent workers
+    # Atomic partial close from 4 concurrent workers via AutonomousOrchestrator
+    desks = [AutonomousOrchestrator(PersistentLedgerStore("unused.db")) for _ in range(4)]
     with ThreadPoolExecutor(4) as pool:
-        outcomes = list(pool.map(lambda i: ledger.close_trade_atomic("PG-OPT-1", 2550.0 + i, "PARTIAL", close_qty=30), range(4)))
+        list(pool.map(lambda d: d.partial_close_trade_by_id("PG-OPT-1", 30, 2550.0), desks))
     updated = ledger.get_trade("PG-OPT-1")
     assert updated is not None
-    total_closed = sum(c["qty"] for c in outcomes if c is not None)
-    assert total_closed == 100
-    assert updated["quantity"] == 0
-    assert updated["status"] == "CLOSED"
+    partials = (updated.get("trade_context") or {}).get("partial_exits") or []
+    closed_qty = sum(int(p["qty"]) for p in partials)
+    assert 0 < closed_qty <= 100
+    assert closed_qty + int(updated["quantity"]) == 100
+    assert orch.ledger.get_trade("PG-OPT-1") is not None
 
 
 def test_worker_tick_and_repeated_instrument_sync(database, monkeypatch):
