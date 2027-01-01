@@ -1,6 +1,6 @@
 --find-links backend/vendor
 --find-links vendor
-fastapi==0.115.6
+fastapi==0.170.9
 uvicorn[standard]==0.32.1
 pydantic==2.10.3
 httpx[http2]==0.28.1
@@ -9,4 +9,4 @@ alembic==1.14.0
 psycopg2-binary==2.9.10
 apscheduler==3.10.4
 kotakneoapi==3.0.14
-pytest==8.3.4
+pytest==9.2.0
