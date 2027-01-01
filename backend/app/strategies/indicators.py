@@ -1,4 +1,9 @@
-from typing import List, Dict
+from datetime import datetime
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
 
 def ema(values: List[float], period: int) -> float:
     if not values or period <= 0:
@@ -9,6 +14,7 @@ def ema(values: List[float], period: int) -> float:
         e = v * k + e * (1.0 - k)
     return round(e, 4)
 
+
 def rsi(closes: List[float], period: int = 14) -> float:
     if len(closes) < 2:
         return 50.0
@@ -17,14 +23,22 @@ def rsi(closes: List[float], period: int = 14) -> float:
         diff = closes[i] - closes[i - 1]
         gains.append(max(diff, 0.0))
         losses.append(max(-diff, 0.0))
-    window_g = gains[-period:]
-    window_l = losses[-period:]
-    avg_g = sum(window_g) / len(window_g)
-    avg_l = sum(window_l) / len(window_l)
-    if avg_l == 0:
+    if len(gains) <= period:
+        avg_g = sum(gains) / len(gains)
+        avg_l = sum(losses) / len(losses)
+    else:
+        avg_g = sum(gains[:period]) / period
+        avg_l = sum(losses[:period]) / period
+        for g, l in zip(gains[period:], losses[period:]):
+            avg_g = ((avg_g * (period - 1)) + g) / period
+            avg_l = ((avg_l * (period - 1)) + l) / period
+    if avg_g == 0.0 and avg_l == 0.0:
+        return 50.0
+    if avg_l == 0.0:
         return 100.0
     rs = avg_g / avg_l
     return round(100.0 - (100.0 / (1.0 + rs)), 2)
+
 
 def atr(highs: List[float], lows: List[float], closes: List[float], period: int = 14) -> float:
     if len(highs) < 2:
@@ -33,10 +47,38 @@ def atr(highs: List[float], lows: List[float], closes: List[float], period: int 
     for i in range(1, len(highs)):
         tr = max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
         trs.append(tr)
-    window = trs[-period:]
-    return round(sum(window) / len(window), 4)
+    if len(trs) <= period:
+        return round(sum(trs) / len(trs), 4)
+    val = sum(trs[:period]) / period
+    for tr in trs[period:]:
+        val = ((val * (period - 1)) + tr) / period
+    return round(val, 4)
 
-def vwap(prices: List[float], volumes: List[int]) -> float:
+
+def vwap(
+    prices: List[float],
+    volumes: List[int],
+    timestamps: Optional[List[str]] = None,
+    now_ist: Optional[datetime] = None,
+) -> float:
+    if timestamps and len(timestamps) == len(prices):
+        parsed_dates = []
+        for ts in timestamps:
+            try:
+                dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                parsed_dates.append((dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)).date())
+            except Exception:
+                parsed_dates.append(None)
+        target_date = (
+            now_ist.astimezone(IST).date()
+            if now_ist is not None
+            else next((d for d in reversed(parsed_dates) if d is not None), None)
+        )
+        if target_date is not None:
+            sess_pairs = [(p, v) for p, v, d in zip(prices, volumes, parsed_dates) if d == target_date]
+            if sess_pairs:
+                prices = [p for p, _ in sess_pairs]
+                volumes = [v for _, v in sess_pairs]
     total_vol = sum(volumes)
     if total_vol <= 0:
         return prices[-1] if prices else 0.0
@@ -79,33 +121,87 @@ def adx(highs: List[float], lows: List[float], closes: List[float], period: int 
         plus_dm.append(up_move if up_move > down_move and up_move > 0 else 0.0)
         minus_dm.append(down_move if down_move > up_move and down_move > 0 else 0.0)
         tr_list.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
-    tr_sum = sum(tr_list[-period:])
-    if tr_sum <= 0:
+
+    sm_tr = sum(tr_list[:period])
+    sm_pdm = sum(plus_dm[:period])
+    sm_mdm = sum(minus_dm[:period])
+    if sm_tr <= 0:
         return 15.0
-    plus_di = 100.0 * sum(plus_dm[-period:]) / tr_sum
-    minus_di = 100.0 * sum(minus_dm[-period:]) / tr_sum
-    denom = plus_di + minus_di
-    if denom <= 0:
+
+    dx_list: List[float] = []
+    for idx in range(period, len(tr_list) + 1):
+        if idx > period:
+            i = idx - 1
+            sm_tr = sm_tr - (sm_tr / period) + tr_list[i]
+            sm_pdm = sm_pdm - (sm_pdm / period) + plus_dm[i]
+            sm_mdm = sm_mdm - (sm_mdm / period) + minus_dm[i]
+        if sm_tr <= 0:
+            continue
+        p_di = 100.0 * sm_pdm / sm_tr
+        m_di = 100.0 * sm_mdm / sm_tr
+        denom = p_di + m_di
+        if denom > 0:
+            dx_list.append(100.0 * abs(p_di - m_di) / denom)
+
+    if not dx_list:
         return 15.0
-    return round(100.0 * abs(plus_di - minus_di) / denom, 2)
+    if len(dx_list) <= period:
+        return round(sum(dx_list) / len(dx_list), 2)
+    adx_val = sum(dx_list[:period]) / period
+    for dx_v in dx_list[period:]:
+        adx_val = ((adx_val * (period - 1)) + dx_v) / period
+    return round(adx_val, 2)
 
 
 def supertrend(highs: List[float], lows: List[float], closes: List[float], period: int = 10, multiplier: float = 3.0) -> Dict[str, object]:
     n = min(len(highs), len(lows), len(closes))
     if n < period + 1:
         return {"value": closes[-1] if closes else 0.0, "direction": "NEUTRAL"}
-    atr_val = atr(highs, lows, closes, period=period)
-    hl2 = (highs[-1] + lows[-1]) / 2.0
-    upper_band = hl2 + multiplier * atr_val
-    lower_band = hl2 - multiplier * atr_val
-    last_close = closes[-1]
-    if last_close > upper_band:
-        return {"value": round(lower_band, 2), "direction": "BULLISH"}
-    if last_close < lower_band:
-        return {"value": round(upper_band, 2), "direction": "BEARISH"}
-    prev_close = closes[-2]
-    direction = "BULLISH" if last_close >= prev_close else "BEARISH"
-    return {"value": round(lower_band if direction == "BULLISH" else upper_band, 2), "direction": direction}
+    trs = [0.0]
+    for i in range(1, n):
+        trs.append(max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1])))
+    atr_series = [0.0] * n
+    seed_atr = sum(trs[1 : period + 1]) / period
+    atr_series[period] = seed_atr
+    for i in range(period + 1, n):
+        atr_series[i] = ((atr_series[i - 1] * (period - 1)) + trs[i]) / period
+
+    final_ub = [0.0] * n
+    final_lb = [0.0] * n
+    st_val = [0.0] * n
+    st_dir = ["BULLISH"] * n
+
+    for i in range(period, n):
+        hl2 = (highs[i] + lows[i]) / 2.0
+        basic_ub = hl2 + multiplier * atr_series[i]
+        basic_lb = hl2 - multiplier * atr_series[i]
+        if i == period:
+            final_ub[i] = basic_ub
+            final_lb[i] = basic_lb
+            st_dir[i] = "BULLISH" if closes[i] >= hl2 else "BEARISH"
+            st_val[i] = final_lb[i] if st_dir[i] == "BULLISH" else final_ub[i]
+        else:
+            prev_ub = final_ub[i - 1]
+            prev_lb = final_lb[i - 1]
+            final_ub[i] = basic_ub if (basic_ub < prev_ub or closes[i - 1] > prev_ub) else prev_ub
+            final_lb[i] = basic_lb if (basic_lb > prev_lb or closes[i - 1] < prev_lb) else prev_lb
+            prev_st = st_val[i - 1]
+            if prev_st == prev_ub:
+                if closes[i] <= final_ub[i]:
+                    st_val[i] = final_ub[i]
+                    st_dir[i] = "BEARISH"
+                else:
+                    st_val[i] = final_lb[i]
+                    st_dir[i] = "BULLISH"
+            else:
+                if closes[i] >= final_lb[i]:
+                    st_val[i] = final_lb[i]
+                    st_dir[i] = "BULLISH"
+                else:
+                    st_val[i] = final_ub[i]
+                    st_dir[i] = "BEARISH"
+
+    return {"value": round(st_val[-1], 2), "direction": st_dir[-1]}
 
 
 def relative_volume(volumes: List[int], lookback: int = 20) -> float:

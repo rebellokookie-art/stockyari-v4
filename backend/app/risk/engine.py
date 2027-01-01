@@ -100,7 +100,7 @@ class DeterministicRiskEngine:
         if guard_err:
             return RiskValidationResult(False, guard_err)
 
-        # 2. Holiday check
+        # 2. Holiday check (session calendar is enforced by check_session_window / worker cycle)
         if is_market_holiday:
             return RiskValidationResult(False, "Market holiday: trading blocked.")
 
@@ -244,9 +244,14 @@ class DeterministicRiskEngine:
         self.open_positions_meta[symbol.upper()] = {"bucket": bucket, "sector": sector.upper()}
 
     def check_session_window(self, now_ist: datetime) -> Optional[str]:
-        if now_ist.weekday() >= 5:
-            return "Weekend: NSE/BSE markets closed."
+        from app.data.nse_calendar import is_nse_trading_day
+
+        trading_day, reason = is_nse_trading_day(now_ist)
+        if not trading_day:
+            return reason or "NSE/BSE market holiday/weekend: trading closed."
         t = now_ist.time()
+        if reason and "SPECIAL" in reason.upper():
+            return None
         if t < time(9, 15) or t >= time(15, 30):
             return f"Outside NSE regular session (09:15-15:30 IST): {t.strftime('%H:%M')}."
         return None

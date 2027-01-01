@@ -13,18 +13,20 @@ from enum import Enum
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
+from app.config import RISK_POLICY
+
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.risk")
 
-# --- Constants (section 4) ------------------------------------------------
-PAPER_ONLY = True  # hard guard, read by execution gateway
-DAILY_RISK_BUDGET = 3000.0  # combined intraday + options
-DAILY_WARNING = 2400.0
-DAILY_LOSS_LOCK = 3000.0  # realized loss that locks the day
-SWING_MAX_RISK_PER_TRADE = 3000.0
-NO_NEW_ENTRY_TIME = time(14, 50)  # stop new intraday/options entries
-SQUARE_OFF_TIME = time(15, 0)  # force-close intraday/options
-MAX_DATA_AGE_SECONDS = 15  # quotes older than this are stale
+# --- Constants sourced from central RISK_POLICY (DeterministicRiskEngine in engine.py is runtime authority) ---
+PAPER_ONLY = (RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY")  # hard guard, read by execution gateway
+DAILY_RISK_BUDGET = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK  # combined intraday + options
+DAILY_WARNING = RISK_POLICY.DAILY_LOSS_WARNING_THRESHOLD
+DAILY_LOSS_LOCK = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK  # realized loss that locks the day
+SWING_MAX_RISK_PER_TRADE = RISK_POLICY.SWING_MAX_RISK_PER_TRADE
+NO_NEW_ENTRY_TIME = RISK_POLICY.INTRADAY_ENTRY_CUTOFF  # stop new intraday/options entries
+SQUARE_OFF_TIME = RISK_POLICY.INTRADAY_FORCE_SQUAREOFF  # force-close intraday/options
+MAX_DATA_AGE_SECONDS = RISK_POLICY.MAX_DATA_STALENESS_SECONDS  # quotes older than this are stale
 
 
 class Bucket(str, Enum):

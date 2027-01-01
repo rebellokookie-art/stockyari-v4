@@ -300,9 +300,20 @@ class AutonomousOrchestrator:
         if switched_off:
             return {"approved": False, "reason": switched_off}
         if proposal.asset_type == AssetType.OPTIONS:
-            reason = "Options paper execution is disabled until leg-level mark-to-market and safe exit valuation are implemented."
-            self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
-            return {"approved": False, "reason": reason}
+            from app.strategies.options_engine import evaluate_option_legs_mtm
+
+            raw_oc = (proposal.trade_context or {}).get("option_chain") or {}
+            oc_status = str(raw_oc.get("data_status") or "").upper()
+            oc_rows = raw_oc.get("chain") if isinstance(raw_oc.get("chain"), list) else []
+            mtm_check = (
+                evaluate_option_legs_mtm(proposal.option_legs, oc_rows)
+                if (oc_status in ("LIVE", "DELAYED") and oc_rows and proposal.option_legs)
+                else {"valid": False}
+            )
+            if not mtm_check.get("valid"):
+                reason = "Options paper execution is blocked until validated option_chain leg-level mark-to-market and safe exit valuation are supplied."
+                self.ledger.append_audit_log("OPTIONS_EXECUTION_BLOCKED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
+                return {"approved": False, "reason": reason}
 
         if proposal.proposal_id in self.gateway.seen_proposal_ids:
             return {"approved": False, "reason": "Duplicate proposal."}
@@ -327,7 +338,8 @@ class AutonomousOrchestrator:
             self.ledger.append_audit_log("RISK_REJECTED", {"proposal_id": proposal.proposal_id, "symbol": proposal.symbol, "reason": reason})
             return {"approved": False, "reason": reason}
 
-        available = quote.ask_qty if proposal.side == Side.BUY else quote.bid_qty
+        has_depth = getattr(quote, "bid_qty", 0) > 0 or getattr(quote, "ask_qty", 0) > 0
+        available = (quote.ask_qty if proposal.side == Side.BUY else quote.bid_qty) if has_depth else None
         order = self.gateway.execute_paper_order(proposal, quantity, now_ist, displayed_qty=available)
         filled_risk = abs(order.fill_price - order.stop_loss) * order.quantity
         if order.status not in ("FILLED", "PARTIAL_FILL") or order.quantity <= 0:
@@ -349,6 +361,19 @@ class AutonomousOrchestrator:
             )
 
         ctx = dict(proposal.trade_context or {})
+        if proposal.option_legs:
+            ctx["option_legs"] = [
+                {
+                    "symbol": leg.symbol,
+                    "strike": leg.strike,
+                    "option_type": leg.option_type,
+                    "side": leg.side.value if hasattr(leg.side, "value") else str(leg.side),
+                    "premium": leg.premium,
+                    "lots": leg.lots,
+                    "lot_size": leg.lot_size,
+                }
+                for leg in proposal.option_legs
+            ]
         ctx["execution"] = {"status": order.status, "requested": order.requested_quantity,
                             "filled": order.quantity, "cancelled": order.requested_quantity - order.quantity}
         if "explanation" not in ctx:
@@ -433,50 +458,51 @@ class AutonomousOrchestrator:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
         if not math.isfinite(exit_price) or exit_price <= 0 or reason.upper() == "OPEN":
             return None
-        trade = self.ledger.get_trade(order_id)
-        if not trade or trade["status"] != "OPEN":
-            return None
-        pnl = self.portfolio_agent.compute_closed_trade_pnl(trade, exit_price)
-        prior_gross = float(trade.get("gross_pnl") or 0.0)
-        prior_charges = float(trade.get("charges") or 0.0)
-        prior_net = float(trade.get("net_pnl") or 0.0)
-        trade.update({
-            "exit_price": float(exit_price),
-            "gross_pnl": round(prior_gross + pnl["gross_pnl"], 2),
-            "charges": round(prior_charges + pnl["charges"], 2),
-            "net_pnl": round(prior_net + pnl["net_pnl"], 2),
-            "status": reason,
-            "closed_at": now.isoformat(),
-        })
-        try:
-            rev_rep = self.trade_reviewer.execute(AgentInput(symbol=trade["symbol"], closed_trade=trade, now_ist=now))
-            ctx = dict(trade.get("trade_context") or {})
-            ctx["post_trade_review"] = rev_rep.to_dict()
-            trade["trade_context"] = ctx
-            self.ledger.append_audit_log("TRADE_REVIEW_COMPLETED", {"order_id": order_id, "symbol": trade["symbol"], "findings": rev_rep.supporting_evidence})
-        except Exception as exc:
-            self._logger.warning("Post-trade review failed for %s: %s", order_id, exc)
-        try:
-            self.ledger.save_trade(trade)
-        except TradeConflict:
-            return None
-        if order_id in self.gateway.open_positions:
-            self.gateway.open_positions[order_id].status = reason
-            del self.gateway.open_positions[order_id]
+        with self._entry_lock:
+            trade = self.ledger.get_trade(order_id)
+            if not trade or trade["status"] != "OPEN":
+                return None
+            expected_ver = trade.get("version")
+            pnl = self.portfolio_agent.compute_closed_trade_pnl(trade, exit_price)
+            prior_gross = float(trade.get("gross_pnl") or 0.0)
+            prior_charges = float(trade.get("charges") or 0.0)
+            prior_net = float(trade.get("net_pnl") or 0.0)
+            trade.update({
+                "exit_price": float(exit_price),
+                "gross_pnl": round(prior_gross + pnl["gross_pnl"], 2),
+                "charges": round(prior_charges + pnl["charges"], 2),
+                "net_pnl": round(prior_net + pnl["net_pnl"], 2),
+                "status": reason,
+                "closed_at": now.isoformat(),
+            })
+            try:
+                rev_rep = self.trade_reviewer.execute(AgentInput(symbol=trade["symbol"], closed_trade=trade, now_ist=now))
+                ctx = dict(trade.get("trade_context") or {})
+                ctx["post_trade_review"] = rev_rep.to_dict()
+                trade["trade_context"] = ctx
+                self.ledger.append_audit_log("TRADE_REVIEW_COMPLETED", {"order_id": order_id, "symbol": trade["symbol"], "findings": rev_rep.supporting_evidence})
+            except Exception as exc:
+                self._logger.warning("Post-trade review failed for %s: %s", order_id, exc)
+            try:
+                self.ledger.save_trade(trade, expected_version=expected_ver)
+            except TradeConflict:
+                return None
+            if order_id in self.gateway.open_positions:
+                self.gateway.open_positions[order_id].status = reason
+                del self.gateway.open_positions[order_id]
 
-        if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
-            today_ist = now.strftime("%Y-%m-%d")
-            realized_intraday = self._realized_intraday_pnl(self.ledger.get_all_trades(), today_ist)
-            self.risk.update_intraday_options_mtm(realized_intraday, 0.0)
-            if self.risk.daily_loss_locked:
-                self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
-        else:
-            self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - float(trade["allocated_risk"]))
+            if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
+                today_ist = now.strftime("%Y-%m-%d")
+                realized_intraday = self._realized_intraday_pnl(self.ledger.get_all_trades(), today_ist)
+                self.risk.update_intraday_options_mtm(realized_intraday, 0.0)
+                if self.risk.daily_loss_locked:
+                    self.ledger.save_state(f"loss_lock:{today_ist}", {"locked": True})
+            else:
+                self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - float(trade["allocated_risk"]))
 
-        self.ledger.append_audit_log("PAPER_CLOSE", {"order_id": order_id, "symbol": trade["symbol"], "reason": reason, "exit_price": float(exit_price), "net_pnl": pnl["net_pnl"]})
-        self.notifier.send_trade_close(trade)
-        return trade
-
+            self.ledger.append_audit_log("PAPER_CLOSE", {"order_id": order_id, "symbol": trade["symbol"], "reason": reason, "exit_price": float(exit_price), "net_pnl": pnl["net_pnl"]})
+            self.notifier.send_trade_close(trade)
+            return trade
 
     def partial_close_trade_by_id(
         self,
@@ -490,77 +516,79 @@ class AutonomousOrchestrator:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
         if exit_qty <= 0 or not math.isfinite(exit_price) or exit_price <= 0:
             return None
-        trade = self.ledger.get_trade(order_id)
-        if not trade or trade["status"] != "OPEN":
-            return None
-        orig_qty = int(trade["quantity"])
-        if exit_qty >= orig_qty:
-            return self.close_trade_by_id(order_id, exit_price, reason=reason, now_ist=now)
+        with self._entry_lock:
+            trade = self.ledger.get_trade(order_id)
+            if not trade or trade["status"] != "OPEN":
+                return None
+            expected_ver = trade.get("version")
+            orig_qty = int(trade["quantity"])
+            if exit_qty >= orig_qty:
+                return self.close_trade_by_id(order_id, exit_price, reason=reason, now_ist=now)
 
-        partial_leg = dict(trade, quantity=exit_qty)
-        pnl = self.portfolio_agent.compute_closed_trade_pnl(partial_leg, exit_price)
-        rem_qty = orig_qty - exit_qty
-        risk_per_unit = float(trade["allocated_risk"]) / max(1, orig_qty)
-        # A swing exit frees risk. The daily intraday budget is spent once: like a full exit, a partial one keeps it.
-        swing = trade["asset_type"] == "EQUITY_SWING"
-        released_risk = round(risk_per_unit * exit_qty, 2) if swing else 0.0
-        new_alloc_risk = round(max(0.0, float(trade["allocated_risk"]) - released_risk), 2)
+            partial_leg = dict(trade, quantity=exit_qty)
+            pnl = self.portfolio_agent.compute_closed_trade_pnl(partial_leg, exit_price)
+            rem_qty = orig_qty - exit_qty
+            risk_per_unit = float(trade["allocated_risk"]) / max(1, orig_qty)
+            # A swing exit frees risk. The daily intraday budget is spent once: like a full exit, a partial one keeps it.
+            swing = trade["asset_type"] == "EQUITY_SWING"
+            released_risk = round(risk_per_unit * exit_qty, 2) if swing else 0.0
+            new_alloc_risk = round(max(0.0, float(trade["allocated_risk"]) - released_risk), 2)
 
-        ctx = dict(trade.get("trade_context") or {})
-        partials = list(ctx.get("partial_exits") or [])
-        partials.append({
-            "ts": now.isoformat(),
-            "qty": exit_qty,
-            "exit_price": float(exit_price),
-            "gross_pnl": pnl["gross_pnl"],
-            "charges": pnl["charges"],
-            "net_pnl": pnl["net_pnl"],
-            "reason": reason,
-        })
-        ctx["partial_exits"] = partials
-
-        trade.update({
-            "quantity": rem_qty,
-            "allocated_risk": new_alloc_risk,
-            "gross_pnl": round(float(trade.get("gross_pnl") or 0.0) + pnl["gross_pnl"], 2),
-            "charges": round(float(trade.get("charges") or 0.0) + pnl["charges"], 2),
-            "net_pnl": round(float(trade.get("net_pnl") or 0.0) + pnl["net_pnl"], 2),
-            "trade_context": ctx,
-        })
-        try:
-            self.ledger.save_trade(trade)
-        except TradeConflict:
-            return None
-
-        if order_id in self.gateway.open_positions:
-            self.gateway.open_positions[order_id].quantity = rem_qty
-
-        if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
-            self._refresh_risk_day(now, force=True)
-            if self.risk.daily_loss_locked:
-                self.ledger.save_state(f"loss_lock:{now.strftime('%Y-%m-%d')}", {"locked": True})
-        else:
-            self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - released_risk)
-
-        self.ledger.append_audit_log(
-            "PAPER_PARTIAL_CLOSE",
-            {
-                "order_id": order_id,
-                "symbol": trade["symbol"],
-                "exit_qty": exit_qty,
-                "remaining_qty": rem_qty,
+            ctx = dict(trade.get("trade_context") or {})
+            partials = list(ctx.get("partial_exits") or [])
+            partials.append({
+                "ts": now.isoformat(),
+                "qty": exit_qty,
                 "exit_price": float(exit_price),
+                "gross_pnl": pnl["gross_pnl"],
+                "charges": pnl["charges"],
                 "net_pnl": pnl["net_pnl"],
-            },
-        )
-        self.notifier.send_partial_exit(
-            trade=trade,
-            exit_qty=exit_qty,
-            exit_price=float(exit_price),
-            remaining_qty=rem_qty,
-            partial_pnl=pnl,
-        )
-        return trade
+                "reason": reason,
+            })
+            ctx["partial_exits"] = partials
+
+            trade.update({
+                "quantity": rem_qty,
+                "allocated_risk": new_alloc_risk,
+                "gross_pnl": round(float(trade.get("gross_pnl") or 0.0) + pnl["gross_pnl"], 2),
+                "charges": round(float(trade.get("charges") or 0.0) + pnl["charges"], 2),
+                "net_pnl": round(float(trade.get("net_pnl") or 0.0) + pnl["net_pnl"], 2),
+                "trade_context": ctx,
+            })
+            try:
+                self.ledger.save_trade(trade, expected_version=expected_ver)
+            except TradeConflict:
+                return None
+
+            if order_id in self.gateway.open_positions:
+                self.gateway.open_positions[order_id].quantity = rem_qty
+
+            if trade["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
+                self._refresh_risk_day(now, force=True)
+                if self.risk.daily_loss_locked:
+                    self.ledger.save_state(f"loss_lock:{now.strftime('%Y-%m-%d')}", {"locked": True})
+            else:
+                self.risk.open_swing_risk = max(0.0, self.risk.open_swing_risk - released_risk)
+
+            self.ledger.append_audit_log(
+                "PAPER_PARTIAL_CLOSE",
+                {
+                    "order_id": order_id,
+                    "symbol": trade["symbol"],
+                    "exit_qty": exit_qty,
+                    "remaining_qty": rem_qty,
+                    "exit_price": float(exit_price),
+                    "net_pnl": pnl["net_pnl"],
+                },
+            )
+            self.notifier.send_partial_exit(
+                trade=trade,
+                exit_qty=exit_qty,
+                exit_price=float(exit_price),
+                remaining_qty=rem_qty,
+                partial_pnl=pnl,
+            )
+            return trade
 
     def force_square_off_intraday(self, quotes: Dict[str, MarketDataRecord], now_ist: Optional[datetime] = None) -> List[str]:
         now = (now_ist or datetime.now(IST)).astimezone(IST)
@@ -765,7 +793,12 @@ class AutonomousOrchestrator:
             "exits": exits_executed,
         }
 
-    def _monitor_open_positions(self, now_ist: datetime, quotes: Dict[str, MarketDataRecord]) -> List[str]:
+    def _monitor_open_positions(
+        self,
+        now_ist: datetime,
+        quotes: Dict[str, MarketDataRecord],
+        option_chains: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> List[str]:
         if not self.ledger.check_health():
             return []
         exits = []
@@ -775,14 +808,47 @@ class AutonomousOrchestrator:
         realized_intraday = self._realized_intraday_pnl(self.ledger.get_all_trades(), today_ist)
 
         for t in open_trades:
-            q = quotes.get(t["symbol"])
-            if not q or not q.executable_at(t["symbol"], now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
-                continue
+            if t["asset_type"] == "OPTIONS":
+                oc_payload = (option_chains or {}).get(t["symbol"])
+                if not oc_payload or str(oc_payload.get("data_status") or "").upper() not in ("LIVE", "DELAYED"):
+                    continue
+                raw_legs = (t.get("trade_context") or {}).get("option_legs") or []
+                if not raw_legs:
+                    continue
+                from app.models.schemas import OptionLeg
+                from app.strategies.options_engine import evaluate_option_legs_mtm
+
+                legs = [
+                    OptionLeg(
+                        symbol=str(lg["symbol"]),
+                        strike=float(lg["strike"]),
+                        option_type=str(lg["option_type"]),
+                        side=Side(lg["side"]),
+                        premium=float(lg["premium"]),
+                        lots=int(lg["lots"]),
+                        lot_size=int(lg["lot_size"]),
+                    )
+                    for lg in raw_legs
+                ]
+                mtm_res = evaluate_option_legs_mtm(legs, oc_payload.get("chain") or [])
+                if not mtm_res.get("valid"):
+                    continue
+                # Convert leg-level MTM back into per-unit spread mark consistent with entry_price
+                per_unit_pnl = float(mtm_res["unrealized_pnl"]) / max(1, int(t["quantity"]))
+                mark_px = round(
+                    max(0.05, float(t["entry_price"]) + (per_unit_pnl if t["side"] == "BUY" else -per_unit_pnl)),
+                    2,
+                )
+            else:
+                q = quotes.get(t["symbol"])
+                if not q or not q.executable_at(t["symbol"], now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
+                    continue
+                mark_px = q.ltp
 
             old_sl = float(t["stop_loss"])
-            if self._apply_trailing_sl(t, q.ltp):
+            if self._apply_trailing_sl(t, mark_px):
                 try:
-                    self.ledger.save_trade(t)
+                    self.ledger.save_trade(t, expected_version=t.get("version"))
                 except TradeConflict:
                     continue
                 self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "old_sl": old_sl, "new_sl": t["stop_loss"]})
@@ -791,10 +857,10 @@ class AutonomousOrchestrator:
             if now_ist.time() >= RISK_POLICY.INTRADAY_FORCE_SQUAREOFF and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 exit_reason = "EOD_1500_SQUAREOFF"
             else:
-                exit_reason = self.portfolio_agent.check_deterministic_exit(t, q.ltp)
+                exit_reason = self.portfolio_agent.check_deterministic_exit(t, mark_px)
 
             if exit_reason:
-                closed_trade = self.close_trade_by_id(t["order_id"], q.ltp, reason=exit_reason, now_ist=now_ist)
+                closed_trade = self.close_trade_by_id(t["order_id"], mark_px, reason=exit_reason, now_ist=now_ist)
                 if closed_trade:
                     exits.append(f"{t['order_id']}:{exit_reason}")
                     if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
@@ -802,9 +868,9 @@ class AutonomousOrchestrator:
             else:
                 if t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                     mtm = (
-                        (q.ltp - t["entry_price"]) * t["quantity"]
+                        (mark_px - t["entry_price"]) * t["quantity"]
                         if t["side"] == "BUY"
-                        else (t["entry_price"] - q.ltp) * t["quantity"]
+                        else (t["entry_price"] - mark_px) * t["quantity"]
                     )
                     unrealized_intraday += mtm
 

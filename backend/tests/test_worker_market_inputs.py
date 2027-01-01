@@ -44,8 +44,9 @@ def test_upstox_nested_chain_depth_and_interval():
 
 def test_stale_primary_falls_back_to_fresh_quote():
     k, u = Mock(), Mock()
-    k.get_quote.return_value = MarketDataRecord('ABC', 20, 'K', NOW - timedelta(minutes=1), NOW, DataStatus.DELAYED)
-    u.get_quote.return_value = MarketDataRecord('ABC', 21, 'U', NOW, NOW, DataStatus.LIVE)
+    live_now = datetime.now(ZoneInfo('Asia/Kolkata'))
+    k.get_quote.return_value = MarketDataRecord('ABC', 20, 'K', live_now - timedelta(minutes=1), live_now, DataStatus.DELAYED)
+    u.get_quote.return_value = MarketDataRecord('ABC', 21, 'U', live_now, live_now, DataStatus.LIVE)
     assert MarketDataFailoverManager(k, u).get_quote('ABC').source == 'U'
 
 

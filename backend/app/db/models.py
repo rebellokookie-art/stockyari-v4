@@ -48,6 +48,7 @@ class TradeModel(Base):
     data_provider = Column(String(64), default="")
     mistake_tag = Column(String(64), default="")
     journal_notes = Column(Text, default="")
+    version = Column(Integer, nullable=False, default=1)
 
 
 class AgentStateModel(Base):
@@ -70,6 +71,7 @@ class RiskStateModel(Base):
     locked = Column(Boolean, default=False)
     audit_json = Column(Text, default="[]")
     updated_at = Column(String(64), nullable=False)
+    version = Column(Integer, nullable=False, default=1)
 
 
 class AuditLogModel(Base):

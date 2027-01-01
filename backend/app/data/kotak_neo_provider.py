@@ -446,7 +446,13 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
 
     def _cached_or_unavailable(self, sym: str, now: datetime) -> MarketDataRecord:
         cached = self._cache.get(sym)
-        if cached and (now - cached.received_timestamp).total_seconds() <= 300:
+        if (
+            cached
+            and math.isfinite(cached.ltp)
+            and cached.ltp > 0
+            and (now - cached.received_timestamp).total_seconds() <= 300
+            and (now - cached.exchange_timestamp).total_seconds() <= 600
+        ):
             return MarketDataRecord(
                 symbol=sym,
                 ltp=cached.ltp,
@@ -774,7 +780,28 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                     "close": c,
                     "volume": v,
                 })
-        return normalized if normalized else None
+        if not normalized:
+            return None
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for idx, bar in enumerate(normalized):
+            ts_k = bar.get("ts") or f"__idx_{idx}"
+            dedup[ts_k] = bar
+        ordered = list(dedup.values())
+
+        def _ts_sort_key(bar: Dict[str, Any]) -> Tuple[int, str]:
+            raw_ts = str(bar.get("ts") or "").strip()
+            for candidate in (raw_ts, raw_ts.replace("Z", "+00:00")):
+                try:
+                    dt = datetime.fromisoformat(candidate)
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=IST)
+                    return (0, dt.astimezone(IST).isoformat())
+                except ValueError:
+                    continue
+            return (1, raw_ts)
+
+        ordered.sort(key=_ts_sort_key)
+        return ordered
 
     def get_historical_candles(
         self, symbol: str, interval: str = "15m", days: int = 30
@@ -1255,7 +1282,9 @@ class KotakSFeedClient:
             high_52w = _safe_float(getattr(msg, "yearly_high", None), 0.0) or None
             low_52w = _safe_float(getattr(msg, "yearly_low", None), 0.0) or None
 
-        if ltp <= 0:
+        if not math.isfinite(ltp) or ltp <= 0:
+            return None
+        if bid > 0 and ask > 0 and bid > ask:
             return None
         sym = self._token_to_symbol.get(f"{seg}|{tok}") or self._token_to_symbol.get(tok)
         if not sym:

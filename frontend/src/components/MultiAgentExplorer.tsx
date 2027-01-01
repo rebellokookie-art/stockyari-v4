@@ -152,7 +152,7 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
       const res = await apiFetch<{ dashboard: AgentsDashboardResponse }>(
         "/api/agents/run-all-cycles",
         { method: "POST" },
-        AGENT_CYCLE_TIMEOUT_MS * dashboard!.total_agents
+        AGENT_CYCLE_TIMEOUT_MS * (dashboard?.total_agents || 10)
       );
       if (res.dashboard) setDashboard(res.dashboard);
     } catch (e: unknown) {

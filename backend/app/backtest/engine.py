@@ -145,17 +145,28 @@ class BacktestEngine:
         warmup_bars: int = 30,
         max_hold_bars: int = 16,
         validation_mode: str = "SYNTHETIC_TEST_ONLY",
+        timeframe: str = "15m",
+        eval_start_idx: Optional[int] = None,
     ) -> BacktestResult:
-        if len(candles) <= warmup_bars + 2:
+        if timeframe:
+            filtered = [
+                c for c in candles
+                if not c.get("interval") or str(c.get("interval")).lower() == str(timeframe).lower()
+            ]
+            if len(filtered) != len(candles):
+                candles = filtered
+
+        start_idx = max(warmup_bars, eval_start_idx if eval_start_idx is not None else warmup_bars)
+        if len(candles) <= start_idx + 2:
             result = BacktestResult(symbol, len(candles), 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
             result.validation_mode = validation_mode
-            result.dataset_start = str(candles[0].get("ts") or "") if candles else ""
-            result.dataset_end = str(candles[-1].get("ts") or "") if candles else ""
+            result.dataset_start = str(candles[0].get("ts") or candles[0].get("timestamp") or "") if candles else ""
+            result.dataset_end = str(candles[-1].get("ts") or candles[-1].get("timestamp") or "") if candles else ""
             result.limitations.append("Insufficient history: more than warmup_bars + 2 candles are required.")
             return result
 
         trades: List[BacktestTrade] = []
-        i = warmup_bars
+        i = start_idx
         while i < len(candles) - 2:
             hist = candles[: i + 1]  # Strictly causal: no look-ahead
             closes = [float(c["close"]) for c in hist]
@@ -223,8 +234,11 @@ class BacktestEngine:
             if risk_delta <= 0:
                 i += 1
                 continue
+            strat_target_delta = abs(float(sel["target_price"]) - float(sel["entry_price"]))
+            if strat_target_delta <= 0:
+                strat_target_delta = risk_delta * 2.2
             sl = round(fill_px - risk_delta if side == Side.BUY else fill_px + risk_delta, 2)
-            tgt = round(fill_px + risk_delta * 2.2 if side == Side.BUY else fill_px - risk_delta * 2.2, 2)
+            tgt = round(fill_px + strat_target_delta if side == Side.BUY else fill_px - strat_target_delta, 2)
 
             exit_px = float(candles[min(len(candles) - 1, i + max_hold_bars)]["close"])
             exit_idx = min(len(candles) - 1, i + max_hold_bars)
@@ -248,7 +262,8 @@ class BacktestEngine:
             gross = (exit_px - fill_px) * qty if side == Side.BUY else (fill_px - exit_px) * qty
             buy_v = fill_px * qty if side == Side.BUY else exit_px * qty
             sell_v = exit_px * qty if side == Side.BUY else fill_px * qty
-            charges = calculate_indian_charges(sel["asset_type"], buy_v, sell_v)["total_cost_with_slippage"]
+            # Slippage is already baked into compute_realistic_fill() above; deduct statutory charges once.
+            charges = calculate_indian_charges(sel["asset_type"], buy_v, sell_v)["total_charges"]
             net = round(gross - charges, 2)
             init_risk = max(1.0, risk_delta * qty)
             trades.append(
@@ -275,8 +290,8 @@ class BacktestEngine:
 
         res = self._summarize(symbol, len(candles), trades)
         res.validation_mode = validation_mode
-        res.dataset_start = str(candles[0].get("ts") or "") if candles else ""
-        res.dataset_end = str(candles[-1].get("ts") or "") if candles else ""
+        res.dataset_start = str(candles[0].get("ts") or candles[0].get("timestamp") or "") if candles else ""
+        res.dataset_end = str(candles[-1].get("ts") or candles[-1].get("timestamp") or "") if candles else ""
         if validation_mode != "REAL_MARKET_DATA":
             res.limitations.append("Evaluated on non-live/synthetic candles; do NOT extrapolate profitability to live markets.")
         if res.total_trades < 30:
@@ -307,17 +322,21 @@ class BacktestEngine:
             max_dd = max(max_dd, peak - equity)
         max_dd_pct = round(max_dd / max(1.0, peak) * 100.0, 2)
 
-        mean_r = sum(rets) / len(rets)
-        std_r = (sum((r - mean_r) ** 2 for r in rets) / len(rets)) ** 0.5
-        downside = [r for r in rets if r < 0]
-        down_std = (sum(r ** 2 for r in downside) / len(downside)) ** 0.5 if downside else 0.0
-        sharpe = round((mean_r / std_r) * math.sqrt(len(rets)), 2) if std_r > 0 else 0.0
-        sortino = round((mean_r / down_std) * math.sqrt(len(rets)), 2) if down_std > 0 else (sharpe if mean_r > 0 else 0.0)
+        n_t = len(rets)
+        mean_r = sum(rets) / n_t
+        denom_dof = max(1, n_t - 1)
+        std_r = (sum((r - mean_r) ** 2 for r in rets) / denom_dof) ** 0.5
+        downside = [min(0.0, r) for r in rets]
+        down_std = (sum(r ** 2 for r in downside) / n_t) ** 0.5 if any(r < 0 for r in downside) else 0.0
+        # Annualize by capped trading-year factor rather than sample size N to avoid N-scaling inflation.
+        ann_factor = math.sqrt(min(252.0, float(max(1, n_t))))
+        sharpe = round((mean_r / std_r) * ann_factor, 2) if std_r > 0 else 0.0
+        sortino = round((mean_r / down_std) * ann_factor, 2) if down_std > 0 else (sharpe if mean_r > 0 else 0.0)
 
         return BacktestResult(
             symbol=symbol,
             total_bars=total_bars,
-            total_trades=len(trades),
+            total_trades=n_t,
             wins=len(wins),
             losses=len(losses),
             win_rate_pct=win_rate,
@@ -328,8 +347,8 @@ class BacktestEngine:
             max_drawdown_pct=max_dd_pct,
             sharpe_ratio=sharpe,
             sortino_ratio=sortino,
-            avg_r_multiple=round(sum(t.r_multiple for t in trades) / len(trades), 2),
-            avg_slippage_bps=round(sum(t.slippage_bps for t in trades) / len(trades), 2),
+            avg_r_multiple=round(sum(t.r_multiple for t in trades) / n_t, 2),
+            avg_slippage_bps=round(sum(t.slippage_bps for t in trades) / n_t, 2),
             trades=[asdict(t) for t in trades],
         )
 
@@ -340,8 +359,9 @@ class BacktestEngine:
         folds: int = 3,
         warmup_bars: int = 30,
         validation_mode: str = "SYNTHETIC_TEST_ONLY",
+        timeframe: str = "15m",
     ) -> WalkForwardReport:
-        """Evaluates unseen out-of-sample folds sequentially without look-ahead bias."""
+        """Evaluates strictly non-overlapping out-of-sample folds sequentially without look-ahead bias."""
         n = len(candles)
         folds = min(max(1, int(folds)), 10)
         if n < (warmup_bars + 20) or folds < 1:
@@ -353,19 +373,23 @@ class BacktestEngine:
         oos_trades: List[BacktestTrade] = []
 
         for f_idx in range(folds):
-            start = max(0, warmup_bars + f_idx * fold_size - warmup_bars)
-            end = n if f_idx == folds - 1 else min(n, warmup_bars + (f_idx + 1) * fold_size)
-            if end - start <= warmup_bars + 2:
+            oos_start = warmup_bars + f_idx * fold_size
+            oos_end = n if f_idx == folds - 1 else min(n, warmup_bars + (f_idx + 1) * fold_size)
+            slice_start = max(0, oos_start - warmup_bars)
+            eval_rel_start = oos_start - slice_start
+            if oos_end - oos_start < 3 or (oos_end - slice_start) <= eval_rel_start + 2:
                 break
             res = self.run(
                 symbol,
-                candles[start:end],
+                candles[slice_start:oos_end],
                 warmup_bars=warmup_bars,
                 validation_mode=validation_mode,
+                timeframe=timeframe,
+                eval_start_idx=eval_rel_start,
             )
             fold_results.append({
                 "fold": f_idx + 1,
-                "bars": end - start,
+                "bars": oos_end - oos_start,
                 "trades": res.total_trades,
                 "win_rate_pct": res.win_rate_pct,
                 "profit_factor": res.profit_factor,

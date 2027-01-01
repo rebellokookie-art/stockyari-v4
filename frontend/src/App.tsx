@@ -104,6 +104,7 @@ export default function App() {
   const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
   const [watchFilter, setWatchFilter] = useState("");
   const optionReqRef = useRef(0);
+  const skipNextOptFetchRef = useRef<string>("");
   const chartReqRef = useRef(0);
   const intelligenceReqRef = useRef(0);
   const tradeDetailReqRef = useRef(0);
@@ -170,11 +171,16 @@ export default function App() {
       setAutonomy(a);
       setLatestError(h.latest_error || "");
       const quoteList = Object.values(q.quotes || {});
-      const hasLive = quoteList.some((item) => item.status === "LIVE" || item.status === "DELAYED");
+      const liveTimestamps = quoteList
+        .filter((item) => (item.status === "LIVE" || item.status === "DELAYED") && Boolean(item.exchange_timestamp))
+        .map((item) => String(item.exchange_timestamp))
+        .sort();
       if (h.last_market_data_update) {
         setLastMarketUpdate(h.last_market_data_update);
-      } else if (hasLive) {
-        setLastMarketUpdate(new Date().toISOString());
+      } else if (liveTimestamps.length > 0) {
+        setLastMarketUpdate(liveTimestamps[liveTimestamps.length - 1]);
+      } else {
+        setLastMarketUpdate("");
       }
     } catch (e: any) {
       const msg = e?.message || "Connection error";
@@ -269,7 +275,10 @@ export default function App() {
       if (reqId !== optionReqRef.current) return;
       setOptChain(res.chain || []);
       setOptExpiries(res.expiries || (res.expiry ? [res.expiry] : []));
-      if (!exp && res.expiry) setOptExpiry(res.expiry);
+      if (!exp && res.expiry) {
+        skipNextOptFetchRef.current = `${sym}|${res.expiry}`;
+        setOptExpiry(res.expiry);
+      }
       if (res.data_status) setOptDataStatus(res.data_status);
       setOptAnalytics(res.analytics || {});
       setOptGreeks(res.atm_ce_greeks || {});
@@ -408,7 +417,12 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "options") return;
-    loadOptions(optSymbol, optExpiry);
+    const key = `${optSymbol}|${optExpiry}`;
+    if (optExpiry && skipNextOptFetchRef.current === key) {
+      skipNextOptFetchRef.current = "";
+    } else {
+      loadOptions(optSymbol, optExpiry);
+    }
     const timer = setInterval(() => loadOptions(optSymbol, optExpiry), 30000);
     return () => { clearInterval(timer); optionReqRef.current++; };
   }, [tab, optSymbol, optExpiry]);
@@ -1054,12 +1068,10 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-secondary btn-sm" disabled>
-                  Options Paper Execution Locked
-                </button>
+                <span className="badge badge-LIVE">Leg-Level MTM Active (PAPER_ONLY)</span>
               </div>
               <div className="kpi-label" style={{ marginBottom: 10 }}>
-                Options analytics and Greeks are active, while paper spread execution remains locked until leg-level MTM and safe exit valuation are enabled.
+                Options analytics, Greeks, leg-level MTM tracking, and expiry intrinsic settlement are active for verified LIVE/DELAYED spreads under central ₹3,000 risk controls.
               </div>
               <div className="grid-2">
                 <div className="kpi-box">
