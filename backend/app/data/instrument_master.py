@@ -517,8 +517,8 @@ class InstrumentMasterService:
         unchanged: List[str] = []
         for uid, norm in batch.items():
             norm["source_provider"] = provider
-            row = existing.get(uid)
-            if row is None:
+            existing_row = existing.get(uid)
+            if existing_row is None:
                 inserts.append({
                     **norm,
                     "has_fno": False,
@@ -533,10 +533,10 @@ class InstrumentMasterService:
                 continue
             # Never erase an identifier that only the other provider supplies.
             for field in ("isin", "kotak_token", "upstox_instrument_key", "exchange_token", "sector"):
-                norm[field] = norm[field] or getattr(row, field)
+                norm[field] = norm[field] or getattr(existing_row, field)
             if norm["market_cap_tier"] == "UNKNOWN":
-                norm["market_cap_tier"] = row.market_cap_tier
-            if row.is_active and row.is_valid and all(getattr(row, k) == v for k, v in norm.items()):
+                norm["market_cap_tier"] = existing_row.market_cap_tier
+            if existing_row.is_active and existing_row.is_valid and all(getattr(existing_row, k) == v for k, v in norm.items()):
                 unchanged.append(uid)
             else:
                 updates.append({
