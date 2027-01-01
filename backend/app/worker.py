@@ -235,7 +235,7 @@ def build_scanner_candidates(
                 oflow = micro.get("order_flow") or {}
                 vol_meta = micro.get("volume_analysis") or {}
                 row = scanner_row(q, candles, micro) if scanner_rows is not None else None
-                if row:
+                if row is not None and scanner_rows is not None:
                     scanner_rows.append(row)
                 if selected and selected["asset_type"] == AssetType.EQUITY_INTRADAY.value:
                     candidates.append({
@@ -580,7 +580,7 @@ def run_single_worker_tick(
             vix_quote = quotes.get("INDIAVIX")
             vix = vix_quote.ltp if vix_quote and vix_quote.executable_at("INDIAVIX", now, 15) else None
             candidates = _reprice_candidates(candidates, quotes, now)
-        cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=nifty_chg, vix=vix, is_holiday=effective_holiday)
+        cycle_res = orchestrator.run_cycle(now, quotes, candidates, nifty_change_pct=(float(nifty_chg) if nifty_chg is not None else 0.0), vix=vix, is_holiday=effective_holiday)
         if priority_exits:
             cycle_res["exits"] = list(dict.fromkeys([*priority_exits, *(cycle_res.get("exits") or [])]))
         if any_live:

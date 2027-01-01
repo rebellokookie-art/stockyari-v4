@@ -14,7 +14,7 @@ import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -187,20 +187,20 @@ class MarketDataValidator:
             try:
                 o = float(c.get("open") or 0)
                 h = float(c.get("high") or 0)
-                l = float(c.get("low") or 0)
+                low_px = float(c.get("low") or 0)
                 cl = float(c.get("close") or 0)
             except (TypeError, ValueError):
                 outliers += 1
                 if len(errors) < 5:
                     errors.append(f"Non-numeric OHLC at index {idx}")
                 continue
-            if not all(math.isfinite(v) for v in (o, h, l, cl)) or min(o, h, l, cl) <= 0 or h < max(o, cl) or l > min(o, cl) or h < l:
+            if not all(math.isfinite(v) for v in (o, h, low_px, cl)) or min(o, h, low_px, cl) <= 0 or h < max(o, cl) or low_px > min(o, cl) or h < low_px:
                 outliers += 1
                 if len(errors) < 5:
                     errors.append(f"Invalid OHLC at index {idx}")
 
             if prev_close and cl > 0 and math.isfinite(cl) and abs(cl - prev_close) / prev_close > 0.25:
-                if allow_corporate_actions and MarketDataValidator._looks_like_corporate_action(prev_close, cl, h, l):
+                if allow_corporate_actions and MarketDataValidator._looks_like_corporate_action(prev_close, cl, h, low_px):
                     corporate_actions += 1
                     warnings.append(f"Possible corporate action/split ({prev_close} -> {cl}) at index {idx}")
                 else:

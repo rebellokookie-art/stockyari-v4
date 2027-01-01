@@ -239,7 +239,8 @@ class TelegramNotifier:
         rr_ratio = (reward_per_unit / risk_per_unit) if risk_per_unit > 0 else 0.0
 
         strategy = str(trade.get("strategy_name") or "N/A")
-        ctx = trade.get("trade_context") if isinstance(trade.get("trade_context"), dict) else {}
+        raw_ctx = trade.get("trade_context")
+        ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
         agent_name = _infer_agent_name(strategy, trade.get("agent_name") or ctx.get("agent_name"))
         exchange = str(trade.get("exchange") or ctx.get("exchange") or ("BFO" if symbol in ("SENSEX", "BANKEX") else "NSE"))
         data_source = str(trade.get("data_provider") or trade.get("data_status") or "VERIFIED")
@@ -303,7 +304,8 @@ class TelegramNotifier:
     def _format_exit_details(self, trade: dict, status: str) -> str:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "N/A")
         sym = str(trade.get("symbol", "")).upper()
-        ctx = trade.get("trade_context") if isinstance(trade.get("trade_context"), dict) else {}
+        raw_ctx = trade.get("trade_context")
+        ctx = raw_ctx if isinstance(raw_ctx, dict) else {}
         agent_name = _infer_agent_name(str(trade.get("strategy_name") or ""), trade.get("agent_name") or ctx.get("agent_name"))
         entry = float(trade.get("entry_price") or 0.0)
         exit_px = float(trade.get("exit_price") or 0.0)

@@ -44,7 +44,7 @@ def parse_and_validate_ai_decision(raw_json: str) -> Dict[str, Any]:
         cleaned = _extract_json_object(raw_json)
         data = json.loads(cleaned)
     except json.JSONDecodeError as e:
-        raise ValueError(f"Malformed AI JSON: {e}")
+        raise ValueError(f"Malformed AI JSON: {e}") from e
 
     if not isinstance(data, dict):
         raise ValueError("AI response must be a JSON object.")

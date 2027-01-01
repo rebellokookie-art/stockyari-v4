@@ -79,8 +79,8 @@ class DeterministicRiskEngine:
         long_legs = [leg for leg in legs if leg.side == Side.BUY]
         # Every short option type (CE/PE) must have a protective long leg of the same type with >= qty
         for opt_type in ("CE", "PE"):
-            short_qty = sum(l.lots * l.lot_size for l in short_legs if l.option_type == opt_type)
-            long_qty = sum(l.lots * l.lot_size for l in long_legs if l.option_type == opt_type)
+            short_qty = sum(leg.lots * leg.lot_size for leg in short_legs if leg.option_type == opt_type)
+            long_qty = sum(leg.lots * leg.lot_size for leg in long_legs if leg.option_type == opt_type)
             if short_qty > 0 and long_qty < short_qty:
                 return False
         return True
@@ -167,7 +167,7 @@ class DeterministicRiskEngine:
                 return RiskValidationResult(False, "Options strategy must specify positive max_theoretical_loss.")
             if proposal.max_theoretical_loss > self.remaining_intraday_options_risk:
                 return RiskValidationResult(False, f"Option max theoretical loss Rs {proposal.max_theoretical_loss:.2f} exceeds remaining daily budget.")
-            total_lots = sum(l.lots for l in proposal.option_legs)
+            total_lots = sum(leg.lots for leg in proposal.option_legs)
             charges = calculate_indian_charges("OPTIONS", proposal.entry_price * proposal.lot_size, proposal.entry_price * proposal.lot_size, orders_count=len(proposal.option_legs) * 2)
             self.intraday_options_allocated_risk += proposal.max_theoretical_loss
             return RiskValidationResult(True, "Approved (Options defined-risk)", approved_quantity=total_lots, allocated_risk=proposal.max_theoretical_loss, estimated_charges=charges["total_cost_with_slippage"])

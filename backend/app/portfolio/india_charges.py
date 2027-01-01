@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Dict
+from typing import Any, Dict
 
 @dataclass(frozen=True)
 class ChargeSchedule:
@@ -52,7 +52,7 @@ def calculate_indian_charges(
     orders_count: int = 2,
     schedule: ChargeSchedule = SCHEDULE_2026_04_01,
     include_slippage: bool = True,
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     turnover = buy_value + sell_value
     if segment == "EQUITY_INTRADAY":
         brokerage = min(schedule.brokerage_flat_per_order * orders_count, turnover * 0.0003)

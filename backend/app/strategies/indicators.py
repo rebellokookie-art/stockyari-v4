@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -29,9 +29,9 @@ def rsi(closes: List[float], period: int = 14) -> float:
     else:
         avg_g = sum(gains[:period]) / period
         avg_l = sum(losses[:period]) / period
-        for g, l in zip(gains[period:], losses[period:]):
+        for g, loss_v in zip(gains[period:], losses[period:], strict=False):
             avg_g = ((avg_g * (period - 1)) + g) / period
-            avg_l = ((avg_l * (period - 1)) + l) / period
+            avg_l = ((avg_l * (period - 1)) + loss_v) / period
     if avg_g == 0.0 and avg_l == 0.0:
         return 50.0
     if avg_l == 0.0:
@@ -62,7 +62,7 @@ def vwap(
     now_ist: Optional[datetime] = None,
 ) -> float:
     if timestamps and len(timestamps) == len(prices):
-        parsed_dates = []
+        parsed_dates: List[Optional[date]] = []
         for ts in timestamps:
             try:
                 dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
@@ -75,14 +75,14 @@ def vwap(
             else next((d for d in reversed(parsed_dates) if d is not None), None)
         )
         if target_date is not None:
-            sess_pairs = [(p, v) for p, v, d in zip(prices, volumes, parsed_dates) if d == target_date]
+            sess_pairs = [(p, v) for p, v, d in zip(prices, volumes, parsed_dates, strict=False) if d == target_date]
             if sess_pairs:
                 prices = [p for p, _ in sess_pairs]
                 volumes = [v for _, v in sess_pairs]
     total_vol = sum(volumes)
     if total_vol <= 0:
         return prices[-1] if prices else 0.0
-    return round(sum(p * v for p, v in zip(prices, volumes)) / total_vol, 4)
+    return round(sum(p * v for p, v in zip(prices, volumes, strict=False)) / total_vol, 4)
 
 
 def macd(closes: List[float], fast: int = 12, slow: int = 26, signal: int = 9) -> Dict[str, float]:
@@ -248,8 +248,8 @@ def market_features(candles, ltp, status, timeframe):
         return {}
     if not math.isfinite(ltp) or ltp <= 0 or min(volumes) < 0 or not sum(volumes[-20:]):
         return {}
-    if any(not all(map(math.isfinite, (l, c, h))) or not 0 < l <= c <= h
-           for l, c, h in zip(lows, closes, highs)):
+    if any(not all(map(math.isfinite, (low_px, c, h))) or not 0 < low_px <= c <= h
+           for low_px, c, h in zip(lows, closes, highs, strict=False)):
         return {}
     bands = bollinger_bands(closes)
     return {

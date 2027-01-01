@@ -105,6 +105,8 @@ def _kotak_expiry(row: Dict[str, Any]) -> Any:
     if _normalize_expiry(readable):
         return readable
     raw = row.get("pExpiryDate") or row.get("lExpiryDate") or row.get("expiry")
+    if raw is None:
+        return None
     try:
         epoch = float(raw)
     except (TypeError, ValueError):
@@ -369,9 +371,10 @@ class InstrumentMasterService:
                     norm_sym = trd_sym.upper()
                     if exchange == "NSE" and series and norm_sym.endswith(f"-{series}"):
                         norm_sym = norm_sym[: -len(series) - 1]  # RELIANCE-EQ -> RELIANCE
-                    inst_type = _classify_cash_type(series, isin or "", norm_sym, name, raw_inst, exchange)
-                    if not inst_type:
+                    resolved_type = _classify_cash_type(series, str(isin or ""), norm_sym, name, raw_inst, exchange)
+                    if not resolved_type:
                         continue
+                    inst_type = resolved_type
                 parsed.append({
                     "exchange": exchange,
                     "exchange_segment": seg_l,

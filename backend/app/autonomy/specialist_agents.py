@@ -28,11 +28,11 @@ import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.config import FII_DII_MAX_AGE_DAYS, RISK_POLICY
-from app.models.schemas import DataStatus, MarketRegime
+from app.models.schemas import MarketRegime
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.multi_agent")
@@ -944,7 +944,8 @@ class TradeReviewAgent(BaseSpecialistAgent):
             return self._unavailable(inp, "Corrupt/non-numeric net_pnl in closed trade.", ["TRADE_LEDGER"])
         charges = _finite_float(t.get("charges")) or 0.0
         gross_pnl = _finite_float(t.get("gross_pnl")) or 0.0
-        ctx = t.get("trade_context") if isinstance(t.get("trade_context"), dict) else {}
+        raw_ctx = t.get("trade_context")
+        ctx: Dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
         rvol = _finite_float(ctx.get("rvol")) or 1.0
         findings: List[str] = []
         if net_pnl < 0:

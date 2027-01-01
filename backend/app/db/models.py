@@ -1,4 +1,3 @@
-from datetime import datetime
 from sqlalchemy import (
     Boolean,
     Column,
@@ -8,9 +7,11 @@ from sqlalchemy import (
     String,
     Text,
 )
-from sqlalchemy.orm import declarative_base
+from sqlalchemy.orm import DeclarativeBase
 
-Base = declarative_base()
+
+class Base(DeclarativeBase):
+    pass
 
 # PostgreSQL advisory lock shared by the migrations and the start-up table check.
 SCHEMA_LOCK_ID = 427605

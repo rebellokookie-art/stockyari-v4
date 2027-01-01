@@ -480,7 +480,8 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         if ltp <= 0:
             raise SymbolUnavailable(f"Invalid LTP ({ltp}) for {sym}")
 
-        depth_obj = row.get("depth") if isinstance(row.get("depth"), dict) else {}
+        raw_depth = row.get("depth")
+        depth_obj: Dict[str, Any] = raw_depth if isinstance(raw_depth, dict) else {}
         raw_buys = depth_obj.get("buy") or row.get("buy_depth") or []
         raw_sells = depth_obj.get("sell") or row.get("sell_depth") or []
         depth_bids = [
@@ -688,18 +689,18 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         or row.get("eSeg")
                         or ""
                     ).strip().lower()
-                    sym = seg_tok_to_sym.get((seg, tok)) if (seg and tok) else None
-                    if not sym and tok and tok_counts.get(tok, 0) == 1:
-                        sym = tok_to_sym.get(tok)
-                    if not sym and not tok and not seg and len(data_list) == len(chunk) == 1:
-                        sym = chunk[row_idx][0]
-                    if not sym:
+                    matched_sym: Optional[str] = seg_tok_to_sym.get((seg, tok)) if (seg and tok) else None
+                    if not matched_sym and tok and tok_counts.get(tok, 0) == 1:
+                        matched_sym = tok_to_sym.get(tok)
+                    if not matched_sym and not tok and not seg and len(data_list) == len(chunk) == 1:
+                        matched_sym = chunk[row_idx][0]
+                    if not matched_sym:
                         continue
                     try:
-                        results[sym] = self._parse_quote_row(sym, row, resp_now)
-                        matched_syms.add(sym)
+                        results[matched_sym] = self._parse_quote_row(matched_sym, row, resp_now)
+                        matched_syms.add(matched_sym)
                     except Exception:
-                        results[sym] = self._cached_or_unavailable(sym, resp_now)
+                        results[matched_sym] = self._cached_or_unavailable(matched_sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
                         results[sym] = self._cached_or_unavailable(sym, resp_now)
@@ -746,18 +747,18 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 ts = str(item[0])
                 o = _safe_float(item[1])
                 h = _safe_float(item[2])
-                l = _safe_float(item[3])
+                low_px = _safe_float(item[3])
                 c = _safe_float(item[4])
                 v = max(0, _safe_int(item[5])) if len(item) > 5 else 0
-                if c <= 0 or h < l:
+                if c <= 0 or h < low_px:
                     continue
                 # Kotak's opening bar can take its open from the pre-open auction, outside the bar's own range.
-                h, l = max(h, o, c), min(l, c) if o <= 0 else min(l, o, c)
+                h, low_px = max(h, o, c), min(low_px, c) if o <= 0 else min(low_px, o, c)
                 row_dict: Dict[str, Any] = {
                     "ts": ts,
                     "open": o,
                     "high": h,
-                    "low": l,
+                    "low": low_px,
                     "close": c,
                     "volume": v,
                 }
@@ -768,15 +769,15 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                 c = _safe_float(item.get("close"))
                 o = _safe_float(item.get("open"), c)
                 h = _safe_float(item.get("high"), max(o, c))
-                l = _safe_float(item.get("low"), min(o, c))
+                low_px = _safe_float(item.get("low"), min(o, c))
                 v = _safe_int(item.get("volume"))
-                if c <= 0 or h < l:
+                if c <= 0 or h < low_px:
                     continue
                 normalized.append({
                     "ts": str(item.get("ts") or item.get("timestamp") or ""),
                     "open": o,
                     "high": h,
-                    "low": l,
+                    "low": low_px,
                     "close": c,
                     "volume": v,
                 })
@@ -818,7 +819,6 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             clamped_days = max(1, min(int(days), max_days))
             from_dt = (datetime.now(IST) - timedelta(days=clamped_days)).strftime("%Y-%m-%d")
             to_dt = datetime.now(IST).strftime("%Y-%m-%d")
-            pacing = {"rate_timeout": 5.0, "limiter": self.history_limiter, "backoff": 1.0}
             for token in self._history_tokens(sym, meta):
                 try:
                     resp = self._call_with_retry(
@@ -827,7 +827,9 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         interval=kotak_interval,
                         from_date=from_dt,
                         to_date=to_dt,
-                        **pacing,
+                        rate_timeout=5.0,
+                        limiter=self.history_limiter,
+                        backoff=1.0,
                     )
                 except TypeError:
                     resp = self._call_with_retry(
@@ -837,7 +839,9 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
                         interval=interval,
                         from_date=from_dt,
                         to_date=to_dt,
-                        **pacing,
+                        rate_timeout=5.0,
+                        limiter=self.history_limiter,
+                        backoff=1.0,
                     )
                 candles = self._normalize_candles(self._raw_candles(resp))
                 if candles:
@@ -966,19 +970,20 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         **kwargs: Any,
     ) -> Optional[Any]:
         """Create read-only SFeedWebSocket stream via official Kotak Neo 3.0.14 SDK (requires 2FA)."""
-        if not self.is_ws_ready() or not hasattr(self.client, "create_websocket"):
+        client = self.client
+        if client is None or not self.is_ws_ready() or not hasattr(client, "create_websocket"):
             return None
         try:
-            sig = inspect.signature(self.client.create_websocket)
+            sig = inspect.signature(client.create_websocket)
             params = sig.parameters
             if "on_message" in params:
-                return self.client.create_websocket(
+                return client.create_websocket(
                     on_message=on_message,
                     on_error=on_error,
                     on_open=on_open,
                     on_close=on_close,
                 )
-            return self.client.create_websocket(**kwargs)
+            return client.create_websocket(**kwargs)
         except Exception as exc:
             self._record_failure(f"Kotak websocket init error: {exc}")
             return None
@@ -993,9 +998,12 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
         Computes Black-Scholes IV only when valid spot, expiry, and option price inputs exist.
         """
         now_ist = datetime.now(IST)
-        common = data_obj.get("common_data") if isinstance(data_obj.get("common_data"), dict) else {}
-        calls = data_obj.get("call") if isinstance(data_obj.get("call"), list) else []
-        puts = data_obj.get("put") if isinstance(data_obj.get("put"), list) else []
+        raw_common = data_obj.get("common_data")
+        common: Dict[str, Any] = raw_common if isinstance(raw_common, dict) else {}
+        raw_calls = data_obj.get("call")
+        calls: List[Any] = raw_calls if isinstance(raw_calls, list) else []
+        raw_puts = data_obj.get("put")
+        puts: List[Any] = raw_puts if isinstance(raw_puts, list) else []
         if not calls and not puts:
             return None
 
@@ -1056,10 +1064,14 @@ class KotakNeoMarketDataProvider(MarketDataProvider):
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
-                inst = entry.get("instrument") if isinstance(entry.get("instrument"), dict) else {}
-                quote = entry.get("quote") if isinstance(entry.get("quote"), dict) else {}
-                oi_obj = entry.get("openInterest") if isinstance(entry.get("openInterest"), dict) else {}
-                greeks_obj = entry.get("greeks") if isinstance(entry.get("greeks"), dict) else {}
+                raw_inst = entry.get("instrument")
+                inst: Dict[str, Any] = raw_inst if isinstance(raw_inst, dict) else {}
+                raw_quote = entry.get("quote")
+                quote: Dict[str, Any] = raw_quote if isinstance(raw_quote, dict) else {}
+                raw_oi = entry.get("openInterest")
+                oi_obj: Dict[str, Any] = raw_oi if isinstance(raw_oi, dict) else {}
+                raw_greeks = entry.get("greeks")
+                greeks_obj: Dict[str, Any] = raw_greeks if isinstance(raw_greeks, dict) else {}
                 strike = _safe_float(inst.get("strikePrice"))
                 if strike <= 0:
                     continue
@@ -1403,8 +1415,8 @@ class KotakSFeedClient:
                 try:
                     res = close_fn()
                     if inspect.isawaitable(res):
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(res)
+                        asyncio.get_running_loop()
+                        asyncio.ensure_future(res)
                 except RuntimeError:
                     pass
         task = self._stream_task

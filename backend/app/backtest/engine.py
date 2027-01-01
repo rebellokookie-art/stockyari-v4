@@ -111,18 +111,19 @@ class BacktestEngine:
 
     @staticmethod
     def load_ohlcv_csv(csv_text: str) -> List[Dict[str, Any]]:
-        import csv, io
+        import csv
+        import io
         reader = csv.DictReader(io.StringIO(csv_text.strip()))
         out: List[Dict[str, Any]] = []
         for r in reader:
             ts = str(r.get("ts") or r.get("date") or r.get("Date") or r.get("timestamp") or "").strip()
             o = float(r.get("open") or r.get("Open") or 0)
             h = float(r.get("high") or r.get("High") or 0)
-            l = float(r.get("low") or r.get("Low") or 0)
+            low_px = float(r.get("low") or r.get("Low") or 0)
             c = float(r.get("close") or r.get("Close") or 0)
             v = int(float(r.get("volume") or r.get("Volume") or 0))
-            if min(o, h, l, c) > 0:
-                out.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": v})
+            if min(o, h, low_px, c) > 0:
+                out.append({"ts": ts, "open": o, "high": h, "low": low_px, "close": c, "volume": v})
         if out and all(c["ts"] for c in out):
             def timestamp_key(candle: Dict[str, Any]) -> datetime:
                 raw_ts = candle["ts"]
@@ -173,7 +174,7 @@ class BacktestEngine:
             highs = [float(c["high"]) for c in hist]
             lows = [float(c["low"]) for c in hist]
             vols = [
-                int(c.get("volume") if c.get("volume") is not None else (1000 if validation_mode == "SYNTHETIC_TEST_ONLY" else 0))
+                int(float(str(c["volume"]))) if c.get("volume") is not None else (1000 if validation_mode == "SYNTHETIC_TEST_ONLY" else 0)
                 for c in hist
             ]
 

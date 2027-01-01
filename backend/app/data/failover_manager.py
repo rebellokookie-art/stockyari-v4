@@ -452,9 +452,9 @@ class MarketDataFailoverManager:
                 o = round(price, 2)
                 c = round(price + wave, 2)
                 h = round(max(o, c) * 1.0025, 2)
-                l = round(min(o, c) * 0.9975, 2)
+                low_px = round(min(o, c) * 0.9975, 2)
                 vol = int(12000 + (i % 7) * 4500)
-                candles.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": vol})
+                candles.append({"ts": ts, "open": o, "high": h, "low": low_px, "close": c, "volume": vol})
                 price = c
             return {
                 "symbol": sym,
@@ -662,11 +662,14 @@ class MarketDataFailoverManager:
     def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = False) -> Dict[str, Any]:
         sym = symbol.upper()
         key = f"{sym}:{expiry or 'nearest'}"
-        for provider, expiry_arg in ((self.kotak, "expiry"), (self.upstox, "expiry_date")):
+        for provider in (self.kotak, self.upstox):
             if not provider.is_healthy() and not (isinstance(provider, KotakNeoMarketDataProvider) and provider._ensure_rest_client()):
                 continue
             try:
-                raw = provider.get_option_chain(sym, **{expiry_arg: expiry})
+                if isinstance(provider, KotakNeoMarketDataProvider):
+                    raw = provider.get_option_chain(sym, expiry=expiry)
+                else:
+                    raw = provider.get_option_chain(sym, expiry_date=expiry)
                 if not raw:
                     continue
                 if isinstance(raw, dict) and raw.get("data_status", "LIVE") not in ("LIVE", "DELAYED"):

@@ -17,7 +17,6 @@ from app.models.schemas import (
     AssetType,
     DataStatus,
     MarketDataRecord,
-    MarketRegime,
     RiskValidationResult,
     Side,
     TradeProposal,
@@ -95,6 +94,7 @@ class AutonomousOrchestrator:
         self.last_regime: str = "UNKNOWN"
         self.advance_decline_ratio: Optional[float] = None
         self.total_cycles_run: int = 0
+        self._scan_cursor: int = 0
         self.control = AutonomyControlState()
         self._entry_lock = threading.RLock()
         self._risk_day = None
@@ -736,13 +736,13 @@ class AutonomousOrchestrator:
                 reviews = list(pool.map(evaluate_setup_with_llm, [{
                     "symbol": cand.get("symbol"),
                     "strategy_name": cand.get("strategy_name"),
-                    "asset_type": cand.get("asset_type").value if hasattr(cand.get("asset_type"), "value") else str(cand.get("asset_type")),
+                    "asset_type": (cand_asset.value if isinstance(cand_asset := cand.get("asset_type"), AssetType) else str(cand_asset)),
                     "entry_price": cand.get("entry_price"),
                     "stop_loss": cand.get("stop_loss"),
                     "target_price": cand.get("target_price"),
                     "market_regime": regime.value,
                 } for cand in ranked]))
-            for cand, ai_eval in zip(ranked, reviews):
+            for cand, ai_eval in zip(ranked, reviews, strict=False):
                 flags = ai_eval.get("risk_flags") or []
                 if "LLM_ERROR_FAIL_SAFE" in flags:
                     reason = "Configured AI provider failed; blocking all new entries for this cycle."
@@ -854,6 +854,7 @@ class AutonomousOrchestrator:
                 self.ledger.append_audit_log("TRAILING_SL_UPDATED", {"order_id": t["order_id"], "old_sl": old_sl, "new_sl": t["stop_loss"]})
                 self.notifier.send_trailing_sl_update(t, old_sl, float(t["stop_loss"]))
 
+            exit_reason: Optional[str]
             if now_ist.time() >= RISK_POLICY.INTRADAY_FORCE_SQUAREOFF and t["asset_type"] in ("EQUITY_INTRADAY", "OPTIONS"):
                 exit_reason = "EOD_1500_SQUAREOFF"
             else:
@@ -921,17 +922,17 @@ class AutonomousOrchestrator:
         # Filter real audit logs for this order_id / proposal_id
         all_logs = self.ledger.get_audit_logs(300)
         matching_logs = [
-            l for l in all_logs
-            if (l.get("details") or {}).get("order_id") == order_id
-            or (l.get("details") or {}).get("proposal_id") == trade.get("proposal_id")
+            log_entry for log_entry in all_logs
+            if (log_entry.get("details") or {}).get("order_id") == order_id
+            or (log_entry.get("details") or {}).get("proposal_id") == trade.get("proposal_id")
         ]
         log_by_action: Dict[str, Dict[str, Any]] = {}
         trailing_events: List[Dict[str, Any]] = []
-        for l in matching_logs:
-            act = l.get("action")
-            log_by_action.setdefault(act, l)
+        for log_entry in matching_logs:
+            act = str(log_entry.get("action") or "")
+            log_by_action.setdefault(act, log_entry)
             if act == "TRAILING_SL_UPDATED":
-                trailing_events.append(l)
+                trailing_events.append(log_entry)
 
         is_closed = trade["status"] != "OPEN"
         timeline = [
@@ -1267,21 +1268,20 @@ class AutonomousOrchestrator:
         }
         rejected_events = [
             {
-                "ts": l.get("ts"),
-                "action": l.get("action"),
-                "symbol": (l.get("details") or {}).get("symbol", ""),
-                "reason": (l.get("details") or {}).get("reason")
-                or (l.get("details") or {}).get("reasoning")
-                or str((l.get("details") or {}).get("conflicts") or l.get("action")),
+                "ts": log_entry.get("ts"),
+                "action": log_entry.get("action"),
+                "symbol": (log_entry.get("details") or {}).get("symbol", ""),
+                "reason": (log_entry.get("details") or {}).get("reason")
+                or (log_entry.get("details") or {}).get("reasoning")
+                or str((log_entry.get("details") or {}).get("conflicts") or log_entry.get("action")),
             }
-            for l in logs
-            if l.get("action") in rejection_actions
+            for log_entry in logs
+            if log_entry.get("action") in rejection_actions
         ][:15]
 
         # Portfolio metrics shared / attributed by domain
         open_trades = [t for t in all_trades if t.get("status") == "OPEN"]
         closed_trades = [t for t in all_trades if t.get("status") != "OPEN"]
-        total_realized = round(sum(float(t.get("net_pnl") or 0.0) for t in closed_trades), 2)
         total_unrealized = 0.0
         for t in open_trades:
             q = (quotes or {}).get(t["symbol"])
@@ -1289,8 +1289,6 @@ class AutonomousOrchestrator:
                 diff = (q.ltp - float(t["entry_price"])) if t["side"] == "BUY" else (float(t["entry_price"]) - q.ltp)
                 total_unrealized += diff * int(t["quantity"])
         total_unrealized = round(total_unrealized, 2)
-        wins = sum(1 for t in closed_trades if float(t.get("net_pnl") or 0.0) > 0)
-        overall_win_rate = round((wins / len(closed_trades)) * 100.0, 1) if closed_trades else 0.0
 
         strategy_scopes = {
             "technical_analysis": "Multi-timeframe EMA/RSI/MACD/VWAP/ATR & price structure",
@@ -1361,9 +1359,9 @@ class AutonomousOrchestrator:
                 ][:5] or rejected_events[:2]
 
             err_logs = [
-                {"ts": l.get("ts"), "action": l.get("action"), "detail": l.get("details")}
-                for l in logs
-                if "ERROR" in str(l.get("action", "")) or "FAIL" in str(l.get("action", ""))
+                {"ts": log_entry.get("ts"), "action": log_entry.get("action"), "detail": log_entry.get("details")}
+                for log_entry in logs
+                if "ERROR" in str(log_entry.get("action", "")) or "FAIL" in str(log_entry.get("action", ""))
             ][:5]
 
             agent_cycles = int(runtime.get("cycles_run") or 0) or cycles_run

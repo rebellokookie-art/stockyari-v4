@@ -1,14 +1,17 @@
+import asyncio
 import json
 import os
+import threading as _threading
+import time as _time
+from collections import defaultdict as _defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
-import asyncio
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse as _JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from app.data.nse_calendar import is_nse_trading_day
@@ -57,11 +60,6 @@ app.add_middleware(
     allow_methods=["GET", "POST", "PUT", "OPTIONS"],
     allow_headers=["Content-Type", "X-Stockyari-API-Key"],
 )
-
-import threading as _threading
-import time as _time
-from collections import defaultdict as _defaultdict
-from fastapi.responses import JSONResponse as _JSONResponse
 
 _RATE_LOCK = _threading.Lock()
 _RATE_BUCKETS: Dict[str, List[float]] = _defaultdict(list)
@@ -675,7 +673,7 @@ def update_demo_account_config(req: DemoAccountConfigRequest):
         )
         return {"ok": True, "config": cfg, "demo_account": _orchestrator.demo_account.reconcile()}
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/demo-account/reset", dependencies=[Depends(verify_api_key)])
@@ -689,7 +687,7 @@ def reset_demo_account(req: DemoAccountResetRequest):
         _orchestrator.refresh_risk(datetime.now(IST))
         return {"ok": True, "demo_account": snap}
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
