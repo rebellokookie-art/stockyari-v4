@@ -113,6 +113,31 @@ def _compute_nifty_change_pct(quotes: Dict[str, Any], failover: MarketDataFailov
     return None
 
 
+def _today_opening_range(candles: List[Dict[str, Any]], now: datetime) -> tuple[float, float]:
+    """Extract opening-range high/low from today's IST session candles (falling back only if timestamps absent)."""
+    today_date = now.astimezone(IST).date()
+    today_candles: List[Dict[str, Any]] = []
+    has_any_ts = False
+    for c in candles:
+        raw_ts = c.get("timestamp") or c.get("time") or c.get("datetime")
+        if not raw_ts:
+            continue
+        has_any_ts = True
+        try:
+            dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            dt_ist = dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
+            if dt_ist.date() == today_date:
+                today_candles.append(c)
+        except Exception:
+            continue
+    window = today_candles[:3] if today_candles else ([] if has_any_ts else candles[:3])
+    if not window:
+        window = candles[-3:]
+    highs = [float(c["high"]) for c in window]
+    lows = [float(c["low"]) for c in window]
+    return max(highs), min(lows)
+
+
 def build_scanner_candidates(
     quotes: Dict[str, Any],
     failover: MarketDataFailoverManager,
@@ -120,6 +145,8 @@ def build_scanner_candidates(
     regime: MarketRegime = MarketRegime.WEAK_BULLISH,
     remaining_daily_budget: float = 3000.0,
     scanner_rows: Optional[List[Dict[str, Any]]] = None,
+    prefetched_candles: Optional[Dict[str, Dict[str, Any]]] = None,
+    scan_metrics: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     now = (now_ist or datetime.now(IST)).astimezone(IST)
     candidates: List[Dict[str, Any]] = []
@@ -148,162 +175,187 @@ def build_scanner_candidates(
     # 2. Equity Intraday & Swing Candidates
     inst_master = getattr(failover, "instrument_master", None)
     tradable = []
+    skipped_count = 0
     for sym, q in quotes.items():
         if sym in ("NIFTY", "BANKNIFTY", "INDIAVIX") or q.ltp <= 0:
+            skipped_count += 1
             continue
         if q.status not in (DataStatus.LIVE, DataStatus.DELAYED) or q.delay_seconds > 15:
+            skipped_count += 1
             continue
         if inst_master is not None and inst_master.has_instruments():
             inst = inst_master.get_instrument(sym)
             if inst is None or not inst.get("is_active", True) or not inst.get("is_valid", True):
+                skipped_count += 1
                 continue
         tradable.append((sym, q))
     tradable.sort(key=lambda item: abs(item[1].change_pct or 0.0), reverse=True)
-    broker_has_delivery_data = True
-    for sym, q in tradable[:SCAN_CANDLE_LIMIT]:
-        hist = failover.get_historical_candles(sym, interval="15m", days=10)
-        candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
+    delivery_unsupported_sources: set[str] = set()
+    evaluated_count = 0
+    errors_list: List[str] = []
+    batch_syms = tradable[:SCAN_CANDLE_LIMIT]
+    skipped_count += max(0, len(tradable) - len(batch_syms))
 
-        if hist.get("interval", "15m") != "15m":
-            candles = []
-        if len(candles) >= 5:
-            features = market_features(candles, q.ltp, hist["data_status"], "15m")
-            if len(candles) >= 20 and not features:
-                continue
-            selected = run_strategy_suite(sym, features, regime)["selected"] if features else None
-            closes = [c["close"] for c in candles]
-            highs = [c["high"] for c in candles]
-            lows = [c["low"] for c in candles]
-            volumes = [int(c.get("volume", 0)) for c in candles]
-            avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
-            or_high = max(highs[:3]) if len(highs) >= 3 else highs[0]
-            or_low = min(lows[:3]) if len(lows) >= 3 else lows[0]
-    
-            intraday_setup = evaluate_intraday_setup(
-                symbol=sym,
-                closes=closes,
-                highs=highs,
-                lows=lows,
-                volumes=volumes,
-                or_high=or_high,
-                or_low=or_low,
-                avg_volume=avg_vol,
-            )
-            micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
-                sym, q, candles, data_status=hist.get("data_status", q.status.value), now_ist=now
-            )
-            oflow = micro.get("order_flow") or {}
-            vol_meta = micro.get("volume_analysis") or {}
-            row = scanner_row(q, candles, micro) if scanner_rows is not None else None
-            if row:
-                scanner_rows.append(row)
-            if selected and selected["asset_type"] == AssetType.EQUITY_INTRADAY.value:
-                candidates.append({
-                    **selected, "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
-                    "side": Side(selected["side"]), "asset_type": AssetType.EQUITY_INTRADAY,
-                    "indicators": features, "order_flow": oflow, "volume_analysis": vol_meta,
-                    "score": selected["quality_score"], "reasoning": selected["reason"],
-                    "proposed_risk": min(remaining_daily_budget, selected["max_risk_inr"]),
-                })
-            elif intraday_setup:
-                q_score = float(intraday_setup.get("quality_score", 75))
-                candidates.append({
-                    "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
-                    "symbol": sym,
-                    "asset_type": AssetType.EQUITY_INTRADAY,
-                    "side": Side(intraday_setup["side"]),
-                    "strategy_name": intraday_setup["strategy_name"],
-                    "entry_price": q.ltp,
-                    "stop_loss": intraday_setup["stop_loss"],
-                    "target_price": intraday_setup["target_price"],
-                    "quality_score": q_score,
-                    "score": q_score,
-                    "order_flow": oflow,
-                    "volume_analysis": vol_meta,
-                    "indicators": features or micro.get("indicators") or {},
-                    "reasoning": (
-                        f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} "
-                        f"RSI={intraday_setup['rsi']} Flow={oflow.get('pressure', 'BALANCED')}"
-                    ),
-                })
-            else:
-                ema_fast = sum(closes[-5:]) / 5.0
-                ema_slow = sum(closes[-15:]) / min(len(closes), 15)
-                momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
-                if ema_fast > ema_slow and momentum > 0.001:
-                    sl = round(q.ltp * 0.992, 2)
-                    tgt = round(q.ltp * 1.018, 2)
-                    q_score = round(min(92.0, 70.0 + momentum * 1000), 2)
+    for sym, q in batch_syms:
+        evaluated_count += 1
+        try:
+            hist = failover.get_historical_candles(sym, interval="15m", days=10)
+            candles = hist.get("candles", []) if hist.get("data_status") in ("LIVE", "DELAYED") else []
+            if prefetched_candles is not None and hist.get("data_status") in ("LIVE", "DELAYED"):
+                prefetched_candles[sym] = hist
+
+            if hist.get("interval", "15m") != "15m":
+                candles = []
+            if len(candles) >= 5:
+                features = market_features(candles, q.ltp, hist["data_status"], "15m")
+                if len(candles) >= 20 and not features:
+                    skipped_count += 1
+                    continue
+                selected = run_strategy_suite(sym, features, regime)["selected"] if features else None
+                closes = [c["close"] for c in candles]
+                highs = [c["high"] for c in candles]
+                lows = [c["low"] for c in candles]
+                volumes = [int(c.get("volume", 0)) for c in candles]
+                avg_vol = sum(volumes[-20:]) / max(1, min(len(volumes), 20))
+                or_high, or_low = _today_opening_range(candles, now)
+
+                intraday_setup = evaluate_intraday_setup(
+                    symbol=sym,
+                    closes=closes,
+                    highs=highs,
+                    lows=lows,
+                    volumes=volumes,
+                    or_high=or_high,
+                    or_low=or_low,
+                    avg_volume=avg_vol,
+                )
+                micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
+                    sym, q, candles, data_status=hist.get("data_status", q.status.value), now_ist=now
+                )
+                oflow = micro.get("order_flow") or {}
+                vol_meta = micro.get("volume_analysis") or {}
+                row = scanner_row(q, candles, micro) if scanner_rows is not None else None
+                if row:
+                    scanner_rows.append(row)
+                if selected and selected["asset_type"] == AssetType.EQUITY_INTRADAY.value:
+                    candidates.append({
+                        **selected, "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
+                        "side": Side(selected["side"]), "asset_type": AssetType.EQUITY_INTRADAY,
+                        "indicators": features, "order_flow": oflow, "volume_analysis": vol_meta,
+                        "score": selected["quality_score"], "reasoning": selected["reason"],
+                        "proposed_risk": min(remaining_daily_budget, selected["max_risk_inr"]),
+                    })
+                elif intraday_setup:
+                    q_score = float(intraday_setup.get("quality_score", 75))
                     candidates.append({
                         "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
                         "symbol": sym,
                         "asset_type": AssetType.EQUITY_INTRADAY,
-                        "side": Side.BUY,
-                        "strategy_name": "INTRADAY_VWAP_MOMENTUM",
+                        "side": Side(intraday_setup["side"]),
+                        "strategy_name": intraday_setup["strategy_name"],
                         "entry_price": q.ltp,
-                        "stop_loss": sl,
-                        "target_price": tgt,
+                        "stop_loss": intraday_setup["stop_loss"],
+                        "target_price": intraday_setup["target_price"],
                         "quality_score": q_score,
                         "score": q_score,
                         "order_flow": oflow,
                         "volume_analysis": vol_meta,
                         "indicators": features or micro.get("indicators") or {},
-                        "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%, Flow={oflow.get('pressure', 'BALANCED')}",
+                        "reasoning": (
+                            f"{intraday_setup['strategy_name']} RVOL={intraday_setup['rvol']} "
+                            f"RSI={intraday_setup['rsi']} Flow={oflow.get('pressure', 'BALANCED')}"
+                        ),
                     })
-    
-        if not broker_has_delivery_data:
-            continue
-        swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
-        sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
-        if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
-            last_candle = sw_candles[-1]
-            delivery_pct_raw = last_candle.get("delivery_pct", last_candle.get("delivery_percentage"))
-            if delivery_pct_raw is None:
-                delivery_qty = last_candle.get("delivery_qty", last_candle.get("delivery_quantity"))
-                traded_qty = last_candle.get("volume", last_candle.get("traded_quantity"))
-                if delivery_qty is not None and traded_qty:
-                    delivery_pct_raw = (float(delivery_qty) / float(traded_qty)) * 100.0
+                else:
+                    ema_fast = sum(closes[-5:]) / 5.0
+                    ema_slow = sum(closes[-15:]) / min(len(closes), 15)
+                    momentum = (closes[-1] - closes[-5]) / closes[-5] if closes[-5] > 0 else 0.0
+                    if ema_fast > ema_slow and momentum > 0.001:
+                        sl = round(q.ltp * 0.992, 2)
+                        tgt = round(q.ltp * 1.018, 2)
+                        q_score = round(min(92.0, 70.0 + momentum * 1000), 2)
+                        candidates.append({
+                            "proposal_id": f"AUTO-INT-{sym}-{now_tag}",
+                            "symbol": sym,
+                            "asset_type": AssetType.EQUITY_INTRADAY,
+                            "side": Side.BUY,
+                            "strategy_name": "INTRADAY_VWAP_MOMENTUM",
+                            "entry_price": q.ltp,
+                            "stop_loss": sl,
+                            "target_price": tgt,
+                            "quality_score": q_score,
+                            "score": q_score,
+                            "order_flow": oflow,
+                            "volume_analysis": vol_meta,
+                            "indicators": features or micro.get("indicators") or {},
+                            "reasoning": f"EMA5 ({ema_fast:.2f}) > EMA15 ({ema_slow:.2f}), momentum +{momentum*100:.2f}%, Flow={oflow.get('pressure', 'BALANCED')}",
+                        })
 
-            # This scan needs delivery volumes. A feed that lacks them for one stock lacks them for all.
-            broker_has_delivery_data = delivery_pct_raw is not None
-            stock_base = float(sw_candles[-20]["close"])
-            nifty_base = float(nifty_closes[-20])
-            stock_last = float(sw_candles[-1]["close"])
-            nifty_last = float(nifty_closes[-1])
-            if delivery_pct_raw is None or min(stock_base, nifty_base, stock_last, nifty_last) <= 0:
+            if q.source in delivery_unsupported_sources:
                 continue
-            delivery_pct = float(delivery_pct_raw)
-            rs_vs_nifty = (stock_last / stock_base) / (nifty_last / nifty_base)
-            sw_setup = evaluate_swing_setup(
-                symbol=sym,
-                closes=[float(c["close"]) for c in sw_candles],
-                highs=[float(c["high"]) for c in sw_candles],
-                lows=[float(c["low"]) for c in sw_candles],
-                volumes=[int(c.get("volume", 0)) for c in sw_candles],
-                delivery_pct=delivery_pct,
-                rs_vs_nifty=rs_vs_nifty,
-            )
-            if sw_setup:
-                sw_score = float(sw_setup.get("quality_score", 80))
-                sw_micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
-                    sym, q, sw_candles, data_status=swing_hist.get("data_status", q.status.value), now_ist=now
+            swing_hist = failover.get_historical_candles(sym, interval="1d", days=60)
+            sw_candles = swing_hist.get("candles", []) if swing_hist.get("data_status") in ("LIVE", "DELAYED") else []
+            if len(sw_candles) >= 20 and len(nifty_closes) >= 20:
+                last_candle = sw_candles[-1]
+                delivery_pct_raw = last_candle.get("delivery_pct", last_candle.get("delivery_percentage"))
+                if delivery_pct_raw is None:
+                    delivery_qty = last_candle.get("delivery_qty", last_candle.get("delivery_quantity"))
+                    traded_qty = last_candle.get("volume", last_candle.get("traded_quantity"))
+                    if delivery_qty is not None and traded_qty:
+                        delivery_pct_raw = (float(delivery_qty) / float(traded_qty)) * 100.0
+
+                # Delivery tracking is scoped per data source so one provider lacking delivery does not disable others.
+                if delivery_pct_raw is None:
+                    delivery_unsupported_sources.add(str(swing_hist.get("source") or q.source))
+                    continue
+                stock_base = float(sw_candles[-20]["close"])
+                nifty_base = float(nifty_closes[-20])
+                stock_last = float(sw_candles[-1]["close"])
+                nifty_last = float(nifty_closes[-1])
+                if min(stock_base, nifty_base, stock_last, nifty_last) <= 0:
+                    continue
+                delivery_pct = float(delivery_pct_raw)
+                rs_vs_nifty = (stock_last / stock_base) / (nifty_last / nifty_base)
+                sw_setup = evaluate_swing_setup(
+                    symbol=sym,
+                    closes=[float(c["close"]) for c in sw_candles],
+                    highs=[float(c["high"]) for c in sw_candles],
+                    lows=[float(c["low"]) for c in sw_candles],
+                    volumes=[int(c.get("volume", 0)) for c in sw_candles],
+                    delivery_pct=delivery_pct,
+                    rs_vs_nifty=rs_vs_nifty,
                 )
-                candidates.append({
-                    "proposal_id": f"AUTO-SWG-{sym}-{now_tag}",
-                    "symbol": sym,
-                    "asset_type": AssetType.EQUITY_SWING,
-                    "side": Side(sw_setup["side"]),
-                    "strategy_name": sw_setup["strategy_name"],
-                    "entry_price": q.ltp,
-                    "stop_loss": sw_setup["stop_loss"],
-                    "target_price": sw_setup["target_price"],
-                    "quality_score": sw_score,
-                    "score": sw_score,
-                    "order_flow": sw_micro.get("order_flow") or {},
-                    "volume_analysis": sw_micro.get("volume_analysis") or {},
-                    "indicators": market_features(sw_candles, q.ltp, swing_hist["data_status"], "1d"),
-                    "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
-                })
+                if sw_setup:
+                    sw_score = float(sw_setup.get("quality_score", 80))
+                    sw_micro = MarketIntelligenceEngine().analyze_symbol_microstructure(
+                        sym, q, sw_candles, data_status=swing_hist.get("data_status", q.status.value), now_ist=now
+                    )
+                    candidates.append({
+                        "proposal_id": f"AUTO-SWG-{sym}-{now_tag}",
+                        "symbol": sym,
+                        "asset_type": AssetType.EQUITY_SWING,
+                        "side": Side(sw_setup["side"]),
+                        "strategy_name": sw_setup["strategy_name"],
+                        "entry_price": q.ltp,
+                        "stop_loss": sw_setup["stop_loss"],
+                        "target_price": sw_setup["target_price"],
+                        "quality_score": sw_score,
+                        "score": sw_score,
+                        "order_flow": sw_micro.get("order_flow") or {},
+                        "volume_analysis": sw_micro.get("volume_analysis") or {},
+                        "indicators": market_features(sw_candles, q.ltp, swing_hist["data_status"], "1d"),
+                        "reasoning": f"Swing {sw_setup['strategy_name']} RS={sw_setup['rs_vs_nifty']}",
+                    })
+        except Exception as exc:
+            errors_list.append(f"{sym}: {exc}")
+
+    if scan_metrics is not None:
+        scan_metrics.update({
+            "symbols_evaluated": evaluated_count,
+            "symbols_skipped": skipped_count,
+            "signals_generated": len(candidates),
+            "scan_errors": errors_list,
+        })
     return candidates
 
 
@@ -313,10 +365,16 @@ def publish_scanner_snapshot(
     quotes: Dict[str, Any],
     rows: List[Dict[str, Any]],
     now: datetime,
+    prefetched_candles: Optional[Dict[str, Dict[str, Any]]] = None,
+    scan_metrics: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Save the scan for the API, which would otherwise repeat it on the same candle allowance."""
-    analysed = {row["symbol"]: quotes[row["symbol"]] for row in rows}
-    candles = {sym: failover.get_historical_candles(sym, interval="15m", days=10) for sym in analysed}
+    """Save the scan for the API, reusing prefetched candles to protect broker API rate limits."""
+    analysed = {row["symbol"]: quotes[row["symbol"]] for row in rows if row["symbol"] in quotes}
+    cached = prefetched_candles or {}
+    candles = {
+        sym: cached.get(sym) or failover.get_historical_candles(sym, interval="15m", days=10)
+        for sym in analysed
+    }
     alerts = StockScannerAgent().scan_universe(analysed, candles, now_ist=now)
     for alert in alerts:
         if alert.get("quality_score", 0) >= 80:
@@ -324,10 +382,14 @@ def publish_scanner_snapshot(
     previous = orchestrator.ledger.load_state(SCANNER_STATE_KEY) or {}
     oldest = (now - timedelta(minutes=15)).isoformat()
     kept = [r for r in previous.get("setups", []) if r["symbol"] not in analysed and r["scanned_at"] >= oldest]
-    orchestrator.ledger.save_state(
-        SCANNER_STATE_KEY,
-        {"generated_at": now.isoformat(), "setups": [*rows, *kept][:100], "alerts": alerts[:20]},
-    )
+    payload: Dict[str, Any] = {
+        "generated_at": now.isoformat(),
+        "setups": [*rows, *kept][:100],
+        "alerts": alerts[:20],
+    }
+    if scan_metrics is not None:
+        payload["scan_metrics"] = scan_metrics
+    orchestrator.ledger.save_state(SCANNER_STATE_KEY, payload)
 
 
 def _reprice_candidates(candidates: List[Dict[str, Any]], quotes: Dict[str, Any], now: datetime) -> List[Dict[str, Any]]:
@@ -374,6 +436,25 @@ def sync_missing_instruments(master: InstrumentMasterService, now_ist: Optional[
     return missing
 
 
+def _fetch_quotes_batch(
+    failover: MarketDataFailoverManager,
+    symbols: List[str],
+    now_ist: datetime,
+    allow_demo_preview: bool = False,
+    batch_size: int = 50,
+) -> Dict[str, Any]:
+    import inspect
+
+    fn = failover.get_quotes_batch
+    try:
+        params = inspect.signature(fn).parameters
+        if "now_ist" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(symbols, allow_demo_preview=allow_demo_preview, batch_size=batch_size, now_ist=now_ist)
+    except (TypeError, ValueError):
+        pass
+    return fn(symbols, allow_demo_preview=allow_demo_preview, batch_size=batch_size)
+
+
 def run_single_worker_tick(
     orchestrator: AutonomousOrchestrator,
     failover: MarketDataFailoverManager,
@@ -386,10 +467,11 @@ def run_single_worker_tick(
 
     if not orchestrator.ledger.check_health():
         return {"cycle": {"status": "BLOCKED", "reason": "Database unavailable.", "exits": [], "new_orders": []}}
+    failover.sync_shared_sessions()
     orchestrator.refresh_risk(now)
     open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
-    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=False, batch_size=50)
+    priority_quotes = _fetch_quotes_batch(failover, priority_syms, now, allow_demo_preview=False, batch_size=50)
 
     # Run deterministic open-position stop-loss / target monitoring FIRST before full discovery scan
     priority_exits: List[str] = []
@@ -420,7 +502,7 @@ def run_single_worker_tick(
         orchestrator._scan_cursor = 0
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
-        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50))
+        quotes.update(_fetch_quotes_batch(failover, remaining_scan_syms, now, allow_demo_preview=False, batch_size=50))
     orchestrator.update_market_breadth(quotes)
     scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
@@ -438,6 +520,18 @@ def run_single_worker_tick(
         "universe_size": len(scan_syms),
         "specialist_agents_count": len(orchestrator.specialist_orchestrator.agents),
     }
+
+    t_scan_start = datetime.now(IST)
+    scan_metrics: Dict[str, Any] = {
+        "scan_started_at": t_scan_start.isoformat(),
+        "data_source": failover.active_provider,
+        "data_status": failover.active_data_status,
+        "symbols_evaluated": 0,
+        "symbols_skipped": 0,
+        "signals_generated": 0,
+        "scan_errors": [],
+    }
+    prefetched_candles: Dict[str, Dict[str, Any]] = {}
 
     if is_nse_market_hours(now) and not effective_holiday:
         nifty_chg = _compute_nifty_change_pct(quotes, failover)
@@ -459,10 +553,24 @@ def run_single_worker_tick(
             regime=regime,
             remaining_daily_budget=orchestrator.risk.remaining_intraday_options_risk,
             scanner_rows=scanner_rows,
+            prefetched_candles=prefetched_candles,
+            scan_metrics=scan_metrics,
         )
+        t_scan_end = datetime.now(IST)
+        scan_metrics["scan_ended_at"] = t_scan_end.isoformat()
+        scan_metrics["scan_duration_ms"] = round((t_scan_end - t_scan_start).total_seconds() * 1000.0, 2)
         try:
-            publish_scanner_snapshot(orchestrator, failover, quotes, scanner_rows, now_ist or datetime.now(IST))
-        except Exception:
+            publish_scanner_snapshot(
+                orchestrator,
+                failover,
+                quotes,
+                scanner_rows,
+                now_ist or datetime.now(IST),
+                prefetched_candles=prefetched_candles,
+                scan_metrics=scan_metrics,
+            )
+        except Exception as exc:
+            scan_metrics["scan_errors"].append(f"publish_snapshot: {exc}")
             logger.exception("Scanner snapshot could not be published.")
         if now_ist is None:
             # The network scan can outlast the 15-second execution window.
@@ -487,6 +595,8 @@ def run_single_worker_tick(
         summary["specialist_packets_evaluated"] = len(orchestrator.last_specialist_packets)
     else:
         reason = cal_reason if effective_holiday else "OUTSIDE_MARKET_HOURS"
+        scan_metrics["scan_ended_at"] = datetime.now(IST).isoformat()
+        scan_metrics["scan_duration_ms"] = 0.0
         summary["cycle"] = {"status": "OUTSIDE_TRADING_SESSION", "reason": reason, "exits": [], "new_orders": []}
 
     live_quotes_ts = [
@@ -496,6 +606,14 @@ def run_single_worker_tick(
     ]
     if live_quotes_ts:
         summary["last_market_data_update"] = max(live_quotes_ts)
+        freshness_lags = [
+            max(0.0, float(q.delay_seconds))
+            for q in quotes.values()
+            if q.status in (DataStatus.LIVE, DataStatus.DELAYED) and q.ltp > 0
+        ]
+        if freshness_lags:
+            scan_metrics["data_freshness_max_delay_sec"] = round(max(freshness_lags), 2)
+    summary["scan_metrics"] = scan_metrics
     try:
         dash = orchestrator.build_agents_dashboard(quotes=quotes, now_ist=now)
         orchestrator.ledger.save_state("agents_dashboard_snapshot", dash)
@@ -559,18 +677,24 @@ def run_post_market_learning(orchestrator: AutonomousOrchestrator) -> Dict[str, 
 def run_worker_forever(poll_seconds: int = 30):
     """Persistent APScheduler autonomous worker (Asia/Kolkata)."""
     ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
+    worker_id = f"{os.getenv('RENDER_INSTANCE_ID', 'worker')}:{os.getpid()}"
+    if not ledger.try_acquire_worker_lease("stockyari-worker", worker_id, ttl_seconds=120):
+        logger.warning("Another active worker holds stockyari-worker lease; exiting duplicate instance %s.", worker_id)
+        return
     notifier = TelegramNotifier(ledger=ledger)
     orchestrator = AutonomousOrchestrator(ledger, notifier=notifier)
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
     failover.kotak.share_history_allowance(ledger)
+    failover.attach_session_store(ledger)
     instrument_master = InstrumentMasterService(
         ledger.SessionLocal,
         kotak_provider=failover.kotak,
         upstox_provider=failover.upstox,
     )
     failover.set_instrument_master(instrument_master)
-    _login_kotak_from_environment(failover.kotak, force=True)
+    if _login_kotak_from_environment(failover.kotak, force=True):
+        failover.persist_kotak_session()
 
     def _job_instrument_sync():
         try:
@@ -582,15 +706,28 @@ def run_worker_forever(poll_seconds: int = 30):
 
     _job_instrument_sync()
 
-    scheduler = BlockingScheduler(timezone=IST)
+    def _job_kotak_refresh():
+        if _login_kotak_from_environment(failover.kotak, force=True):
+            failover.persist_kotak_session()
+
+    def _job_scan_tick():
+        if not ledger.try_acquire_worker_lease("stockyari-worker", worker_id, ttl_seconds=120):
+            logger.warning("Lost worker singleton lease; skipping tick on %s.", worker_id)
+            return
+        run_single_worker_tick(orchestrator, failover)
+
+    scheduler = BlockingScheduler(
+        timezone=IST,
+        job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 30},
+    )
     scheduler.add_job(
-        lambda: _login_kotak_from_environment(failover.kotak, force=True),
+        _job_kotak_refresh,
         trigger=CronTrigger(day_of_week="mon-fri", hour="9,13", minute=0, timezone=IST),
         id="kotak_session_refresh",
         max_instances=1,
     )
     scheduler.add_job(
-        lambda: run_single_worker_tick(orchestrator, failover),
+        _job_scan_tick,
         trigger=IntervalTrigger(seconds=poll_seconds),
         id="market_scan_heartbeat",
         next_run_time=datetime.now(IST),
@@ -704,7 +841,10 @@ def run_worker_forever(poll_seconds: int = 30):
     try:
         scheduler.start()
     finally:
-        failover.stop_live_stream()
+        try:
+            failover.stop_live_stream()
+        finally:
+            ledger.release_worker_lease("stockyari-worker", worker_id)
 
 
 if __name__ == "__main__":

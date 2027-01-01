@@ -37,7 +37,9 @@ def test_migrations_accept_a_database_the_worker_created_first(tmp_path, monkeyp
     command.upgrade(Config('alembic.ini'), 'head')
     assert PersistentLedgerStore('unused.db').load_state('kept') == {'value': 1}
     with sa.create_engine(url).connect() as db:
-        assert db.scalar(sa.text('SELECT version_num FROM alembic_version')) == '0005_instrument_master'
+        assert db.scalar(sa.text('SELECT version_num FROM alembic_version')) == '0006_v52_optimistic_locking'
+        cols = {c["name"] for c in sa.inspect(db).get_columns("ledger_trades")}
+        assert "version" in cols
 
 
 def test_unrecognized_catalog_is_not_dropped(tmp_path, monkeypatch):
