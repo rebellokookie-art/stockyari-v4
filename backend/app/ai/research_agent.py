@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,14 +26,22 @@ REQUIRED_FIELDS = {
 }
 
 
+def _extract_json_object(raw_text: str) -> str:
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
+    if fence_match:
+        return fence_match.group(1).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
 def parse_and_validate_ai_decision(raw_json: str) -> Dict[str, Any]:
     """Rejects malformed AI responses. AI output is a proposal, never an execution authorization."""
     try:
-        cleaned = raw_json.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.strip("`")
-            if cleaned.startswith("json"):
-                cleaned = cleaned[4:].strip()
+        cleaned = _extract_json_object(raw_json)
         data = json.loads(cleaned)
     except json.JSONDecodeError as e:
         raise ValueError(f"Malformed AI JSON: {e}")
@@ -46,10 +56,11 @@ def parse_and_validate_ai_decision(raw_json: str) -> Dict[str, Any]:
     if data["decision"] not in ("TRADE", "NO_TRADE"):
         raise ValueError(f"Invalid AI decision: {data['decision']}")
 
-    if data["decision"] == "TRADE" and (
-        not isinstance(data["proposed_risk"], (int, float)) or data["proposed_risk"] <= 0
-    ):
-        raise ValueError("TRADE decision requires positive numeric proposed_risk.")
+    if data["decision"] == "TRADE":
+        for field_name in ("proposed_risk", "entry", "stop_loss", "target"):
+            val = data[field_name]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"TRADE decision requires positive finite numeric {field_name}.")
 
     return data
 
