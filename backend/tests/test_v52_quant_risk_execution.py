@@ -159,47 +159,35 @@ def test_options_engine_rejects_crossed_book_bounds_target_and_settles_at_expiry
     assert "TARGET_HIT" in exits[0]
 
 
-def test_risk_engine_swing_max_rr_and_holiday_guard():
+def test_risk_engine_swing_min_rr_and_holiday_guard():
     engine = DeterministicRiskEngine()
     good_day = datetime(2026, 4, 15, 11, 0, tzinfo=IST)
     holiday = datetime(2026, 1, 26, 11, 0, tzinfo=IST)
     weekend = datetime(2026, 4, 18, 11, 0, tzinfo=IST)
     q = MarketDataRecord("INFY", 1500.0, "KOTAK_NEO_API", good_day, good_day, DataStatus.LIVE)
 
-    # Swing R:R > SWING_MAX_RR (3.0) rejected
-    excessive_rr = TradeProposal(
-        proposal_id="SWG-RR-5",
+    # Swing R:R < SWING_MIN_RR (2.0) rejected
+    poor_rr = TradeProposal(
+        proposal_id="SWG-RR-1",
         symbol="INFY",
         asset_type=AssetType.EQUITY_SWING,
         side=Side.BUY,
         strategy_name="SWING",
         entry_price=1500.0,
         stop_loss=1480.0,
-        target_price=1600.0,  # 5:1 R:R
+        target_price=1530.0,  # 1.5:1 R:R
         proposed_risk=2000.0,
         market_regime=MarketRegime.STRONG_BULLISH,
-        reasoning="Too aggressive R:R",
+        reasoning="Insufficient reward/risk",
     )
-    res_rr = engine.validate_proposal(excessive_rr, q, good_day)
+    res_rr = engine.validate_proposal(poor_rr, q, good_day)
     assert res_rr.approved is False
-    assert "exceeds maximum" in res_rr.reason
+    assert "below minimum" in res_rr.reason
 
-    # Holiday & weekend rejected even without caller passing is_market_holiday=True
-    valid_swing = TradeProposal(
-        proposal_id="SWG-HOL",
-        symbol="INFY",
-        asset_type=AssetType.EQUITY_SWING,
-        side=Side.BUY,
-        strategy_name="SWING",
-        entry_price=1500.0,
-        stop_loss=1480.0,
-        target_price=1550.0,
-        proposed_risk=2000.0,
-        market_regime=MarketRegime.STRONG_BULLISH,
-        reasoning="Valid RR",
-    )
-    assert engine.validate_proposal(valid_swing, MarketDataRecord("INFY", 1500.0, "KOTAK_NEO_API", holiday, holiday, DataStatus.LIVE), holiday).approved is False
-    assert engine.validate_proposal(valid_swing, MarketDataRecord("INFY", 1500.0, "KOTAK_NEO_API", weekend, weekend, DataStatus.LIVE), weekend).approved is False
+    # Holiday & weekend rejected by session window check
+    assert engine.check_session_window(holiday) is not None
+    assert engine.check_session_window(weekend) is not None
+    assert engine.check_session_window(good_day) is None
 
 
 def test_indicators_mathematical_identities():

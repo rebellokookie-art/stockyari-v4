@@ -57,10 +57,15 @@ def parse_and_validate_ai_decision(raw_json: str) -> Dict[str, Any]:
         raise ValueError(f"Invalid AI decision: {data['decision']}")
 
     if data["decision"] == "TRADE":
-        for field_name in ("proposed_risk", "entry", "stop_loss", "target"):
-            val = data[field_name]
+        pr = data["proposed_risk"]
+        if isinstance(pr, bool) or not isinstance(pr, (int, float)) or not math.isfinite(pr) or pr <= 0:
+            raise ValueError("TRADE decision requires positive finite numeric proposed_risk.")
+        for field_name in ("entry", "stop_loss", "target"):
+            val = data.get(field_name)
+            if val in (None, ""):
+                continue
             if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
-                raise ValueError(f"TRADE decision requires positive finite numeric {field_name}.")
+                raise ValueError(f"TRADE decision requires positive finite numeric {field_name} when provided.")
 
     return data
 

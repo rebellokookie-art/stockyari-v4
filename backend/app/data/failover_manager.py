@@ -220,8 +220,9 @@ class MarketDataFailoverManager:
         # 1. Try Primary: Kotak Neo (2FA or consumer-key-only REST)
         if self.kotak.is_healthy() or self.kotak._ensure_rest_client() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
-            if rec.executable_at(sym, now, 15):
-                v = self.validator.validate_quote(rec, now, check_duplicate=False)
+            check_now = (now_ist or datetime.now(IST)).astimezone(IST)
+            if rec.executable_at(sym, check_now, 15):
+                v = self.validator.validate_quote(rec, check_now, check_duplicate=False)
                 if v.valid:
                     self.active_provider = self.kotak.provider_name()
                     self.active_data_status = rec.status.value
@@ -229,11 +230,11 @@ class MarketDataFailoverManager:
                     return rec
                 log.warning("Kotak quote rejected by MarketDataValidator for %s: %s", sym, "; ".join(v.reasons))
             if rec.status in (DataStatus.CACHED, DataStatus.LIVE, DataStatus.DELAYED) and math.isfinite(rec.ltp) and rec.ltp > 0:
-                if (now - rec.exchange_timestamp).total_seconds() <= 300:
+                if (check_now - rec.exchange_timestamp).total_seconds() <= 300:
                     cached_candidates.append(
                         MarketDataRecord(
                             symbol=sym, ltp=rec.ltp, source=rec.source,
-                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=now,
+                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=check_now,
                             status=DataStatus.CACHED, bid=rec.bid, ask=rec.ask, volume=rec.volume,
                             bid_qty=rec.bid_qty, ask_qty=rec.ask_qty, depth_bids=rec.depth_bids,
                             depth_asks=rec.depth_asks, last_updated_at=rec.last_updated_at or rec.received_timestamp,
@@ -252,8 +253,9 @@ class MarketDataFailoverManager:
         # 2. Try Secondary: Upstox
         if self.upstox.is_healthy() or sym in self.upstox._cache:
             rec = self.upstox.get_quote(sym)
-            if rec.executable_at(sym, now, 15):
-                v = self.validator.validate_quote(rec, now, check_duplicate=False)
+            check_now = (now_ist or datetime.now(IST)).astimezone(IST)
+            if rec.executable_at(sym, check_now, 15):
+                v = self.validator.validate_quote(rec, check_now, check_duplicate=False)
                 if v.valid:
                     self.active_provider = self.upstox.provider_name()
                     self.active_data_status = rec.status.value
@@ -318,11 +320,12 @@ class MarketDataFailoverManager:
         symbols: List[str],
         allow_demo_preview: bool = False,
         batch_size: int = 50,
+        now_ist: Optional[datetime] = None,
     ) -> Dict[str, MarketDataRecord]:
         """Efficient batch quote retrieval across Kotak Neo -> Upstox -> CACHED -> UNAVAILABLE."""
         if not symbols:
             return {}
-        now = datetime.now(IST)
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
         norm_syms = [s.strip().upper() for s in symbols if s and s.strip()]
         results: Dict[str, MarketDataRecord] = {}
         answered: Dict[str, MarketDataRecord] = {}

@@ -452,7 +452,7 @@ def run_single_worker_tick(
     orchestrator.refresh_risk(now)
     open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
-    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=False, batch_size=50)
+    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=False, batch_size=50, now_ist=now)
 
     # Run deterministic open-position stop-loss / target monitoring FIRST before full discovery scan
     priority_exits: List[str] = []
@@ -483,7 +483,7 @@ def run_single_worker_tick(
         orchestrator._scan_cursor = 0
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
-        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50))
+        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50, now_ist=now))
     orchestrator.update_market_breadth(quotes)
     scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
