@@ -100,9 +100,12 @@ class DeterministicRiskEngine:
         if guard_err:
             return RiskValidationResult(False, guard_err)
 
-        # 2. Holiday check
-        if is_market_holiday:
-            return RiskValidationResult(False, "Market holiday: trading blocked.")
+        # 2. Calendar & Holiday check (never allow bypass even if caller omits is_market_holiday)
+        from app.data.nse_calendar import is_nse_trading_day
+
+        cal_ok, cal_reason = is_nse_trading_day(now_ist)
+        if is_market_holiday or not cal_ok:
+            return RiskValidationResult(False, cal_reason if not cal_ok else "Market holiday: trading blocked.")
 
         # 3. Data quality & staleness check
         if market_data.status not in (DataStatus.LIVE, DataStatus.DELAYED):
@@ -207,6 +210,9 @@ class DeterministicRiskEngine:
         rr = reward_per_share / risk_per_share
         if rr < self.policy.SWING_MIN_RR:
             return RiskValidationResult(False, f"Swing R:R {rr:.2f} below minimum 1:{self.policy.SWING_MIN_RR:.0f}.")
+        max_rr = getattr(self.policy, "SWING_MAX_RR", None)
+        if max_rr is not None and rr > float(max_rr) + 1e-6:
+            return RiskValidationResult(False, f"Swing R:R {rr:.2f} exceeds maximum 1:{float(max_rr):.0f}.")
 
         planned_risk = min(proposal.proposed_risk, self.policy.SWING_MAX_RISK_PER_TRADE)
         qty = math.floor(planned_risk / risk_per_share)
@@ -244,9 +250,14 @@ class DeterministicRiskEngine:
         self.open_positions_meta[symbol.upper()] = {"bucket": bucket, "sector": sector.upper()}
 
     def check_session_window(self, now_ist: datetime) -> Optional[str]:
-        if now_ist.weekday() >= 5:
-            return "Weekend: NSE/BSE markets closed."
+        from app.data.nse_calendar import is_nse_trading_day
+
+        trading_day, reason = is_nse_trading_day(now_ist)
+        if not trading_day:
+            return reason or "NSE/BSE market holiday/weekend: trading closed."
         t = now_ist.time()
+        if reason and "SPECIAL" in reason.upper():
+            return None
         if t < time(9, 15) or t >= time(15, 30):
             return f"Outside NSE regular session (09:15-15:30 IST): {t.strftime('%H:%M')}."
         return None
