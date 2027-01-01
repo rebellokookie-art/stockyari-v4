@@ -436,6 +436,25 @@ def sync_missing_instruments(master: InstrumentMasterService, now_ist: Optional[
     return missing
 
 
+def _fetch_quotes_batch(
+    failover: MarketDataFailoverManager,
+    symbols: List[str],
+    now_ist: datetime,
+    allow_demo_preview: bool = False,
+    batch_size: int = 50,
+) -> Dict[str, Any]:
+    import inspect
+
+    fn = failover.get_quotes_batch
+    try:
+        params = inspect.signature(fn).parameters
+        if "now_ist" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return fn(symbols, allow_demo_preview=allow_demo_preview, batch_size=batch_size, now_ist=now_ist)
+    except (TypeError, ValueError):
+        pass
+    return fn(symbols, allow_demo_preview=allow_demo_preview, batch_size=batch_size)
+
+
 def run_single_worker_tick(
     orchestrator: AutonomousOrchestrator,
     failover: MarketDataFailoverManager,
@@ -452,7 +471,7 @@ def run_single_worker_tick(
     orchestrator.refresh_risk(now)
     open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
-    priority_quotes = failover.get_quotes_batch(priority_syms, allow_demo_preview=False, batch_size=50, now_ist=now)
+    priority_quotes = _fetch_quotes_batch(failover, priority_syms, now, allow_demo_preview=False, batch_size=50)
 
     # Run deterministic open-position stop-loss / target monitoring FIRST before full discovery scan
     priority_exits: List[str] = []
@@ -483,7 +502,7 @@ def run_single_worker_tick(
         orchestrator._scan_cursor = 0
     quotes = dict(priority_quotes)
     if remaining_scan_syms:
-        quotes.update(failover.get_quotes_batch(remaining_scan_syms, allow_demo_preview=False, batch_size=50, now_ist=now))
+        quotes.update(_fetch_quotes_batch(failover, remaining_scan_syms, now, allow_demo_preview=False, batch_size=50))
     orchestrator.update_market_breadth(quotes)
     scan_syms = list(dict.fromkeys([*priority_syms, *remaining_scan_syms]))
     if failover.instrument_master is not None:
