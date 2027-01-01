@@ -58,6 +58,48 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Stockyari-API-Key"],
 )
 
+import threading as _threading
+import time as _time
+from collections import defaultdict as _defaultdict
+from fastapi.responses import JSONResponse as _JSONResponse
+
+_RATE_LOCK = _threading.Lock()
+_RATE_BUCKETS: Dict[str, List[float]] = _defaultdict(list)
+_RATE_SENSITIVE_PREFIXES = (
+    "/api/broker/kotak/login",
+    "/api/broker/upstox/token",
+    "/api/paper/execute",
+    "/api/paper/square-off",
+    "/api/settings",
+)
+_RATE_WINDOW_SEC = 60.0
+_RATE_MAX_CALLS = int(os.getenv("STOCKYARI_RATE_LIMIT_PER_MIN", "60"))
+
+
+@app.middleware("http")
+async def _security_and_rate_limit_middleware(request, call_next):
+    path = request.url.path
+    if request.method in ("POST", "PUT", "DELETE") and any(path.startswith(p) for p in _RATE_SENSITIVE_PREFIXES):
+        client_ip = request.client.host if request.client else "unknown"
+        key = f"{client_ip}:{path}"
+        now_t = _time.monotonic()
+        with _RATE_LOCK:
+            recent = [ts for ts in _RATE_BUCKETS[key] if (now_t - ts) <= _RATE_WINDOW_SEC]
+            if len(recent) >= _RATE_MAX_CALLS:
+                return _JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded for sensitive operation. Retry in 60s."},
+                )
+            recent.append(now_t)
+            _RATE_BUCKETS[key] = recent
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Execution-Mode", RISK_POLICY.EXECUTION_MODE)
+    return response
+
 _ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
 _notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)

@@ -255,7 +255,7 @@ class TelegramNotifier:
             risk_line += f" (Total: {format_inr(total_risk)})"
 
         lines = [
-            "StockYari V5 — PAPER TRADE",
+            "Trade with Lukas | StockYari V5 — PAPER TRADE",
             "STOCKYARI AI — NEW PAPER TRADE",
             "",
             f"Agent: {agent_name}",
@@ -327,7 +327,7 @@ class TelegramNotifier:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
-            "STOCKYARI AI — STOP LOSS HIT\n\n"
+            "Trade with Lukas | STOCKYARI AI — STOP LOSS HIT\n\n"
             + self._format_exit_details(trade, "STOP_LOSS_HIT")
             + "\nStatus: CLOSED (STOP_LOSS_HIT)"
         )
@@ -337,7 +337,7 @@ class TelegramNotifier:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
-            "STOCKYARI AI — TARGET HIT\n\n"
+            "Trade with Lukas | STOCKYARI AI — TARGET HIT\n\n"
             + self._format_exit_details(trade, "TARGET_HIT")
             + "\nStatus: CLOSED (TARGET_HIT)"
         )
@@ -347,7 +347,7 @@ class TelegramNotifier:
         raw_id = str(trade.get("order_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
-            "STOCKYARI AI — TRAILING SL UPDATED\n\n"
+            "Trade with Lukas | STOCKYARI AI — TRAILING SL UPDATED\n\n"
             f"Symbol: {sym} ({trade.get('side')})\n"
             f"Old Stop Loss: {format_inr(old_sl)}\n"
             f"New Stop Loss: {format_inr(new_sl)}\n"
@@ -358,7 +358,7 @@ class TelegramNotifier:
 
     def send_daily_risk_warning(self, loss_amount: float, trade_date: str) -> bool:
         msg = (
-            "STOCKYARI AI — DAILY RISK WARNING (₹2,400)\n\n"
+            "Trade with Lukas | STOCKYARI AI — DAILY RISK WARNING (₹2,400)\n\n"
             f"Combined Intraday/Options Loss: {format_inr(loss_amount)}\n"
             "Threshold: ₹2,400 / ₹3,000\n"
             "Status: WARNING ACTIVE"
@@ -367,7 +367,7 @@ class TelegramNotifier:
 
     def send_daily_loss_lock(self, loss_amount: float, trade_date: str) -> bool:
         msg = (
-            "STOCKYARI AI — DAILY LOSS LOCK (₹3,000)\n\n"
+            "Trade with Lukas | STOCKYARI AI — DAILY LOSS LOCK (₹3,000)\n\n"
             f"Combined Intraday/Options Loss: {format_inr(loss_amount)}\n"
             "Hard Limit: ₹3,000\n"
             "Status: NEW ENTRIES LOCKED FOR SESSION"
@@ -382,7 +382,7 @@ class TelegramNotifier:
         trade_date: str,
     ) -> bool:
         msg = (
-            "STOCKYARI AI — EOD 15:00 IST SQUARE-OFF SUMMARY\n\n"
+            "Trade with Lukas | STOCKYARI AI — EOD 15:00 IST SQUARE-OFF SUMMARY\n\n"
             f"Intraday/Options Closed: {closed_count}\n"
             f"Swing Positions Preserved: {preserved_swing_count}\n"
             f"Realized Net P&L: {format_inr(float(summary.get('realized_net_pnl') or 0))}\n"
@@ -399,7 +399,7 @@ class TelegramNotifier:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
-            f"STOCKYARI AI — PAPER TRADE CLOSED ({status})\n\n"
+            f"Trade with Lukas | STOCKYARI AI — PAPER TRADE CLOSED ({status})\n\n"
             + self._format_exit_details(trade, status)
             + f"\nGross P&L: {format_inr(float(trade.get('gross_pnl') or 0))}"
         )
@@ -421,7 +421,7 @@ class TelegramNotifier:
                 "detail": "TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured.",
             }
         msg = (
-            "STOCKYARI AI — TELEGRAM CONNECTION TEST\n\n"
+            "Trade with Lukas | STOCKYARI AI — TELEGRAM CONNECTION TEST\n\n"
             "Status: CONNECTED\n"
             "Mode: PAPER_ONLY\n"
             "Paper trade notifications are active."
@@ -439,7 +439,7 @@ class TelegramNotifier:
         sym = str(alert.get("symbol", "")).upper()
         alert_id = str(alert.get("alert_id") or f"{sym}:{alert.get('timestamp', '')}")
         msg = (
-            "STOCKYARI AI — HIGH-QUALITY STOCK OPPORTUNITY\n\n"
+            "Trade with Lukas | STOCKYARI AI — HIGH-QUALITY STOCK OPPORTUNITY\n\n"
             f"Agent: {alert.get('agent_name', 'Stock Scanner Agent')}\n"
             f"Symbol: {sym} ({alert.get('direction', 'BUY')})\n"
             f"Pattern: {alert.get('breakout_type', 'MOMENTUM')}\n"
@@ -458,7 +458,7 @@ class TelegramNotifier:
         comp = str(component).upper()
         masked_reason = self._mask_secret(str(reason))
         msg = (
-            "STOCKYARI AI — CONNECTION / AGENT FAILURE\n\n"
+            "Trade with Lukas | STOCKYARI AI — CONNECTION / AGENT FAILURE\n\n"
             f"Component: {comp}\n"
             f"Reason: {masked_reason}\n"
             f"Date: {trade_date}\n"
@@ -469,6 +469,23 @@ class TelegramNotifier:
             dedup_key=f"FAIL:{comp}:{trade_date}:{masked_reason[:40]}",
             event_type="CONNECTION_FAILURE",
             symbol=comp,
+        )
+
+    def send_worker_failure(self, worker_name: str, reason: str, trade_date: str) -> bool:
+        """Send Telegram alert when the autonomous worker crashes, stalls, or loses DB lease."""
+        masked_reason = self._mask_secret(str(reason))
+        msg = (
+            "Trade with Lukas | STOCKYARI AI — WORKER FAILURE ALERT\n\n"
+            f"Worker: {worker_name}\n"
+            f"Reason: {masked_reason}\n"
+            f"Date: {trade_date}\n"
+            "Status: WORKER ATTENTION REQUIRED (PAPER_ONLY)"
+        )
+        return self.send_safe(
+            msg,
+            dedup_key=f"WORKER_FAIL:{worker_name}:{trade_date}:{masked_reason[:40]}",
+            event_type="WORKER_FAILURE",
+            symbol=str(worker_name).upper(),
         )
 
     def send_agent_signal_alert(
@@ -493,7 +510,7 @@ class TelegramNotifier:
         rew_u = abs(float(target_price) - float(entry_price))
         rr = (rew_u / risk_u) if risk_u > 0 else 0.0
         msg = (
-            "STOCKYARI AI — AGENT SIGNAL\n\n"
+            "Trade with Lukas | STOCKYARI AI — AGENT SIGNAL\n\n"
             f"Agent: {agent_name}\n"
             f"Symbol: {sym} ({act})\n"
             f"Entry: {format_inr(entry_price)} | SL: {format_inr(stop_loss)} | Target: {format_inr(target_price)}\n"
@@ -521,7 +538,7 @@ class TelegramNotifier:
         raw_id = str(trade.get("order_id") or trade.get("proposal_id") or "")
         sym = str(trade.get("symbol", "")).upper()
         msg = (
-            "STOCKYARI AI — PARTIAL TARGET BOOKED\n\n"
+            "Trade with Lukas | STOCKYARI AI — PARTIAL TARGET BOOKED\n\n"
             f"Symbol: {sym} ({trade.get('side')})\n"
             f"Exited Qty: {exit_qty} @ {format_inr(exit_price)} | Remaining Qty: {remaining_qty}\n"
             f"Entry: {format_inr(float(trade.get('entry_price') or 0))}\n"
@@ -536,7 +553,7 @@ class TelegramNotifier:
         """Send Telegram alert when emergency stop is activated."""
         masked = self._mask_secret(str(reason))
         msg = (
-            "STOCKYARI AI — EMERGENCY STOP ACTIVATED\n\n"
+            "Trade with Lukas | STOCKYARI AI — EMERGENCY STOP ACTIVATED\n\n"
             f"Reason: {masked}\n"
             f"Date: {trade_date}\n"
             "Status: ALL NEW PAPER ENTRIES BLOCKED"
@@ -555,7 +572,7 @@ class TelegramNotifier:
     ) -> bool:
         """Send daily portfolio & per-agent performance summary."""
         lines = [
-            f"STOCKYARI AI — DAILY PERFORMANCE REPORT ({trade_date})",
+            f"Trade with Lukas | STOCKYARI AI — DAILY PERFORMANCE REPORT ({trade_date})",
             "",
             "Portfolio Type: SIMULATED PAPER PORTFOLIO (PAPER_ONLY)",
             f"Equity: {format_inr(float(portfolio_summary.get('current_equity') or 0))}",
