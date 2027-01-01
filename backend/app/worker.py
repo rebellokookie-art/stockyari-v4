@@ -386,6 +386,7 @@ def run_single_worker_tick(
 
     if not orchestrator.ledger.check_health():
         return {"cycle": {"status": "BLOCKED", "reason": "Database unavailable.", "exits": [], "new_orders": []}}
+    failover.sync_shared_sessions()
     orchestrator.refresh_risk(now)
     open_syms = [t["symbol"] for t in orchestrator.ledger.get_open_trades()]
     priority_syms = list(dict.fromkeys([*CORE_BENCHMARK_SYMBOLS, *open_syms]))
@@ -564,13 +565,15 @@ def run_worker_forever(poll_seconds: int = 30):
     orchestrator.recover_and_reconcile_on_restart()
     failover = MarketDataFailoverManager()
     failover.kotak.share_history_allowance(ledger)
+    failover.attach_session_store(ledger)
     instrument_master = InstrumentMasterService(
         ledger.SessionLocal,
         kotak_provider=failover.kotak,
         upstox_provider=failover.upstox,
     )
     failover.set_instrument_master(instrument_master)
-    _login_kotak_from_environment(failover.kotak, force=True)
+    if _login_kotak_from_environment(failover.kotak, force=True):
+        failover.persist_kotak_session()
 
     def _job_instrument_sync():
         try:
@@ -582,9 +585,13 @@ def run_worker_forever(poll_seconds: int = 30):
 
     _job_instrument_sync()
 
+    def _job_kotak_refresh():
+        if _login_kotak_from_environment(failover.kotak, force=True):
+            failover.persist_kotak_session()
+
     scheduler = BlockingScheduler(timezone=IST)
     scheduler.add_job(
-        lambda: _login_kotak_from_environment(failover.kotak, force=True),
+        _job_kotak_refresh,
         trigger=CronTrigger(day_of_week="mon-fri", hour="9,13", minute=0, timezone=IST),
         id="kotak_session_refresh",
         max_instances=1,

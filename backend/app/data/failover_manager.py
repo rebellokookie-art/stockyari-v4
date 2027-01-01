@@ -76,6 +76,84 @@ class MarketDataFailoverManager:
         self.validator = MarketDataValidator()
         self.kotak_ws = KotakSFeedBridge(self.kotak)
         self.upstox_ws = UpstoxFeedBridge(self.upstox)
+        self._session_store: Optional[Any] = None
+        self._last_synced_upstox_ts: Optional[str] = None
+        self._last_synced_kotak_ts: Optional[str] = None
+
+    def attach_session_store(self, ledger: Any) -> None:
+        self._session_store = ledger
+        self.sync_shared_sessions()
+
+    def persist_upstox_session(self) -> None:
+        if self._session_store is None or not self.upstox.access_token:
+            return
+        try:
+            self._session_store.save_shared_broker_session(
+                "upstox",
+                {"access_token": self.upstox.access_token},
+            )
+        except Exception as exc:
+            log.warning("Could not persist shared Upstox session: %s", type(exc).__name__)
+
+    def persist_kotak_session(self) -> None:
+        if self._session_store is None or not (self.kotak.session_active or self.kotak.consumer_key):
+            return
+        try:
+            cfg = getattr(self.kotak.client, "configuration", None) if self.kotak.client is not None else None
+            cfg_state: Dict[str, str] = {}
+            if cfg is not None:
+                for attr in ("edit_token", "edit_sid", "view_token", "sid", "base_url", "server_id", "data_center"):
+                    val = getattr(cfg, attr, None)
+                    if isinstance(val, str) and val:
+                        cfg_state[attr] = val
+            self._session_store.save_shared_broker_session(
+                "kotak",
+                {
+                    "consumer_key": self.kotak.consumer_key,
+                    "session_active": bool(self.kotak.session_active),
+                    "rest_ready": bool(self.kotak.rest_ready),
+                    "last_login_at": self.kotak.last_login_at,
+                    "cfg": cfg_state,
+                },
+            )
+        except Exception as exc:
+            log.warning("Could not persist shared Kotak session: %s", type(exc).__name__)
+
+    def sync_shared_sessions(self) -> None:
+        if self._session_store is None:
+            return
+        try:
+            up = self._session_store.load_shared_broker_session("upstox")
+            if isinstance(up, dict) and up.get("access_token"):
+                ts = str(up.get("saved_at") or "")
+                if ts and ts != self._last_synced_upstox_ts and up["access_token"] != self.upstox.access_token:
+                    self.upstox.set_access_token(str(up["access_token"]))
+                    self._last_synced_upstox_ts = ts
+        except Exception:
+            pass
+        try:
+            kt = self._session_store.load_shared_broker_session("kotak")
+            if isinstance(kt, dict) and kt.get("consumer_key"):
+                ts = str(kt.get("saved_at") or "")
+                if ts and ts != self._last_synced_kotak_ts:
+                    if not self.kotak.consumer_key:
+                        self.kotak.consumer_key = str(kt["consumer_key"])
+                    if kt.get("session_active"):
+                        if self.kotak.client is None:
+                            self.kotak._ensure_rest_client()
+                        cfg = getattr(self.kotak.client, "configuration", None) if self.kotak.client is not None else None
+                        if cfg is not None and isinstance(kt.get("cfg"), dict):
+                            for attr, val in kt["cfg"].items():
+                                try:
+                                    setattr(cfg, attr, val)
+                                except Exception:
+                                    pass
+                        self.kotak.session_active = True
+                        self.kotak.rest_ready = True
+                        self.kotak.last_login_at = kt.get("last_login_at") or self.kotak.last_login_at
+                    self._last_synced_kotak_ts = ts
+        except Exception:
+            pass
 
     def attach_instrument_master(self, instrument_master: Any) -> None:
         self.set_instrument_master(instrument_master)

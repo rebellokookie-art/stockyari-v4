@@ -64,6 +64,7 @@ _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
 _failover.kotak.share_history_allowance(_ledger)
+_failover.attach_session_store(_ledger)
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
 _intelligence = MarketIntelligenceEngine()
@@ -333,6 +334,7 @@ def kotak_login(req: KotakLoginRequest):
         raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
     _failover.active_provider = _failover.kotak.provider_name()
     _failover.active_data_status = "UNAVAILABLE"
+    _failover.persist_kotak_session()
     return res
 
 
@@ -341,12 +343,14 @@ def set_upstox_token(req: UpstoxTokenRequest):
     if not req.access_token.strip():
         raise HTTPException(status_code=400, detail="Upstox access_token cannot be empty")
     _failover.upstox.set_access_token(req.access_token)
+    _failover.persist_upstox_session()
     _ledger.append_audit_log("UPSTOX_TOKEN_UPDATED", {"configured": True})
     return {"ok": True, "provider": _failover.upstox.provider_name(), "healthy": _failover.upstox.is_healthy()}
 
 
 @app.get("/api/broker/status", dependencies=[Depends(verify_api_key)])
 def broker_status():
+    _failover.sync_shared_sessions()
     return _failover.get_status()
 
 
@@ -819,16 +823,59 @@ def list_logs():
     return {"logs": combined}
 
 
+ALLOWED_SETTINGS_SCHEMA: Dict[str, Any] = {
+    "ui_theme": (str, {"dark", "light"}),
+    "default_exchange": (str, {"NSE", "BSE"}),
+    "default_timeframe": (str, {"1m", "5m", "15m", "30m", "1h", "1d"}),
+    "chart_type": (str, {"candlestick", "line", "area"}),
+    "watchlist": (list, None),
+    "auto_refresh_seconds": (int, (5, 300)),
+    "notifications_enabled": (bool, None),
+    "compact_mode": (bool, None),
+    "default_asset_view": (str, {"ALL", "INTRADAY", "SWING", "OPTIONS"}),
+}
+
+
+def _validate_setting_entry(key: str, val: Any) -> Any:
+    if key.startswith("__") or key not in ALLOWED_SETTINGS_SCHEMA:
+        raise HTTPException(status_code=400, detail=f"Setting key {key!r} is not in the permitted allowlist.")
+    expected_type, constraint = ALLOWED_SETTINGS_SCHEMA[key]
+    if expected_type is int and isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Setting {key!r} must be an integer.")
+    if not isinstance(val, expected_type):
+        raise HTTPException(status_code=400, detail=f"Setting {key!r} has invalid type.")
+    if expected_type is str:
+        norm = val.strip()
+        if constraint and norm not in constraint:
+            raise HTTPException(status_code=400, detail=f"Setting {key!r} must be one of {sorted(constraint)}.")
+        return norm
+    if expected_type is int and isinstance(constraint, tuple):
+        lo, hi = constraint
+        if val < lo or val > hi:
+            raise HTTPException(status_code=400, detail=f"Setting {key!r} must be between {lo} and {hi}.")
+        return val
+    if key == "watchlist":
+        cleaned = [str(s).strip().upper() for s in val if isinstance(s, str) and s.strip()][:50]
+        return list(dict.fromkeys(cleaned))
+    return val
+
+
 @app.get("/api/settings", dependencies=[Depends(verify_api_key)])
 def get_settings():
-    return {"settings": _ledger.get_settings()}
+    all_settings = _ledger.get_settings()
+    visible = {k: v for k, v in all_settings.items() if not str(k).startswith("__")}
+    return {"settings": visible, "allowed_keys": sorted(ALLOWED_SETTINGS_SCHEMA.keys())}
 
 
 @app.post("/api/settings", dependencies=[Depends(verify_api_key)])
 def update_settings(req: SettingsRequest):
-    for k, v in req.settings.items():
+    if len(req.settings) > 20:
+        raise HTTPException(status_code=400, detail="Too many settings keys in single request.")
+    validated = {k: _validate_setting_entry(k, v) for k, v in req.settings.items()}
+    for k, v in validated.items():
         _ledger.save_setting(k, v)
-    return {"settings": _ledger.get_settings()}
+    _ledger.append_audit_log("SETTINGS_UPDATED", {"keys": sorted(validated.keys())})
+    return get_settings()
 
 
 
