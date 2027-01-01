@@ -43,7 +43,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
       - name: Python compile & static check
-        run: python -m compileall -q backend/app
+        working-directory: backend
+        run: |
+          python -m compileall -q app
+          pip install -q ruff mypy
+          ruff check app --select E,F,B --ignore E501
+          mypy --explicit-package-bases app --ignore-missing-imports
       - name: Run full test suite (unittest + pytest including PAPER_ONLY security tests)
         working-directory: backend
         env:
