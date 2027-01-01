@@ -19,6 +19,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -412,11 +413,13 @@ class InstrumentMasterService:
             exch_token = str(row.get("exchange_token") or "").strip() or None
             lot_raw = row.get("lot_size") or 1
             tick_raw = row.get("tick_size") or 0.05
-            # Upstox tick_size in JSON is often in paise (e.g., 5.0 for 0.05 or 1.0 for 0.01) or rupees; normalize positive
+            # Upstox tick_size in JSON is typically in paise (e.g., 5.0 for ₹0.05 or 1.0 for ₹0.01) or rupees; normalize to rupees
             try:
                 tick_val = float(tick_raw) if tick_raw is not None else 0.05
-                if tick_val <= 0:
+                if not math.isfinite(tick_val) or tick_val <= 0:
                     tick_val = 0.05
+                elif tick_val >= 1.0:
+                    tick_val = round(tick_val / 100.0, 4)
             except (TypeError, ValueError):
                 tick_val = 0.05
 
