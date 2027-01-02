@@ -86,11 +86,17 @@ def validate_option_chain_payload(
         if not (3.0 <= ce_iv <= 150.0 and 3.0 <= pe_iv <= 150.0):
             continue
 
-        # Validate bid-ask spread when depth quotes are present
-        ce_bid = float(row.get("ce_bid") or ce_ltp)
-        ce_ask = float(row.get("ce_ask") or ce_ltp)
-        pe_bid = float(row.get("pe_bid") or pe_ltp)
-        pe_ask = float(row.get("pe_ask") or pe_ltp)
+        # Validate bid-ask spread and crossed-book integrity when depth quotes are present
+        has_ce_depth = row.get("ce_bid") is not None or row.get("ce_ask") is not None
+        has_pe_depth = row.get("pe_bid") is not None or row.get("pe_ask") is not None
+        ce_bid = float(row.get("ce_bid") if row.get("ce_bid") is not None else ce_ltp)
+        ce_ask = float(row.get("ce_ask") if row.get("ce_ask") is not None else ce_ltp)
+        pe_bid = float(row.get("pe_bid") if row.get("pe_bid") is not None else pe_ltp)
+        pe_ask = float(row.get("pe_ask") if row.get("pe_ask") is not None else pe_ltp)
+        if has_ce_depth and (ce_bid <= 0 or ce_ask <= 0 or ce_bid > ce_ask):
+            continue
+        if has_pe_depth and (pe_bid <= 0 or pe_ask <= 0 or pe_bid > pe_ask):
+            continue
         if ce_ask > 0 and (ce_ask - ce_bid) / ce_ask > max_spread_pct:
             continue
         if pe_ask > 0 and (pe_ask - pe_bid) / pe_ask > max_spread_pct:
@@ -187,8 +193,12 @@ def generate_options_candidates(
         return []
 
     spread_width = abs(short_row["strike"] - long_row["strike"])
+    if spread_width <= 0 or net_debit >= spread_width * 0.90:
+        return []
     sl_px = round(max(0.5, net_debit * 0.5), 2)
-    tgt_px = round(max(net_debit * 1.5, spread_width * 0.8), 2)
+    tgt_px = round(min(spread_width * 0.95, max(net_debit + (spread_width - net_debit) * 0.65, net_debit * 1.35)), 2)
+    if tgt_px <= net_debit:
+        return []
     rr_score = min(94.0, 72.0 + (max_profit / max_loss) * 10.0)
 
     candidates.append({
@@ -214,6 +224,32 @@ def generate_options_candidates(
         ),
     })
     return candidates
+
+
+def settle_option_spread_at_expiry(
+    legs: List[OptionLeg],
+    spot_at_expiry: float,
+) -> Dict[str, Any]:
+    """Compute intrinsic-value expiry settlement P&L across all legs of an option spread."""
+    if spot_at_expiry <= 0 or not legs:
+        return {"valid": False, "reason": "Spot at expiry and legs must be positive and non-empty.", "settled_pnl": 0.0}
+    total_pnl = 0.0
+    settled_legs: List[Dict[str, Any]] = []
+    for leg in legs:
+        opt = leg.option_type.upper()
+        intrinsic = max(0.0, float(spot_at_expiry) - float(leg.strike)) if opt == "CE" else max(0.0, float(leg.strike) - float(spot_at_expiry))
+        qty = int(leg.lots) * int(leg.lot_size)
+        leg_pnl = (intrinsic - float(leg.premium)) * qty if leg.side == Side.BUY else (float(leg.premium) - intrinsic) * qty
+        total_pnl += leg_pnl
+        settled_legs.append({
+            "symbol": leg.symbol,
+            "strike": leg.strike,
+            "option_type": opt,
+            "side": leg.side.value,
+            "intrinsic_value": round(intrinsic, 2),
+            "leg_pnl": round(leg_pnl, 2),
+        })
+    return {"valid": True, "spot_at_expiry": spot_at_expiry, "settled_pnl": round(total_pnl, 2), "legs": settled_legs}
 
 
 def evaluate_option_legs_mtm(

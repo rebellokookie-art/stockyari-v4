@@ -12,6 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import RISK_POLICY
+from app.security import decrypt_session_payload_with_error, encrypt_session_payload
 from app.db.models import (
     SCHEMA_LOCK_ID,
     AgentStateModel,
@@ -65,6 +66,7 @@ class PersistentLedgerStore:
         self.db_path = db_path
         self.db_available = True
         self._lock = threading.RLock()
+        self.last_session_errors: Dict[str, Optional[str]] = {}
 
         engine_kwargs: Dict[str, Any] = {"future": True, "pool_pre_ping": True}
         if self.db_url == "sqlite:///:memory:":
@@ -91,7 +93,7 @@ class PersistentLedgerStore:
             if conn.dialect.name == "postgresql":  # the web service may be migrating at this moment
                 conn.execute(text(f"SELECT pg_advisory_xact_lock({SCHEMA_LOCK_ID})"))
             Base.metadata.create_all(bind=conn)
-        # Safely migrate pre-existing SQLite/Postgres tables missing V4.3 columns
+        # Safely migrate pre-existing SQLite/Postgres tables missing V4.3 / V5.2 columns
         try:
             insp = inspect(self.engine)
             if insp.has_table("ledger_trades"):
@@ -101,6 +103,13 @@ class PersistentLedgerStore:
                         conn.execute(text("ALTER TABLE ledger_trades ADD COLUMN target_2 FLOAT"))
                     if "trade_context_json" not in cols:
                         conn.execute(text("ALTER TABLE ledger_trades ADD COLUMN trade_context_json TEXT DEFAULT '{}'"))
+                    if "version" not in cols:
+                        conn.execute(text("ALTER TABLE ledger_trades ADD COLUMN version INTEGER NOT NULL DEFAULT 1"))
+            if insp.has_table("risk_states"):
+                rcols = {c["name"] for c in insp.get_columns("risk_states")}
+                with self.engine.begin() as conn:
+                    if "version" not in rcols:
+                        conn.execute(text("ALTER TABLE risk_states ADD COLUMN version INTEGER NOT NULL DEFAULT 1"))
         except Exception:
             pass
 
@@ -152,6 +161,7 @@ class PersistentLedgerStore:
             "data_provider": row.data_provider or "",
             "mistake_tag": row.mistake_tag or "",
             "journal_notes": row.journal_notes or "",
+            "version": int(getattr(row, "version", 1) or 1),
         }
 
     @staticmethod
@@ -180,66 +190,89 @@ class PersistentLedgerStore:
         if used + trade["allocated_risk"] > cap:
             raise TradeConflict("Insufficient shared ledger risk budget.")
 
-    def save_trade(self, trade: Dict[str, Any], *, opening=False):
+    def save_trade(self, trade: Dict[str, Any], *, opening=False, expected_version: Optional[int] = None):
         if not self.db_available:
             raise RuntimeError("Database unavailable.")
         with self._lock:
             with self.SessionLocal() as session:
-                # Serialize validation and persistence across API and worker processes.
-                if self.engine.dialect.name == "sqlite":
-                    session.execute(text("BEGIN IMMEDIATE"))
-                elif self.engine.dialect.name == "postgresql":
-                    session.execute(text("SELECT pg_advisory_xact_lock(427604)"))
-                existing = session.get(TradeModel, trade["order_id"])
-                if existing is None:
-                    existing = session.query(TradeModel).filter_by(proposal_id=trade["proposal_id"]).first()
-                if existing is not None:
-                    if opening or existing.order_id != trade["order_id"] or existing.proposal_id != trade["proposal_id"]:
-                        raise TradeConflict("Duplicate order or proposal.")
-                    if existing.status != "OPEN":
-                        raise TradeConflict("Trade already closed.")
-                    if trade["status"] == "OPEN":
-                        tighter = max if existing.side == "BUY" else min
-                        trade["stop_loss"] = tighter(existing.stop_loss, trade["stop_loss"])
-                elif opening:
-                    self._check_entry(session, trade)
-                if existing is None:
-                    existing = TradeModel(
-                        order_id=trade["order_id"],
-                        proposal_id=trade["proposal_id"],
-                    )
-                    session.add(existing)
-                existing.symbol = trade["symbol"]
-                existing.asset_type = trade["asset_type"]
-                existing.side = trade["side"]
-                existing.strategy_name = trade["strategy_name"]
-                existing.quantity = int(trade["quantity"])
-                existing.entry_price = float(trade["entry_price"])
-                existing.stop_loss = float(trade["stop_loss"])
-                existing.original_stop_loss = float(trade.get("original_stop_loss", trade["stop_loss"]))
-                existing.target_price = float(trade["target_price"])
-                existing.target_2 = float(trade["target_2"]) if trade.get("target_2") is not None else None
-                existing.exit_price = float(trade["exit_price"]) if trade.get("exit_price") is not None else None
-                existing.allocated_risk = float(trade["allocated_risk"])
-                existing.gross_pnl = float(trade.get("gross_pnl", 0.0) or 0.0)
-                existing.charges = float(trade.get("charges", 0.0) or 0.0)
-                existing.net_pnl = float(trade.get("net_pnl", 0.0) or 0.0)
-                existing.status = trade["status"]
-                existing.opened_at = trade["opened_at"]
-                existing.closed_at = trade.get("closed_at")
-                existing.reasoning = trade.get("reasoning", "")
-                if "trade_context" in trade and isinstance(trade["trade_context"], dict):
-                    existing.trade_context_json = json.dumps(trade["trade_context"])
-                elif existing.trade_context_json is None:
-                    existing.trade_context_json = "{}"
-                existing.trailing_sl_enabled = bool(trade.get("trailing_sl_enabled", True))
-                existing.highest_price = trade.get("highest_price")
-                existing.lowest_price = trade.get("lowest_price")
-                existing.data_status = trade.get("data_status", "LIVE")
-                existing.data_provider = trade.get("data_provider", "")
-                existing.mistake_tag = trade.get("mistake_tag", "")
-                existing.journal_notes = trade.get("journal_notes", "")
-                session.commit()
+                try:
+                    # Serialize validation and persistence across API and worker processes.
+                    if self.engine.dialect.name == "sqlite":
+                        session.execute(text("BEGIN IMMEDIATE"))
+                    elif self.engine.dialect.name == "postgresql":
+                        session.execute(text("SELECT pg_advisory_xact_lock(427604)"))
+                    existing = session.get(TradeModel, trade["order_id"])
+                    if existing is None:
+                        existing = session.query(TradeModel).filter_by(proposal_id=trade["proposal_id"]).first()
+                    if existing is not None:
+                        if opening or existing.order_id != trade["order_id"] or existing.proposal_id != trade["proposal_id"]:
+                            raise TradeConflict("Duplicate order or proposal.")
+                        if existing.status != "OPEN":
+                            raise TradeConflict("Trade already closed.")
+                        current_ver = int(getattr(existing, "version", 1) or 1)
+                        req_ver = expected_version if expected_version is not None else trade.get("version")
+                        if req_ver is not None and int(req_ver) != current_ver:
+                            raise TradeConflict(
+                                f"Concurrent trade update conflict for {existing.order_id} "
+                                f"(expected v{req_ver}, current v{current_ver})."
+                            )
+                        try:
+                            existing_partials = len((json.loads(existing.trade_context_json or "{}") or {}).get("partial_exits") or [])
+                        except Exception:
+                            existing_partials = 0
+                        incoming_partials = len(((trade.get("trade_context") or {}) if isinstance(trade.get("trade_context"), dict) else {}).get("partial_exits") or [])
+                        if incoming_partials < existing_partials:
+                            raise TradeConflict(
+                                f"Stale trade snapshot for {existing.order_id}: cannot overwrite {existing_partials} partial exit(s)."
+                            )
+                        if trade["status"] == "OPEN":
+                            tighter = max if existing.side == "BUY" else min
+                            trade["stop_loss"] = tighter(existing.stop_loss, trade["stop_loss"])
+                        existing.version = current_ver + 1
+                    elif opening:
+                        self._check_entry(session, trade)
+                    if existing is None:
+                        existing = TradeModel(
+                            order_id=trade["order_id"],
+                            proposal_id=trade["proposal_id"],
+                            version=1,
+                        )
+                        session.add(existing)
+                    existing.symbol = trade["symbol"]
+                    existing.asset_type = trade["asset_type"]
+                    existing.side = trade["side"]
+                    existing.strategy_name = trade["strategy_name"]
+                    existing.quantity = int(trade["quantity"])
+                    existing.entry_price = float(trade["entry_price"])
+                    existing.stop_loss = float(trade["stop_loss"])
+                    existing.original_stop_loss = float(trade.get("original_stop_loss", trade["stop_loss"]))
+                    existing.target_price = float(trade["target_price"])
+                    existing.target_2 = float(trade["target_2"]) if trade.get("target_2") is not None else None
+                    existing.exit_price = float(trade["exit_price"]) if trade.get("exit_price") is not None else None
+                    existing.allocated_risk = float(trade["allocated_risk"])
+                    existing.gross_pnl = float(trade.get("gross_pnl", 0.0) or 0.0)
+                    existing.charges = float(trade.get("charges", 0.0) or 0.0)
+                    existing.net_pnl = float(trade.get("net_pnl", 0.0) or 0.0)
+                    existing.status = trade["status"]
+                    existing.opened_at = trade["opened_at"]
+                    existing.closed_at = trade.get("closed_at")
+                    existing.reasoning = trade.get("reasoning", "")
+                    if "trade_context" in trade and isinstance(trade["trade_context"], dict):
+                        existing.trade_context_json = json.dumps(trade["trade_context"])
+                    elif existing.trade_context_json is None:
+                        existing.trade_context_json = "{}"
+                    existing.trailing_sl_enabled = bool(trade.get("trailing_sl_enabled", True))
+                    existing.highest_price = trade.get("highest_price")
+                    existing.lowest_price = trade.get("lowest_price")
+                    existing.data_status = trade.get("data_status", "LIVE")
+                    existing.data_provider = trade.get("data_provider", "")
+                    existing.mistake_tag = trade.get("mistake_tag", "")
+                    existing.journal_notes = trade.get("journal_notes", "")
+                    session.commit()
+                    trade["version"] = int(existing.version)
+                except Exception:
+                    session.rollback()
+                    raise
 
     def get_open_trades(self) -> List[Dict[str, Any]]:
         if not self.db_available:
@@ -267,16 +300,101 @@ class PersistentLedgerStore:
             raise RuntimeError("Database unavailable.")
         with self._lock:
             with self.SessionLocal() as session:
-                row = session.get(AgentStateModel, key)
-                now_str = _now_iso()
-                payload = json.dumps(value)
-                if row is None:
-                    row = AgentStateModel(key=key, value=payload, updated_at=now_str)
-                    session.add(row)
-                else:
-                    row.value = payload
-                    row.updated_at = now_str
-                session.commit()
+                try:
+                    row = session.get(AgentStateModel, key)
+                    now_str = _now_iso()
+                    payload = json.dumps(value)
+                    if row is None:
+                        row = AgentStateModel(key=key, value=payload, updated_at=now_str)
+                        session.add(row)
+                    else:
+                        row.value = payload
+                        row.updated_at = now_str
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+
+    def save_shared_broker_session(self, provider: str, payload: Dict[str, Any]) -> None:
+        """Persist encrypted broker session state across API and worker processes."""
+        if not self.db_available:
+            return
+        key = provider.lower()
+        token = encrypt_session_payload({**payload, "saved_at": _now_iso()})
+        self.save_state(f"shared_broker_session:{key}", {"enc": token, "updated_at": _now_iso()})
+        self.last_session_errors[key] = None
+
+    def load_shared_broker_session(self, provider: str) -> Optional[Dict[str, Any]]:
+        if not self.db_available:
+            return None
+        key = provider.lower()
+        raw = self.load_state(f"shared_broker_session:{key}")
+        if not isinstance(raw, dict) or not raw.get("enc"):
+            self.last_session_errors[key] = None
+            return None
+        payload, err = decrypt_session_payload_with_error(str(raw["enc"]))
+        self.last_session_errors[key] = err
+        return payload
+
+    def try_acquire_worker_lease(self, worker_name: str, instance_id: str, ttl_seconds: int = 90) -> bool:
+        """Acquire or renew an atomic DB lease preventing duplicate worker instances."""
+        if not self.db_available:
+            return False
+        key = f"worker_lease:{worker_name}"
+        now_epoch = time.time()
+        with self._lock:
+            with self.SessionLocal() as session:
+                try:
+                    if self.engine.dialect.name == "sqlite":
+                        session.execute(text("BEGIN IMMEDIATE"))
+                    elif self.engine.dialect.name == "postgresql":
+                        session.execute(text("SELECT pg_advisory_xact_lock(427607)"))
+                    row = session.get(AgentStateModel, key)
+                    if row is not None:
+                        current = json.loads(row.value or "{}")
+                        owner = current.get("instance_id")
+                        expires_at = float(current.get("expires_at") or 0.0)
+                        if owner and owner != instance_id and expires_at > now_epoch:
+                            session.rollback()
+                            return False
+                    payload = json.dumps({
+                        "instance_id": instance_id,
+                        "expires_at": now_epoch + max(15, int(ttl_seconds)),
+                        "pid": os.getpid(),
+                        "updated_at": _now_iso(),
+                    })
+                    if row is None:
+                        session.add(AgentStateModel(key=key, value=payload, updated_at=_now_iso()))
+                    else:
+                        row.value = payload
+                        row.updated_at = _now_iso()
+                    session.commit()
+                    return True
+                except Exception:
+                    session.rollback()
+                    raise
+
+    def release_worker_lease(self, worker_name: str, instance_id: str) -> None:
+        if not self.db_available:
+            return
+        key = f"worker_lease:{worker_name}"
+        with self._lock:
+            with self.SessionLocal() as session:
+                try:
+                    if self.engine.dialect.name == "sqlite":
+                        session.execute(text("BEGIN IMMEDIATE"))
+                    elif self.engine.dialect.name == "postgresql":
+                        session.execute(text("SELECT pg_advisory_xact_lock(427607)"))
+                    row = session.get(AgentStateModel, key)
+                    if row is not None:
+                        current = json.loads(row.value or "{}")
+                        if current.get("instance_id") == instance_id:
+                            session.delete(row)
+                            session.commit()
+                            return
+                    session.rollback()
+                except Exception:
+                    session.rollback()
 
     def reserve_slot(self, name: str, interval: float, max_wait: float) -> Optional[float]:
         """Reserve the next use of something the API and worker processes share, one use per `interval` seconds.
@@ -284,24 +402,29 @@ class PersistentLedgerStore:
         Returns the seconds to wait for the slot, or None (reserving nothing) if that exceeds `max_wait`.
         """
         with self._lock, self.SessionLocal() as session:
-            if self.engine.dialect.name == "sqlite":
-                session.execute(text("BEGIN IMMEDIATE"))
-            elif self.engine.dialect.name == "postgresql":
-                session.execute(text(f"SELECT pg_advisory_xact_lock({_PACING_LOCK_ID})"))
-            row = session.get(AgentStateModel, f"pacing:{name}")
-            now = time.time()
-            # A slot far ahead can only come from a clock that was wrong; ignore it.
-            next_free = json.loads(row.value)["next_free"] if row else now
-            slot = max(now, next_free) if next_free < now + 60 else now
-            if slot - now > max_wait:
-                return None
-            value = json.dumps({"next_free": slot + interval})
-            if row is None:
-                session.add(AgentStateModel(key=f"pacing:{name}", value=value, updated_at=_now_iso()))
-            else:
-                row.value, row.updated_at = value, _now_iso()
-            session.commit()
-            return slot - now
+            try:
+                if self.engine.dialect.name == "sqlite":
+                    session.execute(text("BEGIN IMMEDIATE"))
+                elif self.engine.dialect.name == "postgresql":
+                    session.execute(text(f"SELECT pg_advisory_xact_lock({_PACING_LOCK_ID})"))
+                row = session.get(AgentStateModel, f"pacing:{name}")
+                now = time.time()
+                # A slot far ahead can only come from a clock that was wrong; ignore it.
+                next_free = json.loads(row.value)["next_free"] if row else now
+                slot = max(now, next_free) if next_free < now + 60 else now
+                if slot - now > max_wait:
+                    session.rollback()
+                    return None
+                value = json.dumps({"next_free": slot + interval})
+                if row is None:
+                    session.add(AgentStateModel(key=f"pacing:{name}", value=value, updated_at=_now_iso()))
+                else:
+                    row.value, row.updated_at = value, _now_iso()
+                session.commit()
+                return slot - now
+            except Exception:
+                session.rollback()
+                raise
 
     def reset_demo_trades(self) -> int:
         """Clear all simulated trades and daily risk lock states for a fresh demo account."""
@@ -309,11 +432,15 @@ class PersistentLedgerStore:
             raise RuntimeError("Database unavailable.")
         with self._lock:
             with self.SessionLocal() as session:
-                cleared = session.query(TradeModel).delete()
-                session.query(RiskStateModel).delete()
-                session.query(AgentStateModel).filter(AgentStateModel.key.like("loss_lock:%")).delete(synchronize_session=False)
-                session.commit()
-                return int(cleared or 0)
+                try:
+                    cleared = session.query(TradeModel).delete()
+                    session.query(RiskStateModel).delete()
+                    session.query(AgentStateModel).filter(AgentStateModel.key.like("loss_lock:%")).delete(synchronize_session=False)
+                    session.commit()
+                    return int(cleared or 0)
+                except Exception:
+                    session.rollback()
+                    raise
 
     def load_state(self, key: str) -> Optional[Dict[str, Any]]:
         if not self.db_available:
@@ -328,20 +455,26 @@ class PersistentLedgerStore:
             raise RuntimeError("Database unavailable.")
         with self._lock:
             with self.SessionLocal() as session:
-                row = session.get(RiskStateModel, trade_date)
-                now_str = _now_iso()
-                if row is None:
-                    row = RiskStateModel(trade_date=trade_date, updated_at=now_str)
-                    session.add(row)
-                row.realized_loss = float(state_dict.get("realized_loss", 0.0))
-                row.reserved_risk = float(state_dict.get("reserved_risk", 0.0))
-                row.swing_open_exposure = float(state_dict.get("swing_open_exposure", 0.0))
-                row.open_reservations_json = json.dumps(state_dict.get("open_reservations", {}))
-                row.seen_order_ids_json = json.dumps(state_dict.get("seen_order_ids", []))
-                row.locked = bool(state_dict.get("locked", False))
-                row.audit_json = json.dumps(state_dict.get("audit", [])[-200:])
-                row.updated_at = now_str
-                session.commit()
+                try:
+                    row = session.get(RiskStateModel, trade_date)
+                    now_str = _now_iso()
+                    if row is None:
+                        row = RiskStateModel(trade_date=trade_date, updated_at=now_str, version=1)
+                        session.add(row)
+                    else:
+                        row.version = int(getattr(row, "version", 1) or 1) + 1
+                    row.realized_loss = float(state_dict.get("realized_loss", 0.0))
+                    row.reserved_risk = float(state_dict.get("reserved_risk", 0.0))
+                    row.swing_open_exposure = float(state_dict.get("swing_open_exposure", 0.0))
+                    row.open_reservations_json = json.dumps(state_dict.get("open_reservations", {}))
+                    row.seen_order_ids_json = json.dumps(state_dict.get("seen_order_ids", []))
+                    row.locked = bool(state_dict.get("locked", False))
+                    row.audit_json = json.dumps(state_dict.get("audit", [])[-200:])
+                    row.updated_at = now_str
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def load_risk_state(self, trade_date: str) -> Optional[Dict[str, Any]]:
         if not self.db_available:

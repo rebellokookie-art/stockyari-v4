@@ -339,9 +339,11 @@ class MarketIntelligenceEngine:
         ltp = float(quote.ltp)
 
         # 1. Level-2 Order-flow & Market Depth
-        has_depth = quote.bid is not None and quote.ask is not None and quote.bid > 0 and quote.ask > 0
-        spread_pct = round(((quote.ask - quote.bid) / ltp) * 100.0, 4) if has_depth else None
-        mid_px = (quote.bid + quote.ask) / 2.0 if has_depth else None
+        bid_px = float(quote.bid) if quote.bid is not None else 0.0
+        ask_px = float(quote.ask) if quote.ask is not None else 0.0
+        has_depth = bid_px > 0 and ask_px > 0
+        spread_pct = round(((ask_px - bid_px) / ltp) * 100.0, 4) if has_depth else None
+        mid_px = (bid_px + ask_px) / 2.0 if has_depth else None
         last_high, last_low, last_close = highs[-1], lows[-1], closes[-1]
         bar_range = max(0.01, last_high - last_low)
         clv = round(((last_close - last_low) - (last_high - last_close)) / bar_range, 3)  # -1..+1
@@ -380,9 +382,9 @@ class MarketIntelligenceEngine:
             else:
                 book_pressure = "BALANCED"
         elif has_depth and mid_px:
-            if ltp >= quote.ask:
+            if ltp >= ask_px:
                 book_pressure = "AGGRESSIVE_BUYING"
-            elif ltp <= quote.bid:
+            elif ltp <= bid_px:
                 book_pressure = "AGGRESSIVE_SELLING"
             else:
                 book_pressure = "BALANCED"

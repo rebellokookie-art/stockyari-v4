@@ -25,6 +25,7 @@ services:
       STOCKYARI_ENV: ${STOCKYARI_ENV:-production}
       EXECUTION_MODE: PAPER_ONLY
       STOCKYARI_API_KEY: ${STOCKYARI_API_KEY:?Set STOCKYARI_API_KEY in .env or shell}
+      STOCKYARI_SESSION_SECRET: ${STOCKYARI_SESSION_SECRET:?Set STOCKYARI_SESSION_SECRET in .env or shell}
       STOCKYARI_CORS_ORIGINS: ${STOCKYARI_CORS_ORIGINS:-http://localhost:8000,https://localhost,capacitor://localhost}
       DATABASE_URL: postgresql+psycopg2://stockyari:${POSTGRES_PASSWORD:-stockyari_local_pg_pass}@postgres:5432/stockyari_v4
       PORT: 8000
@@ -59,6 +60,7 @@ services:
     environment:
       STOCKYARI_ENV: ${STOCKYARI_ENV:-production}
       EXECUTION_MODE: PAPER_ONLY
+      STOCKYARI_SESSION_SECRET: ${STOCKYARI_SESSION_SECRET:?Set STOCKYARI_SESSION_SECRET in .env or shell}
       DATABASE_URL: postgresql+psycopg2://stockyari:${POSTGRES_PASSWORD:-stockyari_local_pg_pass}@postgres:5432/stockyari_v4
       KOTAK_CONSUMER_KEY: ${KOTAK_CONSUMER_KEY:-}
       KOTAK_MOBILE_NUMBER: ${KOTAK_MOBILE_NUMBER:-}
@@ -71,6 +73,11 @@ services:
       TELEGRAM_NOTIFICATIONS_ENABLED: ${TELEGRAM_NOTIFICATIONS_ENABLED:-true}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"from app.portfolio.ledger_store import PersistentLedgerStore; l = PersistentLedgerStore(); assert l.check_health()\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     restart: unless-stopped
 
 volumes:

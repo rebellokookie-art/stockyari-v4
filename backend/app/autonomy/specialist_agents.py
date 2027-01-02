@@ -22,18 +22,31 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import math
+import re
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.config import FII_DII_MAX_AGE_DAYS, RISK_POLICY
-from app.models.schemas import DataStatus, MarketRegime
+from app.models.schemas import MarketRegime
 
 IST = ZoneInfo("Asia/Kolkata")
 log = logging.getLogger("stockyari.multi_agent")
+
+
+def _finite_float(val: Any) -> Optional[float]:
+    """Safely parse numeric value rejecting bool, None, strings, NaN, and Inf."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
 
 
 class SignalDirection(str, Enum):
@@ -125,6 +138,13 @@ class BaseSpecialistAgent:
         self.timeout_sec = timeout_sec
         self.max_retries = max_retries
         self.breaker = AgentCircuitBreaker()
+        self.stats: Dict[str, Any] = {
+            "executions": 0,
+            "successes": 0,
+            "timeouts": 0,
+            "errors": 0,
+            "total_latency_ms": 0.0,
+        }
 
     def _now_iso(self, inp: AgentInput) -> str:
         return (inp.now_ist or datetime.now(IST)).astimezone(IST).isoformat()
@@ -148,6 +168,7 @@ class BaseSpecialistAgent:
         raise NotImplementedError
 
     def execute(self, inp: AgentInput) -> AgentReport:
+        self.stats["executions"] += 1
         if self.breaker.is_open():
             return AgentReport(
                 agent_id=self.agent_id,
@@ -165,20 +186,30 @@ class BaseSpecialistAgent:
         last_err = ""
         t0 = time.monotonic()
         for attempt in range(self.max_retries + 1):
+            # Never use `with ThreadPoolExecutor(...)` here: its __exit__ forces shutdown(wait=True),
+            # which blocks the caller until a hung worker exits and defeats timeout_sec.
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
             try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(self.analyze, inp)
-                    rep = fut.result(timeout=self.timeout_sec)
-                    rep.latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
-                    self.breaker.record_success()
-                    return rep
+                fut = pool.submit(self.analyze, inp)
+                rep = fut.result(timeout=self.timeout_sec)
+                rep.latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+                self.stats["successes"] += 1
+                self.stats["total_latency_ms"] += rep.latency_ms
+                self.breaker.record_success()
+                return rep
             except concurrent.futures.TimeoutError:
                 last_err = f"Timeout after {self.timeout_sec}s (attempt {attempt + 1})"
+                self.stats["timeouts"] += 1
                 self.breaker.record_failure()
             except Exception as exc:
                 last_err = f"{type(exc).__name__}: {exc}"
+                self.stats["errors"] += 1
                 self.breaker.record_failure()
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        self.stats["total_latency_ms"] += elapsed_ms
         return AgentReport(
             agent_id=self.agent_id,
             agent_name=self.agent_name,
@@ -190,7 +221,7 @@ class BaseSpecialistAgent:
             risk_observations=[f"Agent failure isolated: {last_err}"],
             status="TIMEOUT" if "Timeout" in last_err else "ERROR",
             error=last_err,
-            latency_ms=round((time.monotonic() - t0) * 1000.0, 2),
+            latency_ms=elapsed_ms,
         )
 
 
@@ -208,18 +239,21 @@ class TechnicalAnalysisAgent(BaseSpecialistAgent):
         if not ind or not all(k in ind for k in ("ema20", "ema50", "rsi14")) or ind.get("data_status") in ("UNAVAILABLE", "CACHED", "SAMPLE", "DEMO_SAMPLE"):
             return self._unavailable(inp, "No technical indicators or candles supplied.", ["OHLCV_CANDLES"])
 
-        ltp = float(ind.get("ltp") or (inp.quote or {}).get("ltp") or 0.0)
-        if ltp <= 0:
+        ltp = _finite_float(ind.get("ltp") if ind.get("ltp") is not None else (inp.quote or {}).get("ltp"))
+        if ltp is None or ltp <= 0:
             return self._unavailable(inp, "Missing valid LTP for technical analysis.", ["MARKET_QUOTE"])
 
-        ema20 = float(ind.get("ema20") or ltp)
-        ema50 = float(ind.get("ema50") or ema20)
-        rsi14 = float(ind.get("rsi14") or 50.0)
-        vwap = float(ind.get("vwap") or ltp)
-        adx = float(ind.get("adx14") or 18.0)
-        rvol = float(ind.get("rvol") or 1.0)
+        ema20 = _finite_float(ind.get("ema20"))
+        ema50 = _finite_float(ind.get("ema50"))
+        rsi14 = _finite_float(ind.get("rsi14"))
+        if ema20 is None or ema50 is None or rsi14 is None:
+            return self._unavailable(inp, "Non-finite or corrupt technical indicator values.", ["OHLCV_CANDLES"])
+
+        vwap = _finite_float(ind.get("vwap")) or ltp
+        adx = _finite_float(ind.get("adx14")) or 18.0
+        rvol = _finite_float(ind.get("rvol")) or 1.0
         supertrend_dir = str(ind.get("supertrend_direction") or "NEUTRAL").upper()
-        macd_hist = float(ind.get("macd_hist") or 0.0)
+        macd_hist = _finite_float(ind.get("macd_hist")) or 0.0
         false_breakout = bool(ind.get("false_breakout", False))
 
         bull_pts = 0
@@ -302,7 +336,7 @@ class TechnicalAnalysisAgent(BaseSpecialistAgent):
             supporting_evidence=supporting,
             contradicting_evidence=contradicting,
             risk_observations=risks,
-            metrics={"rsi14": rsi14, "adx14": adx, "rvol": rvol, "vwap": vwap, "supertrend": supertrend_dir},
+            metrics={"rsi14": rsi14, "adx14": adx, "rvol": rvol, "vwap": vwap, "supertrend": supertrend_dir, "timeframe": inp.timeframe},
         )
 
 
@@ -317,19 +351,24 @@ class OptionsIntelligenceAgent(BaseSpecialistAgent):
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         oc = inp.option_chain
-        if not oc or not oc.get("chain"):
+        if not oc or not oc.get("chain") or not isinstance(oc.get("chain"), list):
             return self._unavailable(inp, "Option chain data unavailable for this instrument.", ["OPTION_CHAIN"])
 
         status_str = str(oc.get("data_status") or "UNAVAILABLE").upper()
         if status_str not in ("LIVE", "DELAYED"):
             return self._unavailable(inp, "Fresh option chain required.", ["OPTION_CHAIN"])
         chain = oc["chain"]
-        total_ce_oi = sum(float(r.get("ce_oi") or 0) for r in chain)
-        total_pe_oi = sum(float(r.get("pe_oi") or 0) for r in chain)
+        total_ce_oi = sum(_finite_float(r.get("ce_oi")) or 0.0 for r in chain if isinstance(r, dict))
+        total_pe_oi = sum(_finite_float(r.get("pe_oi")) or 0.0 for r in chain if isinstance(r, dict))
         if total_ce_oi <= 0:
             return self._unavailable(inp, "Missing call open interest.", ["OPTION_CHAIN"])
         pcr = round(total_pe_oi / total_ce_oi, 3)
-        avg_iv = round(sum(float(r.get("ce_iv") or r.get("pe_iv") or 0) for r in chain) / max(1, len(chain)), 2)
+        ivs = [
+            v for r in chain if isinstance(r, dict)
+            for v in (_finite_float(r.get("ce_iv")), _finite_float(r.get("pe_iv")))
+            if v is not None and v > 0
+        ]
+        avg_iv = round(sum(ivs) / max(1, len(ivs)), 2) if ivs else 0.0
 
         supporting: List[str] = []
         contradicting: List[str] = []
@@ -347,8 +386,6 @@ class OptionsIntelligenceAgent(BaseSpecialistAgent):
 
         if avg_iv > 22.0:
             risks.append(f"Elevated option IV ({avg_iv:.1f}%): prefer defined-risk spreads over naked buying.")
-        if status_str in ("DEMO_SAMPLE", "SAMPLE", "CACHED"):
-            risks.append(f"Option chain status is {status_str}; cannot authorize live paper execution.")
 
         conf = min(0.90, round(0.45 + abs(pcr - 1.0) * 0.6, 2))
         return AgentReport(
@@ -377,17 +414,19 @@ class OrderFlowAgent(BaseSpecialistAgent):
     responsibility = "L2 bid/ask book imbalance, spread width (bps), absorption, and volume pressure."
     confidence_methodology = "Bid/ask depth imbalance ratio gated by spread tightness."
 
+    EXTREME_SPREAD_BPS = 100.0  # >1% spread is untradable illiquidity
+
     def analyze(self, inp: AgentInput) -> AgentReport:
         q = inp.quote or {}
-        bid_qty = float(q.get("bid_qty") or 0)
-        ask_qty = float(q.get("ask_qty") or 0)
-        bid = float(q.get("bid") or 0)
-        ask = float(q.get("ask") or 0)
-        ltp = float(q.get("ltp") or 0)
+        bid_qty = _finite_float(q.get("bid_qty")) or 0.0
+        ask_qty = _finite_float(q.get("ask_qty")) or 0.0
+        bid = _finite_float(q.get("bid")) or 0.0
+        ask = _finite_float(q.get("ask")) or 0.0
+        ltp = _finite_float(q.get("ltp")) or 0.0
 
         if q.get("depth_bids") and q.get("depth_asks"):
-            bid_qty = sum(float(d.get("qty") or 0) for d in q["depth_bids"][:5])
-            ask_qty = sum(float(d.get("qty") or 0) for d in q["depth_asks"][:5])
+            bid_qty = sum(_finite_float(d.get("qty")) or 0.0 for d in q["depth_bids"][:5] if isinstance(d, dict))
+            ask_qty = sum(_finite_float(d.get("qty")) or 0.0 for d in q["depth_asks"][:5] if isinstance(d, dict))
         if min(bid_qty, ask_qty, bid, ask, ltp) <= 0 or bid > ask:
             return self._unavailable(inp, "L2 order-book depth unavailable from current feed.", ["L2_ORDER_BOOK"])
 
@@ -397,8 +436,27 @@ class OrderFlowAgent(BaseSpecialistAgent):
 
         supporting: List[str] = []
         risks: List[str] = []
+        if spread_bps > self.EXTREME_SPREAD_BPS:
+            risks.append(f"Extreme bid-ask spread ({spread_bps:.1f} bps > {self.EXTREME_SPREAD_BPS:.0f} bps): entry blocked.")
+            return AgentReport(
+                agent_id=self.agent_id,
+                agent_name=self.agent_name,
+                responsibility=self.responsibility,
+                timestamp=self._now_iso(inp),
+                direction=SignalDirection.WAIT,
+                confidence=0.25,
+                confidence_methodology=self.confidence_methodology,
+                data_sources=[str(q.get("source") or "L2_ORDER_BOOK")],
+                data_status=str(q.get("status") or "UNKNOWN"),
+                supporting_evidence=[],
+                risk_observations=risks,
+                metrics={"imbalance": round(imbalance, 4), "spread_bps": round(spread_bps, 2)},
+            )
+
+        spread_penalty = 0.0
         if spread_bps > 25.0:
             risks.append(f"Wide bid-ask spread ({spread_bps:.1f} bps) increases slippage.")
+            spread_penalty = min(0.35, (spread_bps - 25.0) / 200.0)
 
         if imbalance >= 0.18:
             direction = SignalDirection.BULLISH
@@ -410,7 +468,7 @@ class OrderFlowAgent(BaseSpecialistAgent):
             direction = SignalDirection.NEUTRAL
             supporting.append(f"Balanced book (imbalance {imbalance*100:.1f}%).")
 
-        conf = min(0.88, round(0.42 + abs(imbalance) * 0.7, 2))
+        conf = max(0.30, min(0.88, round(0.42 + abs(imbalance) * 0.7 - spread_penalty, 2)))
         return AgentReport(
             agent_id=self.agent_id,
             agent_name=self.agent_name,
@@ -441,23 +499,31 @@ class InstitutionalIntelligenceAgent(BaseSpecialistAgent):
         if not fii or any(fii.get(k) is None for k in ("fii_cash_net", "dii_cash_net")):
             return self._unavailable(inp, "FII/DII institutional flow data not available.", ["NSE_FII_DII"])
 
-        pub_date = str(fii.get("date") or "")
-        oldest = (inp.now_ist or datetime.now(IST)).astimezone(IST) - timedelta(days=FII_DII_MAX_AGE_DAYS)
-        if pub_date < oldest.date().isoformat():
-            return self._unavailable(inp, f"Latest FII/DII data is from {pub_date or 'an unknown date'}: too old.", ["NSE_FII_DII"])
+        pub_date_raw = str(fii.get("date") or "").strip()
+        try:
+            pub_dt = datetime.strptime(pub_date_raw[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return self._unavailable(inp, f"Malformed FII/DII publication date ({pub_date_raw!r}).", ["NSE_FII_DII"])
 
-        fii_net = float(fii.get("fii_cash_net") or 0.0)
-        dii_net = float(fii.get("dii_cash_net") or 0.0)
+        now_dt = (inp.now_ist or datetime.now(IST)).astimezone(IST).date()
+        oldest_dt = now_dt - timedelta(days=FII_DII_MAX_AGE_DAYS)
+        if pub_dt < oldest_dt or pub_dt > (now_dt + timedelta(days=1)):
+            return self._unavailable(inp, f"Latest FII/DII data is from {pub_dt.isoformat()}: out of valid range.", ["NSE_FII_DII"])
+
+        fii_net = _finite_float(fii.get("fii_cash_net"))
+        dii_net = _finite_float(fii.get("dii_cash_net"))
+        if fii_net is None or dii_net is None:
+            return self._unavailable(inp, "Non-finite FII/DII flow values.", ["NSE_FII_DII"])
         net_total = fii_net + dii_net
 
         supporting: List[str] = []
         contradicting: List[str] = []
         if fii_net > 500 and net_total > 500:
             direction = SignalDirection.BULLISH
-            supporting.append(f"Strong institutional inflow on {pub_date}: FII ₹{fii_net:.0f}Cr, DII ₹{dii_net:.0f}Cr.")
+            supporting.append(f"Strong institutional inflow on {pub_dt.isoformat()}: FII ₹{fii_net:.0f}Cr, DII ₹{dii_net:.0f}Cr.")
         elif fii_net < -500 and net_total < -500:
             direction = SignalDirection.BEARISH
-            supporting.append(f"Net institutional outflow on {pub_date}: FII ₹{fii_net:.0f}Cr, DII ₹{dii_net:.0f}Cr.")
+            supporting.append(f"Net institutional outflow on {pub_dt.isoformat()}: FII ₹{fii_net:.0f}Cr, DII ₹{dii_net:.0f}Cr.")
         else:
             direction = SignalDirection.NEUTRAL
             if (fii_net > 0 > dii_net) or (dii_net > 0 > fii_net):
@@ -478,7 +544,7 @@ class InstitutionalIntelligenceAgent(BaseSpecialistAgent):
             supporting_evidence=supporting,
             contradicting_evidence=contradicting,
             risk_observations=["FII/DII is end-of-day delayed data; use as context, not intraday trigger."],
-            metrics={"fii_cash_net": fii_net, "dii_cash_net": dii_net, "total_net": net_total, "date": pub_date},
+            metrics={"fii_cash_net": fii_net, "dii_cash_net": dii_net, "total_net": net_total, "date": pub_dt.isoformat()},
         )
 
 
@@ -492,14 +558,14 @@ class MacroIntelligenceAgent(BaseSpecialistAgent):
     confidence_methodology = "India VIX volatility regime combined with advance/decline market breadth."
 
     def analyze(self, inp: AgentInput) -> AgentReport:
-        macro = inp.macro
-        vix = macro.get("india_vix")
-        breadth = macro.get("advance_decline_ratio")
-        if vix is None and breadth is None:
-            return self._unavailable(inp, "Macro breadth and India VIX unavailable.", ["INDIA_VIX", "MARKET_BREADTH"])
+        macro = inp.macro or {}
+        vix_val = _finite_float(macro.get("india_vix"))
+        breadth_val = _finite_float(macro.get("advance_decline_ratio"))
+        if vix_val is not None and vix_val <= 0:
+            vix_val = None
+        if vix_val is None and breadth_val is None:
+            return self._unavailable(inp, "Macro breadth and India VIX unavailable or invalid.", ["INDIA_VIX", "MARKET_BREADTH"])
 
-        vix_val = float(vix) if vix is not None else None
-        breadth_val = float(breadth) if breadth is not None else None
         supporting: List[str] = []
         risks: List[str] = []
 
@@ -541,14 +607,21 @@ class NewsSentimentAgent(BaseSpecialistAgent):
     agent_id = "news_sentiment"
     agent_name = "News and Sentiment Agent"
     responsibility = "Corporate announcements, earnings/results, and headline sentiment with event-risk detection."
-    confidence_methodology = "Keyword polarity and impact-level weighting across timestamped exchange announcements."
+    confidence_methodology = "Keyword polarity with negation-awareness and impact-level weighting."
 
-    POS_WORDS = ("surge", "profit", "beat", "order win", "dividend", "expansion", "upgrade", "approval")
+    POS_WORDS = ("surge", "profit", "beat", "order win", "dividend", "expansion", "upgrade", "approval", "clearance")
     NEG_WORDS = ("loss", "penalty", "fraud", "downgrade", "delay", "default", "probe", "resign", "warning")
+    _NEGATION_PREFIX = r"(?:no|not|non|zero|without|never|free of|cleared of|no sign of|dropped)\W+(?:\w+\W+){0,2}"
+
+    @classmethod
+    def _has_unnegated_term(cls, text: str, term: str) -> bool:
+        neg_pattern = re.compile(rf"\b{cls._NEGATION_PREFIX}{re.escape(term)}\b")
+        cleaned = neg_pattern.sub(" ", text)
+        return re.search(rf"\b{re.escape(term)}\b", cleaned) is not None
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         news_items = list({(n.get("symbol"), str(n.get("headline") or "").strip().casefold()): n
-                           for n in inp.news if n.get("headline")}.values())
+                           for n in inp.news if isinstance(n, dict) and n.get("headline")}.values())
         if not news_items:
             return self._unavailable(inp, "No corporate announcements or news retrieved for symbol.", ["NSE_ANNOUNCEMENTS"])
 
@@ -558,10 +631,10 @@ class NewsSentimentAgent(BaseSpecialistAgent):
         supporting: List[str] = []
         risks: List[str] = []
         for n in news_items[:15]:
-            text = f"{n.get('headline', '')} {n.get('summary', '')}".lower()
-            if any(w in text for w in self.POS_WORDS):
+            text = f"{n.get('headline', '')} {n.get('summary', '')}".lower().replace("-", " ")
+            if any(self._has_unnegated_term(text, w) for w in self.POS_WORDS):
                 pos += 1
-            if any(w in text for w in self.NEG_WORDS):
+            if any(self._has_unnegated_term(text, w) for w in self.NEG_WORDS):
                 neg += 1
             if str(n.get("impact_level") or "").upper() == "HIGH":
                 high_impact += 1
@@ -605,14 +678,12 @@ class MarketRegimeAgent(BaseSpecialistAgent):
     confidence_methodology = "Live India VIX, NIFTY % change, and ADX trend strength."
 
     def analyze(self, inp: AgentInput) -> AgentReport:
-        macro = inp.macro
-        vix = macro.get("india_vix")
-        nifty_chg = macro.get("nifty_change_pct")
-        if vix is None or float(vix) <= 0 or nifty_chg is None:
-            return self._unavailable(inp, "India VIX or NIFTY change unavailable; regime UNCERTAIN.", ["INDIA_VIX"])
+        macro = inp.macro or {}
+        vix_val = _finite_float(macro.get("india_vix"))
+        chg = _finite_float(macro.get("nifty_change_pct"))
+        if vix_val is None or vix_val <= 0 or chg is None:
+            return self._unavailable(inp, "India VIX or NIFTY change unavailable/invalid; regime UNCERTAIN.", ["INDIA_VIX"])
 
-        vix_val = float(vix)
-        chg = float(nifty_chg or 0.0)
         if vix_val > 22.0:
             regime = MarketRegime.HIGH_VOLATILITY
             direction = SignalDirection.WAIT
@@ -661,7 +732,7 @@ class SpecialistStrategySelectionAgent(BaseSpecialistAgent):
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         prop = inp.proposal
-        if not prop:
+        if not prop or not isinstance(prop, dict):
             return AgentReport(
                 agent_id=self.agent_id,
                 agent_name=self.agent_name,
@@ -676,9 +747,32 @@ class SpecialistStrategySelectionAgent(BaseSpecialistAgent):
                 metrics={"decision": "NO_TRADE"},
             )
 
-        side = str(prop.get("side") or "BUY").upper()
-        direction = SignalDirection.BULLISH if side == "BUY" else SignalDirection.BEARISH
-        score = float(prop.get("quality_score") or 75.0)
+        side = str(prop.get("side") or "WAIT").strip().upper()
+        if side in ("HOLD", "WAIT", "NO_TRADE", "NEUTRAL", ""):
+            return AgentReport(
+                agent_id=self.agent_id,
+                agent_name=self.agent_name,
+                responsibility=self.responsibility,
+                timestamp=self._now_iso(inp),
+                direction=SignalDirection.WAIT if side != "NEUTRAL" else SignalDirection.NEUTRAL,
+                confidence=0.60,
+                confidence_methodology=self.confidence_methodology,
+                data_sources=["STRATEGY_ENGINE"],
+                data_status="OK",
+                supporting_evidence=[f"Strategy returned {side or 'HOLD'} -> no directional entry."],
+                metrics={"decision": "NO_TRADE", "strategy_name": prop.get("strategy_name")},
+            )
+        if side == "BUY":
+            direction = SignalDirection.BULLISH
+        elif side == "SELL":
+            direction = SignalDirection.BEARISH
+        else:
+            return self._unavailable(inp, f"Unrecognized proposal side {side!r}.", ["STRATEGY_ENGINE"])
+
+        score = _finite_float(prop.get("quality_score"))
+        if score is None:
+            return self._unavailable(inp, "Proposal has invalid/non-numeric quality_score.", ["STRATEGY_ENGINE"])
+        score = max(0.0, min(100.0, score))
         return AgentReport(
             agent_id=self.agent_id,
             agent_name=self.agent_name,
@@ -721,13 +815,18 @@ class IndependentRiskAuditorAgent(BaseSpecialistAgent):
 
         rs = inp.risk_state or {}
         locked = bool(rs.get("daily_loss_locked", False))
-        rem_daily = float(rs.get("remaining_intraday_options_risk", RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK))
+        emergency_stop = bool(rs.get("emergency_stop_active", False))
+        consec_losses = int(_finite_float(rs.get("consecutive_losses")) or 0)
+        rem_daily = _finite_float(rs.get("remaining_intraday_options_risk"))
+        if rem_daily is None:
+            rem_daily = RISK_POLICY.COMBINED_INTRADAY_OPTIONS_DAILY_RISK
         prop = inp.proposal or {}
-        req_risk = float(prop.get("proposed_risk") or 0.0)
+        raw_risk = prop.get("proposed_risk")
+        req_risk = _finite_float(raw_risk)
         risks: List[str] = []
 
-        if locked:
-            risks.append("Daily ₹3,000 loss lock active — all new intraday/options entries blocked.")
+        if emergency_stop:
+            risks.append("Emergency stop active — all new trades blocked.")
             return AgentReport(
                 agent_id=self.agent_id,
                 agent_name=self.agent_name,
@@ -742,8 +841,57 @@ class IndependentRiskAuditorAgent(BaseSpecialistAgent):
                 metrics={"approved": False, "remaining_daily_risk": rem_daily},
             )
 
-        if req_risk > rem_daily and prop.get("asset_type") != "EQUITY_SWING":
-            risks.append(f"Requested risk ₹{req_risk:.2f} exceeds remaining daily ₹{rem_daily:.2f}.")
+        if locked or consec_losses >= 3:
+            risks.append("Daily ₹3,000 loss lock or 3-consecutive-loss lock active — all new entries blocked.")
+            return AgentReport(
+                agent_id=self.agent_id,
+                agent_name=self.agent_name,
+                responsibility=self.responsibility,
+                timestamp=self._now_iso(inp),
+                direction=SignalDirection.WAIT,
+                confidence=1.0,
+                confidence_methodology=self.confidence_methodology,
+                data_sources=["DETERMINISTIC_RISK_ENGINE"],
+                data_status="OK",
+                risk_observations=risks,
+                metrics={"approved": False, "remaining_daily_risk": rem_daily},
+            )
+
+        if prop and (req_risk is None or req_risk <= 0):
+            risks.append(f"Invalid non-positive or non-finite proposed_risk ({raw_risk!r}) rejected.")
+            return AgentReport(
+                agent_id=self.agent_id,
+                agent_name=self.agent_name,
+                responsibility=self.responsibility,
+                timestamp=self._now_iso(inp),
+                direction=SignalDirection.WAIT,
+                confidence=1.0,
+                confidence_methodology=self.confidence_methodology,
+                data_sources=["DETERMINISTIC_RISK_ENGINE"],
+                data_status="OK",
+                risk_observations=risks,
+                metrics={"approved": False, "remaining_daily_risk": rem_daily},
+            )
+
+        req_risk_val = req_risk or 0.0
+        if prop.get("asset_type") == "EQUITY_SWING":
+            if req_risk_val > RISK_POLICY.SWING_MAX_RISK_PER_TRADE:
+                risks.append(f"Requested swing risk ₹{req_risk_val:.2f} exceeds ₹{RISK_POLICY.SWING_MAX_RISK_PER_TRADE:.2f}.")
+                return AgentReport(
+                    agent_id=self.agent_id,
+                    agent_name=self.agent_name,
+                    responsibility=self.responsibility,
+                    timestamp=self._now_iso(inp),
+                    direction=SignalDirection.WAIT,
+                    confidence=1.0,
+                    confidence_methodology=self.confidence_methodology,
+                    data_sources=["DETERMINISTIC_RISK_ENGINE"],
+                    data_status="OK",
+                    risk_observations=risks,
+                    metrics={"approved": False, "remaining_daily_risk": rem_daily},
+                )
+        elif req_risk_val > rem_daily:
+            risks.append(f"Requested risk ₹{req_risk_val:.2f} exceeds remaining daily ₹{rem_daily:.2f}.")
             return AgentReport(
                 agent_id=self.agent_id,
                 agent_name=self.agent_name,
@@ -788,14 +936,17 @@ class TradeReviewAgent(BaseSpecialistAgent):
 
     def analyze(self, inp: AgentInput) -> AgentReport:
         t = inp.closed_trade
-        if not t:
+        if not t or not isinstance(t, dict):
             return self._unavailable(inp, "No closed trade supplied for post-trade review.", ["TRADE_LEDGER"])
 
-        net_pnl = float(t.get("net_pnl") or 0.0)
-        charges = float(t.get("charges") or 0.0)
-        gross_pnl = float(t.get("gross_pnl") or 0.0)
-        ctx = t.get("trade_context") or {}
-        rvol = float(ctx.get("rvol") or 1.0)
+        net_pnl = _finite_float(t.get("net_pnl"))
+        if net_pnl is None:
+            return self._unavailable(inp, "Corrupt/non-numeric net_pnl in closed trade.", ["TRADE_LEDGER"])
+        charges = _finite_float(t.get("charges")) or 0.0
+        gross_pnl = _finite_float(t.get("gross_pnl")) or 0.0
+        raw_ctx = t.get("trade_context")
+        ctx: Dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
+        rvol = _finite_float(ctx.get("rvol")) or 1.0
         findings: List[str] = []
         if net_pnl < 0:
             if rvol < 1.0:
@@ -804,6 +955,8 @@ class TradeReviewAgent(BaseSpecialistAgent):
                 findings.append("FAILED_BREAKOUT: Breakout failed to follow through.")
             if abs(charges) > abs(gross_pnl) * 0.4 and gross_pnl != 0:
                 findings.append("EXCESSIVE_SLIPPAGE_OR_COST: Statutory costs/slippage eroded trade.")
+            if not findings:
+                findings.append("STOP_LOSS_EXECUTION: Controlled risk stop-out.")
         else:
             findings.append("CLEAN_EXECUTION: Trade closed profitable within risk plan.")
 
@@ -869,12 +1022,15 @@ class StockYariAIOrchestrator:
         failed_agents = [r.agent_id for r in reports if r.status in ("ERROR", "TIMEOUT", "CIRCUIT_OPEN")]
         risk_rep = next((r for r in reports if r.agent_id == "independent_risk_auditor"), None)
         risk_approved = bool(risk_rep and risk_rep.metrics.get("approved", False))
+        regime_rep = next((r for r in reports if r.agent_id == "market_regime"), None)
+        regime_name = str((regime_rep.metrics if regime_rep else {}).get("regime") or MarketRegime.UNCERTAIN.value)
 
         return {
             "symbol": inp.symbol,
             "timeframe": inp.timeframe,
             "timestamp": (inp.now_ist or datetime.now(IST)).astimezone(IST).isoformat(),
             "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
+            "market_regime": regime_name,
             "risk_auditor_approved": risk_approved,
             "bullish_agents": bullish_agents,
             "bearish_agents": bearish_agents,
@@ -884,5 +1040,6 @@ class StockYariAIOrchestrator:
             "failed_agents": failed_agents,
             "disagreement_detected": len(conflicts) > 0,
             "conflicts": conflicts,
+            "agent_stats": {ag.agent_id: dict(ag.stats) for ag in self.agents},
             "reports": [r.to_dict() for r in reports],
         }

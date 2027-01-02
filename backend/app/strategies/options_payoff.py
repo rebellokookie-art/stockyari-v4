@@ -10,9 +10,9 @@ def calculate_defined_risk_payoff(legs: List[OptionLeg]) -> Dict[str, float]:
         raise ValueError("No option legs provided.")
     lot_size = legs[0].lot_size
     net_credit_per_unit = sum(
-        (l.premium if l.side == Side.SELL else -l.premium) * l.lots for l in legs
+        (leg.premium if leg.side == Side.SELL else -leg.premium) * leg.lots for leg in legs
     )
-    strikes = sorted(set(l.strike for l in legs))
+    strikes = sorted({leg.strike for leg in legs})
     if len(strikes) == 1:
         # Single long option
         leg = legs[0]
@@ -32,13 +32,13 @@ def calculate_defined_risk_payoff(legs: List[OptionLeg]) -> Dict[str, float]:
     if net_credit_per_unit >= 0:
         max_profit = net_credit_per_unit * lot_size
         max_loss = max(0.0, (width * lots - net_credit_per_unit) * lot_size)
-        short_strike = [l.strike for l in legs if l.side == Side.SELL][0]
+        short_strike = [leg.strike for leg in legs if leg.side == Side.SELL][0]
         opt_type = legs[0].option_type
         breakeven = short_strike - (net_credit_per_unit / lots) if opt_type == "PE" else short_strike + (net_credit_per_unit / lots)
     else:
         max_loss = abs(net_credit_per_unit) * lot_size
         max_profit = max(0.0, (width * lots - abs(net_credit_per_unit)) * lot_size)
-        long_strike = [l.strike for l in legs if l.side == Side.BUY][0]
+        long_strike = [leg.strike for leg in legs if leg.side == Side.BUY][0]
         opt_type = legs[0].option_type
         breakeven = long_strike + (abs(net_credit_per_unit) / lots) if opt_type == "CE" else long_strike - (abs(net_credit_per_unit) / lots)
 

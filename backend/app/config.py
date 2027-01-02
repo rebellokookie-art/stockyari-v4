@@ -23,7 +23,7 @@ class ImmutableRiskPolicy:
 
 
 RISK_POLICY = ImmutableRiskPolicy()
-APP_VERSION = "5.0.0"
+APP_VERSION = "5.2.0"
 
 # Older announcements and institutional flows say nothing about today. Both limits span a long weekend.
 NEWS_MAX_AGE_HOURS = 72

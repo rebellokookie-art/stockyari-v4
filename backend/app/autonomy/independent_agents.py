@@ -23,7 +23,7 @@ Invariants:
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -44,7 +44,7 @@ from app.autonomy.specialist_agents import (
 )
 from app.config import NEWS_MAX_AGE_HOURS, RISK_POLICY
 from app.data.nse_calendar import is_nse_trading_day
-from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
+from app.models.schemas import AssetType, MarketDataRecord, MarketRegime, Side, TradeProposal
 from app.portfolio.demo_account import TEN_AGENT_IDS
 from app.portfolio.ledger_store import TradeConflict
 from app.strategies.indicators import market_features
@@ -255,7 +255,9 @@ class IndependentAgentManager:
         quotes = failover.get_quotes_batch([t["symbol"] for t in open_trades]) if open_trades else {}
         for t in open_trades:
             sym = t["symbol"]
-            q = quotes[sym.upper()]
+            q = quotes.get(sym.upper()) or quotes.get(sym)
+            if q is None:
+                continue
             now_ist = clock()
             if not q.executable_at(sym, now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS):
                 self._record_decision(
@@ -268,7 +270,7 @@ class IndependentAgentManager:
                 continue
             if self.orchestrator._apply_trailing_sl(t, q.ltp):
                 try:
-                    self.ledger.save_trade(t)
+                    self.ledger.save_trade(t, expected_version=t.get("version"))
                 except TradeConflict:
                     continue  # the position monitor closed it a moment ago
                 trailed_ids.append(t["order_id"])
@@ -298,14 +300,14 @@ class IndependentAgentManager:
         self, failover: Any, clock: Callable[[], datetime]
     ) -> Tuple[MarketRegime, bool, str, Dict[str, Any]]:
         quotes = failover.get_quotes_batch(["INDIAVIX", "NIFTY"])
-        vix_q, nifty_q = quotes["INDIAVIX"], quotes["NIFTY"]
+        vix_q, nifty_q = quotes.get("INDIAVIX"), quotes.get("NIFTY")
         now_ist = clock()
         vix_val = (
             vix_q.ltp
-            if vix_q.executable_at("INDIAVIX", now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
+            if vix_q is not None and vix_q.executable_at("INDIAVIX", now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
             else None
         )
-        nifty_ok = nifty_q.executable_at("NIFTY", now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
+        nifty_ok = nifty_q is not None and nifty_q.executable_at("NIFTY", now_ist, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
         nifty_chg = nifty_q.change_pct if nifty_ok else None
         macro = {
             "india_vix": vix_val,
@@ -523,6 +525,8 @@ class IndependentAgentManager:
         if risk_cap < 10.0:
             return None, q, sig
 
+        ev_raw = sig.get("evidence")
+        ev_items = [str(x) for x in ev_raw] if isinstance(ev_raw, list) and ev_raw else [f"{side.value} confluence"]
         prop = TradeProposal(
             proposal_id=f"AGT-{aid}-{sym}-{now_ist.strftime('%Y%m%d%H%M%S%f')}",
             symbol=sym,
@@ -535,7 +539,7 @@ class IndependentAgentManager:
             target_2=tgt2,
             proposed_risk=round(risk_cap, 2),
             market_regime=regime,
-            reasoning=f"[{profile.agent_name}] " + "; ".join(sig["evidence"] or [f"{side.value} confluence"]),
+            reasoning=f"[{profile.agent_name}] " + "; ".join(ev_items),
             trade_context={
                 "agent_id": aid,
                 "agent_name": profile.agent_name,
@@ -642,7 +646,8 @@ class IndependentAgentManager:
         active = [
             sym
             for sym in scan_symbols
-            if quotes[sym].executable_at(sym, priced_at, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
+            if quotes.get(sym) is not None
+            and quotes[sym].executable_at(sym, priced_at, RISK_POLICY.MAX_DATA_STALENESS_SECONDS)
         ]
         analysis_data = {sym: self._fetch_analysis_data(profile, sym, failover) for sym in active}
         if active:
@@ -650,8 +655,11 @@ class IndependentAgentManager:
 
         for sym in scan_symbols:
             now = clock()
+            quote = quotes.get(sym)
+            if quote is None:
+                continue
             prop, q, sig = self._build_proposal_for_symbol(
-                profile, sym, quotes[sym], analysis_data.get(sym) or {}, regime, macro, now, avail_cap
+                profile, sym, quote, analysis_data.get(sym) or {}, regime, macro, now, avail_cap
             )
             signals.append(sig)
             if prop is None or opened_trade is not None:

@@ -9,7 +9,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from uuid import uuid4
 from typing import Any, Dict, List, Optional, Set
@@ -187,7 +187,11 @@ class PaperExecutionGateway:
             rej_reason = sim.get("reason", "")
 
         # Immediate-or-cancel: never assume liquidity beyond displayed depth.
-        if displayed_qty is not None and 0 < displayed_qty < fill_qty:
+        if displayed_qty is not None and displayed_qty <= 0:
+            fill_qty = 0
+            status = "REJECTED"
+            rej_reason = rej_reason or "Zero displayed liquidity at best quote."
+        elif displayed_qty is not None and 0 < displayed_qty < fill_qty:
             fill_qty = displayed_qty
             status = "PARTIAL_FILL"
 
@@ -195,6 +199,11 @@ class PaperExecutionGateway:
             proposal.asset_type.value,
             fill_px * max(0, fill_qty),
             proposal.target_price * max(0, fill_qty),
+        )
+        est_charges = (
+            charges_info["total_charges"]
+            if (realistic_simulation or market_quote)
+            else charges_info["total_cost_with_slippage"]
         )
 
         order = PaperOrder(
@@ -212,7 +221,7 @@ class PaperExecutionGateway:
             timestamp=now_ist,
             slippage_bps=slip_bps,
             latency_ms=latency_ms,
-            estimated_charges=charges_info["total_cost_with_slippage"],
+            estimated_charges=est_charges,
             rejection_reason=rej_reason,
         )
         self.orders.append(order)

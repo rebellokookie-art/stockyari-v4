@@ -1,6 +1,5 @@
 from abc import ABC, abstractmethod
 from datetime import datetime
-from typing import Dict
 from zoneinfo import ZoneInfo
 from app.models.schemas import DataStatus, MarketDataRecord
 

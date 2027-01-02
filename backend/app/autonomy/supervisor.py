@@ -6,7 +6,7 @@ open-position target/SL progress, and timestamped decision history.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -194,7 +194,7 @@ class CentralSupervisor:
                 if npnl > 0:
                     bucket["wins"] += 1
 
-        for aid, bucket in per_agent_stats.items():
+        for bucket in per_agent_stats.values():
             closed = bucket["closed_trades"]
             bucket["win_rate_pct"] = round((bucket["wins"] / closed) * 100.0, 1) if closed > 0 else 0.0
 

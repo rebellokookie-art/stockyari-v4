@@ -10,10 +10,11 @@ Implements strict validation without silent fallbacks:
 """
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -69,9 +70,21 @@ class MarketDataValidator:
         warnings: List[str] = []
         now = (now_ist or datetime.now(IST)).astimezone(IST)
 
-        if rec.ltp <= 0:
-            reasons.append(f"Non-positive LTP ({rec.ltp}) for {rec.symbol}")
-        if rec.bid is not None and rec.ask is not None and rec.bid > 0 and rec.ask > 0 and rec.bid > rec.ask:
+        if not isinstance(rec.ltp, (int, float)) or not math.isfinite(rec.ltp) or rec.ltp <= 0:
+            reasons.append(f"Invalid or non-positive LTP ({rec.ltp}) for {rec.symbol}")
+        if rec.bid is not None and (not isinstance(rec.bid, (int, float)) or not math.isfinite(rec.bid) or rec.bid < 0):
+            reasons.append(f"Invalid bid ({rec.bid}) for {rec.symbol}")
+        if rec.ask is not None and (not isinstance(rec.ask, (int, float)) or not math.isfinite(rec.ask) or rec.ask < 0):
+            reasons.append(f"Invalid ask ({rec.ask}) for {rec.symbol}")
+        if (
+            rec.bid is not None
+            and rec.ask is not None
+            and math.isfinite(rec.bid)
+            and math.isfinite(rec.ask)
+            and rec.bid > 0
+            and rec.ask > 0
+            and rec.bid > rec.ask
+        ):
             reasons.append(f"Crossed bid/ask ({rec.bid} > {rec.ask}) for {rec.symbol}")
 
         ex_ts = rec.exchange_timestamp
@@ -80,13 +93,24 @@ class MarketDataValidator:
         else:
             ex_ts = ex_ts.astimezone(IST)
 
+        rx_ts = rec.received_timestamp
+        if rx_ts.tzinfo is None:
+            rx_ts = rx_ts.replace(tzinfo=IST)
+        else:
+            rx_ts = rx_ts.astimezone(IST)
+
         age = (now - ex_ts).total_seconds()
+        rx_age = (now - rx_ts).total_seconds()
         stale = False
         if age < -5.0:
             reasons.append(f"Future exchange timestamp ({age:.1f}s) for {rec.symbol}")
-        elif age > self.max_staleness_seconds and rec.status == DataStatus.LIVE:
+        elif rx_age < -5.0:
+            reasons.append(f"Future receipt timestamp ({rx_age:.1f}s) for {rec.symbol}")
+        elif rec.status == DataStatus.LIVE and (age > self.max_staleness_seconds or rx_age > self.max_staleness_seconds):
             stale = True
-            reasons.append(f"Stale LIVE quote ({age:.1f}s > {self.max_staleness_seconds}s) for {rec.symbol}")
+            reasons.append(
+                f"Stale LIVE quote (exch_age={age:.1f}s, rx_age={rx_age:.1f}s > {self.max_staleness_seconds}s) for {rec.symbol}"
+            )
 
         sym = rec.symbol.upper()
         dup = False
@@ -97,7 +121,7 @@ class MarketDataValidator:
                 if check_duplicate and ex_ts == prev_ts and rec.ltp == prev_ltp:
                     dup = True
                     warnings.append(f"Duplicate quote timestamp/price for {sym}")
-                if prev_ltp > 0 and rec.ltp > 0:
+                if prev_ltp > 0 and rec.ltp > 0 and math.isfinite(rec.ltp):
                     jump = abs(rec.ltp - prev_ltp) / prev_ltp
                     if jump > self.max_tick_jump_pct:
                         outlier = True
@@ -116,16 +140,41 @@ class MarketDataValidator:
         )
 
     @staticmethod
-    def validate_candles(candles: List[Dict[str, Any]], expected_interval_minutes: Optional[int] = None) -> Dict[str, Any]:
-        """Checks OHLC integrity, duplicates, outliers, and missing-candle gaps."""
+    def _looks_like_corporate_action(prev_close: float, cur_close: float, bar_high: float, bar_low: float) -> bool:
+        if prev_close <= 0 or cur_close <= 0 or prev_close <= cur_close:
+            return False
+        factor = prev_close / cur_close
+        standard_factors = (1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 10.0)
+        matches_factor = any(abs(factor - s) / s <= 0.05 for s in standard_factors)
+        sane_bar_spread = ((bar_high - bar_low) / cur_close) <= 0.15 if cur_close > 0 else False
+        return matches_factor and sane_bar_spread
+
+    @staticmethod
+    def validate_candles(
+        candles: List[Dict[str, Any]],
+        expected_interval_minutes: Optional[int] = None,
+        allow_corporate_actions: bool = True,
+    ) -> Dict[str, Any]:
+        """Checks OHLC integrity, duplicates, corporate splits, outliers, and missing-candle gaps."""
         if not candles:
-            return {"valid": False, "count": 0, "duplicates": 0, "missing_gaps": 0, "outliers": 0, "errors": ["Empty candle series"]}
+            return {
+                "valid": False,
+                "count": 0,
+                "duplicates": 0,
+                "missing_gaps": 0,
+                "outliers": 0,
+                "corporate_actions": 0,
+                "warnings": [],
+                "errors": ["Empty candle series"],
+            }
 
         seen_ts = set()
         duplicates = 0
         outliers = 0
+        corporate_actions = 0
         missing_gaps = 0
         errors: List[str] = []
+        warnings: List[str] = []
         prev_ts: Optional[datetime] = None
         prev_close: Optional[float] = None
 
@@ -135,20 +184,30 @@ class MarketDataValidator:
                 duplicates += 1
             seen_ts.add(ts_raw)
 
-            o = float(c.get("open") or 0)
-            h = float(c.get("high") or 0)
-            l = float(c.get("low") or 0)
-            cl = float(c.get("close") or 0)
-            if min(o, h, l, cl) <= 0 or h < max(o, cl) or l > min(o, cl) or h < l:
+            try:
+                o = float(c.get("open") or 0)
+                h = float(c.get("high") or 0)
+                low_px = float(c.get("low") or 0)
+                cl = float(c.get("close") or 0)
+            except (TypeError, ValueError):
+                outliers += 1
+                if len(errors) < 5:
+                    errors.append(f"Non-numeric OHLC at index {idx}")
+                continue
+            if not all(math.isfinite(v) for v in (o, h, low_px, cl)) or min(o, h, low_px, cl) <= 0 or h < max(o, cl) or low_px > min(o, cl) or h < low_px:
                 outliers += 1
                 if len(errors) < 5:
                     errors.append(f"Invalid OHLC at index {idx}")
 
-            if prev_close and cl > 0 and abs(cl - prev_close) / prev_close > 0.25:
-                outliers += 1
-                if len(errors) < 5:
-                    errors.append(f"Outlier >25% candle move at index {idx}")
-            prev_close = cl if cl > 0 else prev_close
+            if prev_close and cl > 0 and math.isfinite(cl) and abs(cl - prev_close) / prev_close > 0.25:
+                if allow_corporate_actions and MarketDataValidator._looks_like_corporate_action(prev_close, cl, h, low_px):
+                    corporate_actions += 1
+                    warnings.append(f"Possible corporate action/split ({prev_close} -> {cl}) at index {idx}")
+                else:
+                    outliers += 1
+                    if len(errors) < 5:
+                        errors.append(f"Outlier >25% candle move at index {idx}")
+            prev_close = cl if (cl > 0 and math.isfinite(cl)) else prev_close
 
             if expected_interval_minutes and ts_raw:
                 try:
@@ -168,6 +227,8 @@ class MarketDataValidator:
             "duplicates": duplicates,
             "missing_gaps": missing_gaps,
             "outliers": outliers,
+            "corporate_actions": corporate_actions,
+            "warnings": warnings,
             "errors": errors,
         }
 

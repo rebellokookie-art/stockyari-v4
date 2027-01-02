@@ -19,6 +19,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -104,6 +105,8 @@ def _kotak_expiry(row: Dict[str, Any]) -> Any:
     if _normalize_expiry(readable):
         return readable
     raw = row.get("pExpiryDate") or row.get("lExpiryDate") or row.get("expiry")
+    if raw is None:
+        return None
     try:
         epoch = float(raw)
     except (TypeError, ValueError):
@@ -368,9 +371,10 @@ class InstrumentMasterService:
                     norm_sym = trd_sym.upper()
                     if exchange == "NSE" and series and norm_sym.endswith(f"-{series}"):
                         norm_sym = norm_sym[: -len(series) - 1]  # RELIANCE-EQ -> RELIANCE
-                    inst_type = _classify_cash_type(series, isin or "", norm_sym, name, raw_inst, exchange)
-                    if not inst_type:
+                    resolved_type = _classify_cash_type(series, str(isin or ""), norm_sym, name, raw_inst, exchange)
+                    if not resolved_type:
                         continue
+                    inst_type = resolved_type
                 parsed.append({
                     "exchange": exchange,
                     "exchange_segment": seg_l,
@@ -412,11 +416,13 @@ class InstrumentMasterService:
             exch_token = str(row.get("exchange_token") or "").strip() or None
             lot_raw = row.get("lot_size") or 1
             tick_raw = row.get("tick_size") or 0.05
-            # Upstox tick_size in JSON is often in paise (e.g., 5.0 for 0.05 or 1.0 for 0.01) or rupees; normalize positive
+            # Upstox tick_size in JSON is typically in paise (e.g., 5.0 for ₹0.05 or 1.0 for ₹0.01) or rupees; normalize to rupees
             try:
                 tick_val = float(tick_raw) if tick_raw is not None else 0.05
-                if tick_val <= 0:
+                if not math.isfinite(tick_val) or tick_val <= 0:
                     tick_val = 0.05
+                elif tick_val >= 1.0:
+                    tick_val = round(tick_val / 100.0, 4)
             except (TypeError, ValueError):
                 tick_val = 0.05
 
@@ -511,8 +517,8 @@ class InstrumentMasterService:
         unchanged: List[str] = []
         for uid, norm in batch.items():
             norm["source_provider"] = provider
-            row = existing.get(uid)
-            if row is None:
+            existing_row = existing.get(uid)
+            if existing_row is None:
                 inserts.append({
                     **norm,
                     "has_fno": False,
@@ -527,10 +533,10 @@ class InstrumentMasterService:
                 continue
             # Never erase an identifier that only the other provider supplies.
             for field in ("isin", "kotak_token", "upstox_instrument_key", "exchange_token", "sector"):
-                norm[field] = norm[field] or getattr(row, field)
+                norm[field] = norm[field] or getattr(existing_row, field)
             if norm["market_cap_tier"] == "UNKNOWN":
-                norm["market_cap_tier"] = row.market_cap_tier
-            if row.is_active and row.is_valid and all(getattr(row, k) == v for k, v in norm.items()):
+                norm["market_cap_tier"] = existing_row.market_cap_tier
+            if existing_row.is_active and existing_row.is_valid and all(getattr(existing_row, k) == v for k, v in norm.items()):
                 unchanged.append(uid)
             else:
                 updates.append({

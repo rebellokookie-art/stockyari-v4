@@ -19,6 +19,7 @@ import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityCurveChart } from "./components/EquityCurveChart";
 import { IntelligenceView } from "./components/IntelligenceView";
 import { MultiAgentExplorer } from "./components/MultiAgentExplorer";
+import { ReplayPanel } from "./components/ReplayPanel";
 import { TradeDetailModal } from "./components/TradeDetailModal";
 import {
   AutonomyStatus,
@@ -104,6 +105,7 @@ export default function App() {
   const [chartReturnedInterval, setChartReturnedInterval] = useState<string>("15m");
   const [watchFilter, setWatchFilter] = useState("");
   const optionReqRef = useRef(0);
+  const skipNextOptFetchRef = useRef<string>("");
   const chartReqRef = useRef(0);
   const intelligenceReqRef = useRef(0);
   const tradeDetailReqRef = useRef(0);
@@ -170,11 +172,16 @@ export default function App() {
       setAutonomy(a);
       setLatestError(h.latest_error || "");
       const quoteList = Object.values(q.quotes || {});
-      const hasLive = quoteList.some((item) => item.status === "LIVE" || item.status === "DELAYED");
+      const liveTimestamps = quoteList
+        .filter((item) => (item.status === "LIVE" || item.status === "DELAYED") && Boolean(item.exchange_timestamp))
+        .map((item) => String(item.exchange_timestamp))
+        .sort();
       if (h.last_market_data_update) {
         setLastMarketUpdate(h.last_market_data_update);
-      } else if (hasLive) {
-        setLastMarketUpdate(new Date().toISOString());
+      } else if (liveTimestamps.length > 0) {
+        setLastMarketUpdate(liveTimestamps[liveTimestamps.length - 1]);
+      } else {
+        setLastMarketUpdate("");
       }
     } catch (e: any) {
       const msg = e?.message || "Connection error";
@@ -269,7 +276,10 @@ export default function App() {
       if (reqId !== optionReqRef.current) return;
       setOptChain(res.chain || []);
       setOptExpiries(res.expiries || (res.expiry ? [res.expiry] : []));
-      if (!exp && res.expiry) setOptExpiry(res.expiry);
+      if (!exp && res.expiry) {
+        skipNextOptFetchRef.current = `${sym}|${res.expiry}`;
+        setOptExpiry(res.expiry);
+      }
       if (res.data_status) setOptDataStatus(res.data_status);
       setOptAnalytics(res.analytics || {});
       setOptGreeks(res.atm_ce_greeks || {});
@@ -408,7 +418,12 @@ export default function App() {
 
   useEffect(() => {
     if (tab !== "options") return;
-    loadOptions(optSymbol, optExpiry);
+    const key = `${optSymbol}|${optExpiry}`;
+    if (optExpiry && skipNextOptFetchRef.current === key) {
+      skipNextOptFetchRef.current = "";
+    } else {
+      loadOptions(optSymbol, optExpiry);
+    }
     const timer = setInterval(() => loadOptions(optSymbol, optExpiry), 30000);
     return () => { clearInterval(timer); optionReqRef.current++; };
   }, [tab, optSymbol, optExpiry]);
@@ -1054,12 +1069,10 @@ export default function App() {
             <div className="card">
               <div className="card-title">
                 <span>Defined-Risk Bull Call Spread Payoff</span>
-                <button className="btn btn-secondary btn-sm" disabled>
-                  Options Paper Execution Locked
-                </button>
+                <span className="badge badge-LIVE">Leg-Level MTM Active (PAPER_ONLY)</span>
               </div>
               <div className="kpi-label" style={{ marginBottom: 10 }}>
-                Options analytics and Greeks are active, while paper spread execution remains locked until leg-level MTM and safe exit valuation are enabled.
+                Options analytics, Greeks, leg-level MTM tracking, and expiry intrinsic settlement are active for verified LIVE/DELAYED spreads under central ₹3,000 risk controls.
               </div>
               <div className="grid-2">
                 <div className="kpi-box">
@@ -1484,6 +1497,7 @@ export default function App() {
               {scan?.cycle?.reason && <p>{scan.cycle.reason}</p>}
             </section>
 
+            <ReplayPanel />
             <MultiAgentExplorer showRoster={true} />
             <div className="grid-2">
               <div className="card">
@@ -1682,20 +1696,103 @@ export default function App() {
                 <button className="btn btn-secondary btn-sm" onClick={loadBrainAndControl}>Verify</button>
               </div>
               {brokerHealth && (
-                <div className="grid-2" style={{ marginBottom: 8 }}>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Kotak Neo (Primary)</div>
-                    <div style={{ fontSize: 12 }}>
-                      Configured: <strong>{String(brokerHealth.kotak_neo?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.kotak_neo?.healthy)}</strong>
+                <>
+                  <div className="grid-2" style={{ marginBottom: 8 }}>
+                    <div className="kpi-box">
+                      <div className="kpi-label">Kotak Neo (Primary)</div>
+                      <div style={{ fontSize: 12 }}>
+                        Configured: <strong>{String(brokerHealth.kotak_neo?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.kotak_neo?.healthy)}</strong>
+                      </div>
+                      {brokerHealth.kotak_neo?.last_error && (
+                        <div style={{ fontSize: 10, color: "var(--red)", marginTop: 2 }}>{brokerHealth.kotak_neo.last_error}</div>
+                      )}
+                    </div>
+                    <div className="kpi-box">
+                      <div className="kpi-label">Upstox (Fallback)</div>
+                      <div style={{ fontSize: 12 }}>
+                        Configured: <strong>{String(brokerHealth.upstox?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.upstox?.healthy)}</strong>
+                      </div>
+                      {brokerHealth.upstox?.last_error && (
+                        <div style={{ fontSize: 10, color: "var(--red)", marginTop: 2 }}>{brokerHealth.upstox.last_error}</div>
+                      )}
                     </div>
                   </div>
-                  <div className="kpi-box">
-                    <div className="kpi-label">Upstox (Fallback)</div>
-                    <div style={{ fontSize: 12 }}>
-                      Configured: <strong>{String(brokerHealth.upstox?.configured)}</strong> · Healthy: <strong>{String(brokerHealth.upstox?.healthy)}</strong>
+                  {brokerHealth.shared_session_diagnostics && (
+                    <div
+                      className="kpi-box"
+                      style={{
+                        fontSize: 11,
+                        marginBottom: 8,
+                        borderColor: brokerHealth.shared_session_diagnostics.ready ? "var(--border)" : "var(--red)",
+                      }}
+                    >
+                      <div className="row" style={{ marginBottom: 4 }}>
+                        <strong>Shared API ↔ Worker Session Secret</strong>
+                        <span className={`badge ${brokerHealth.shared_session_diagnostics.ready ? "badge-LIVE" : "badge-SAMPLE"}`}>
+                          {brokerHealth.shared_session_diagnostics.ready ? "READY" : "MISCONFIGURED"}
+                        </span>
+                      </div>
+                      <div>
+                        Explicit Secret: <strong>{String(brokerHealth.shared_session_diagnostics.configured)}</strong> ·
+                        Prod Mode: <strong>{String(brokerHealth.shared_session_diagnostics.production)}</strong> ·
+                        Derived from API Key: <strong>{String(brokerHealth.shared_session_diagnostics.derived_from_api_key)}</strong>
+                      </div>
+                      {brokerHealth.shared_session_diagnostics.error && (
+                        <div style={{ color: "var(--red)", marginTop: 2 }}>
+                          Error: {brokerHealth.shared_session_diagnostics.error}
+                        </div>
+                      )}
+                      {brokerHealth.shared_session_diagnostics.providers && (
+                        <div style={{ marginTop: 4, display: "flex", gap: 10, flexWrap: "wrap" }}>
+                          {Object.entries(brokerHealth.shared_session_diagnostics.providers as Record<string, any>).map(([prov, st]) => (
+                            <span key={prov}>
+                              <strong>{prov.toUpperCase()}:</strong> {st?.status || "UNKNOWN"}
+                              {st?.error ? <span style={{ color: "var(--red)" }}> ({st.error})</span> : null}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                </div>
+                  )}
+                  {(brokerHealth.kotak_neo?.quotes || brokerHealth.upstox?.quotes) && (
+                    <div className="table-wrap" style={{ marginBottom: 8 }}>
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>Symbol</th>
+                            <th>Source</th>
+                            <th>LTP</th>
+                            <th>Status</th>
+                            <th>Exch TS</th>
+                            <th>Recv TS</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(brokerHealth.diagnostic_symbols || Object.keys(brokerHealth.kotak_neo?.quotes || {})).map((sym: string) => {
+                            const kq = brokerHealth.kotak_neo?.quotes?.[sym];
+                            const uq = brokerHealth.upstox?.quotes?.[sym];
+                            const q = (kq && (kq.status === "LIVE" || kq.status === "DELAYED")) ? kq : (uq && (uq.status === "LIVE" || uq.status === "DELAYED")) ? uq : (kq || uq);
+                            return (
+                              <tr key={sym} style={{ fontSize: 11 }}>
+                                <td><strong>{sym}</strong></td>
+                                <td>{q?.source || "—"}</td>
+                                <td className="tabular">{q?.ltp > 0 ? `₹${Number(q.ltp).toFixed(2)}` : "—"}</td>
+                                <td><span className={`badge badge-${q?.status || "UNAVAILABLE"}`}>{q?.status || "UNAVAILABLE"}</span></td>
+                                <td className="tabular">{formatTime(q?.exchange_timestamp) || "—"}</td>
+                                <td className="tabular">{formatTime(q?.received_timestamp) || "—"}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                  {brokerHealth.dhanhq && (
+                    <div className="kpi-box" style={{ fontSize: 11, marginBottom: 8, color: "var(--muted)" }}>
+                      <strong>DhanHQ (Optional 3rd Provider):</strong> {brokerHealth.dhanhq.status} — {brokerHealth.dhanhq.reason}
+                    </div>
+                  )}
+                </>
               )}
               {systemHealth && (
                 <>
@@ -1703,6 +1800,22 @@ export default function App() {
                     DB Backend: <strong>{systemHealth.database?.backend}</strong> (RW OK: {String(systemHealth.database?.ok)}) ·
                     PAPER_ONLY: <strong>{String(systemHealth.paper_only)}</strong> · TZ: <strong>{systemHealth.timezone}</strong>
                   </div>
+                  {systemHealth.worker_broker_probe && (
+                    <div className="kpi-box" style={{ fontSize: 11, marginBottom: 8 }}>
+                      <div className="row" style={{ marginBottom: 2 }}>
+                        <strong>Independent Worker Quote Probe ({systemHealth.worker_broker_probe.label})</strong>
+                        <span className={`badge ${(systemHealth.worker_broker_probe.live_or_delayed_count || 0) > 0 ? "badge-LIVE" : "badge-CACHED"}`}>
+                          {systemHealth.worker_broker_probe.live_or_delayed_count}/{systemHealth.worker_broker_probe.total_probed} LIVE/DELAYED
+                        </span>
+                      </div>
+                      <div>
+                        Provider: <strong>{systemHealth.worker_broker_probe.active_provider}</strong> ·
+                        Kotak Healthy: <strong>{String(systemHealth.worker_broker_probe.kotak_healthy)}</strong> ·
+                        Upstox Healthy: <strong>{String(systemHealth.worker_broker_probe.upstox_healthy)}</strong> ·
+                        Checked: <strong>{formatTime(systemHealth.worker_broker_probe.checked_at) || "—"}</strong>
+                      </div>
+                    </div>
+                  )}
                   {systemHealth.risk_limits && (
                     <div className="kpi-box tabular" style={{ fontSize: 11, color: "var(--muted)" }}>
                       Risk Policy: Daily Intraday/Options Cap <strong>₹{systemHealth.risk_limits.combined_daily_intraday_options_limit}</strong> (Warn ₹{systemHealth.risk_limits.daily_warning_threshold}) · Swing Cap <strong>₹{systemHealth.risk_limits.swing_risk_limit}</strong> · Cutoff <strong>{systemHealth.risk_limits.intraday_entry_cutoff} IST</strong> · Square-off <strong>{systemHealth.risk_limits.intraday_force_squareoff} IST</strong>

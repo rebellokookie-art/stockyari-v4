@@ -1,14 +1,17 @@
+import asyncio
 import json
 import os
+import threading as _threading
+import time as _time
+from collections import defaultdict as _defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 from zoneinfo import ZoneInfo
 
-import asyncio
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse as _JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from app.data.nse_calendar import is_nse_trading_day
@@ -23,6 +26,7 @@ from app.data.broker_diagnostics import run_broker_diagnostics
 from app.data.failover_manager import DEFAULT_UNIVERSE, SECTOR_INDICES, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
+from app.replay.engine import MarketReplayManager
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
@@ -58,12 +62,50 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Stockyari-API-Key"],
 )
 
+_RATE_LOCK = _threading.Lock()
+_RATE_BUCKETS: Dict[str, List[float]] = _defaultdict(list)
+_RATE_SENSITIVE_PREFIXES = (
+    "/api/broker/kotak/login",
+    "/api/broker/upstox/token",
+    "/api/paper/execute",
+    "/api/paper/square-off",
+    "/api/settings",
+)
+_RATE_WINDOW_SEC = 60.0
+_RATE_MAX_CALLS = int(os.getenv("STOCKYARI_RATE_LIMIT_PER_MIN", "60"))
+
+
+@app.middleware("http")
+async def _security_and_rate_limit_middleware(request, call_next):
+    path = request.url.path
+    if request.method in ("POST", "PUT", "DELETE") and any(path.startswith(p) for p in _RATE_SENSITIVE_PREFIXES):
+        client_ip = request.client.host if request.client else "unknown"
+        key = f"{client_ip}:{path}"
+        now_t = _time.monotonic()
+        with _RATE_LOCK:
+            recent = [ts for ts in _RATE_BUCKETS[key] if (now_t - ts) <= _RATE_WINDOW_SEC]
+            if len(recent) >= _RATE_MAX_CALLS:
+                return _JSONResponse(
+                    status_code=429,
+                    content={"detail": "Rate limit exceeded for sensitive operation. Retry in 60s."},
+                )
+            recent.append(now_t)
+            _RATE_BUCKETS[key] = recent
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Execution-Mode", RISK_POLICY.EXECUTION_MODE)
+    return response
+
 _ledger = PersistentLedgerStore(os.getenv("SQLITE_PATH", "stockyari_v4_ledger.db"))
 _notifier = TelegramNotifier(ledger=_ledger)
 _orchestrator = AutonomousOrchestrator(_ledger, notifier=_notifier)
 _orchestrator.recover_and_reconcile_on_restart()
 _failover = MarketDataFailoverManager()
 _failover.kotak.share_history_allowance(_ledger)
+_failover.attach_session_store(_ledger)
 _supervisor = CentralSupervisor()
 _stock_scanner = StockScannerAgent()
 _intelligence = MarketIntelligenceEngine()
@@ -198,6 +240,7 @@ def health_system():
     now = datetime.now(IST)
     persistence = _ledger.check_read_write_persistence()
     heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    worker_probe = _ledger.load_state("worker_broker_probe") if _ledger.check_health() else None
     broker_status = _failover.get_status()
     return {
         "status": "ok" if persistence.get("ok") else "degraded",
@@ -207,6 +250,7 @@ def health_system():
         "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
         "execution_mode": RISK_POLICY.EXECUTION_MODE,
         "database": persistence,
+        "worker_broker_probe": worker_probe,
         "scheduler": {
             "worker_heartbeat": heartbeat,
             "jobs": [
@@ -333,6 +377,7 @@ def kotak_login(req: KotakLoginRequest):
         raise HTTPException(status_code=400, detail=res.get("error", "Kotak Neo login failed"))
     _failover.active_provider = _failover.kotak.provider_name()
     _failover.active_data_status = "UNAVAILABLE"
+    _failover.persist_kotak_session()
     return res
 
 
@@ -341,12 +386,14 @@ def set_upstox_token(req: UpstoxTokenRequest):
     if not req.access_token.strip():
         raise HTTPException(status_code=400, detail="Upstox access_token cannot be empty")
     _failover.upstox.set_access_token(req.access_token)
+    _failover.persist_upstox_session()
     _ledger.append_audit_log("UPSTOX_TOKEN_UPDATED", {"configured": True})
     return {"ok": True, "provider": _failover.upstox.provider_name(), "healthy": _failover.upstox.is_healthy()}
 
 
 @app.get("/api/broker/status", dependencies=[Depends(verify_api_key)])
 def broker_status():
+    _failover.sync_shared_sessions()
     return _failover.get_status()
 
 
@@ -356,6 +403,7 @@ def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
         "symbol": q.symbol,
         "ltp": q.ltp,
         "source": q.source,
+        "provider": q.source,
         "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
         "bid": q.bid,
         "ask": q.ask,
@@ -364,6 +412,7 @@ def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
         "high_52w": q.high_52w,
         "low_52w": q.low_52w,
         "exchange_timestamp": q.exchange_timestamp.isoformat(),
+        "received_timestamp": q.received_timestamp.isoformat(),
         "delay_seconds": round(q.delay_seconds, 2),
     }
 
@@ -629,7 +678,7 @@ def update_demo_account_config(req: DemoAccountConfigRequest):
         )
         return {"ok": True, "config": cfg, "demo_account": _orchestrator.demo_account.reconcile()}
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/demo-account/reset", dependencies=[Depends(verify_api_key)])
@@ -643,7 +692,7 @@ def reset_demo_account(req: DemoAccountResetRequest):
         _orchestrator.refresh_risk(datetime.now(IST))
         return {"ok": True, "demo_account": snap}
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/paper/square-off", dependencies=[Depends(verify_api_key)])
@@ -819,16 +868,59 @@ def list_logs():
     return {"logs": combined}
 
 
+ALLOWED_SETTINGS_SCHEMA: Dict[str, Any] = {
+    "ui_theme": (str, {"dark", "light"}),
+    "default_exchange": (str, {"NSE", "BSE"}),
+    "default_timeframe": (str, {"1m", "5m", "15m", "30m", "1h", "1d"}),
+    "chart_type": (str, {"candlestick", "line", "area"}),
+    "watchlist": (list, None),
+    "auto_refresh_seconds": (int, (5, 300)),
+    "notifications_enabled": (bool, None),
+    "compact_mode": (bool, None),
+    "default_asset_view": (str, {"ALL", "INTRADAY", "SWING", "OPTIONS"}),
+}
+
+
+def _validate_setting_entry(key: str, val: Any) -> Any:
+    if key.startswith("__") or key not in ALLOWED_SETTINGS_SCHEMA:
+        raise HTTPException(status_code=400, detail=f"Setting key {key!r} is not in the permitted allowlist.")
+    expected_type, constraint = ALLOWED_SETTINGS_SCHEMA[key]
+    if expected_type is int and isinstance(val, bool):
+        raise HTTPException(status_code=400, detail=f"Setting {key!r} must be an integer.")
+    if not isinstance(val, expected_type):
+        raise HTTPException(status_code=400, detail=f"Setting {key!r} has invalid type.")
+    if expected_type is str:
+        norm = val.strip()
+        if constraint and norm not in constraint:
+            raise HTTPException(status_code=400, detail=f"Setting {key!r} must be one of {sorted(constraint)}.")
+        return norm
+    if expected_type is int and isinstance(constraint, tuple):
+        lo, hi = constraint
+        if val < lo or val > hi:
+            raise HTTPException(status_code=400, detail=f"Setting {key!r} must be between {lo} and {hi}.")
+        return val
+    if key == "watchlist":
+        cleaned = [str(s).strip().upper() for s in val if isinstance(s, str) and s.strip()][:50]
+        return list(dict.fromkeys(cleaned))
+    return val
+
+
 @app.get("/api/settings", dependencies=[Depends(verify_api_key)])
 def get_settings():
-    return {"settings": _ledger.get_settings()}
+    all_settings = _ledger.get_settings()
+    visible = {k: v for k, v in all_settings.items() if not str(k).startswith("__")}
+    return {"settings": visible, "allowed_keys": sorted(ALLOWED_SETTINGS_SCHEMA.keys())}
 
 
 @app.post("/api/settings", dependencies=[Depends(verify_api_key)])
 def update_settings(req: SettingsRequest):
-    for k, v in req.settings.items():
+    if len(req.settings) > 20:
+        raise HTTPException(status_code=400, detail="Too many settings keys in single request.")
+    validated = {k: _validate_setting_entry(k, v) for k, v in req.settings.items()}
+    for k, v in validated.items():
         _ledger.save_setting(k, v)
-    return {"settings": _ledger.get_settings()}
+    _ledger.append_audit_log("SETTINGS_UPDATED", {"keys": sorted(validated.keys())})
+    return get_settings()
 
 
 
@@ -1201,6 +1293,51 @@ def clear_emergency_stop():
     _ledger.save_state("emergency_stop_state", {"active": False, "reason": ""})
     _ledger.append_audit_log("EMERGENCY_STOP_CLEARED", {})
     return {"emergency_stop_active": False, "autonomy_paused": bool(_orchestrator.control.emergency_pause)}
+
+
+# --- Historical Market Replay Mode (Strictly Isolated from Live Paper Ledger) ---
+_replay_manager = MarketReplayManager()
+
+
+class ReplayResetRequest(BaseModel):
+    warmup_bars: int = Field(default=20, ge=0, le=100)
+
+
+class ReplayStepRequest(BaseModel):
+    bars: int = Field(default=1, ge=1, le=50)
+
+
+class ReplayRunRequest(BaseModel):
+    max_bars: int = Field(default=120, ge=1, le=500)
+
+
+class ReplaySpeedRequest(BaseModel):
+    speed: float = Field(default=2.0, ge=0.25, le=100.0)
+
+
+@app.get("/api/replay/status", dependencies=[Depends(verify_api_key)])
+def replay_status():
+    return _replay_manager.get_status()
+
+
+@app.post("/api/replay/reset", dependencies=[Depends(verify_api_key)])
+def replay_reset(req: ReplayResetRequest):
+    return _replay_manager.reset(warmup_bars=req.warmup_bars)
+
+
+@app.post("/api/replay/step", dependencies=[Depends(verify_api_key)])
+def replay_step(req: ReplayStepRequest):
+    return _replay_manager.step(bars=req.bars)
+
+
+@app.post("/api/replay/run", dependencies=[Depends(verify_api_key)])
+def replay_run(req: ReplayRunRequest):
+    return _replay_manager.run_to_completion(max_bars=req.max_bars)
+
+
+@app.post("/api/replay/speed", dependencies=[Depends(verify_api_key)])
+def replay_speed(req: ReplaySpeedRequest):
+    return _replay_manager.set_speed(req.speed)
 
 
 @app.websocket("/ws/quotes")

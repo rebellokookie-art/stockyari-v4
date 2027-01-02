@@ -67,9 +67,16 @@ interface AgentDashboardItem {
   rejected_trades: Array<{ ts?: string; action: string; symbol: string; reason: string }>;
   active_positions_count: number;
   closed_trades: number;
+  wins?: number;
+  losses?: number;
   realized_pnl: number;
   unrealized_pnl: number;
   win_rate: number;
+  profit_factor?: number;
+  max_drawdown?: number;
+  max_drawdown_pct?: number;
+  open_trades?: Array<{ order_id: string; symbol: string; side: string; quantity: number; entry_price: number; stop_loss: number; target_price: number; allocated_risk: number; opened_at?: string }>;
+  recent_closed_trades?: Array<{ order_id: string; symbol: string; side: string; quantity: number; entry_price: number; exit_price?: number | null; net_pnl: number; status?: string; closed_at?: string }>;
   circuit_breaker_failures: number;
   error_logs: Array<{ ts?: string; action: string }>;
 }
@@ -152,7 +159,7 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
       const res = await apiFetch<{ dashboard: AgentsDashboardResponse }>(
         "/api/agents/run-all-cycles",
         { method: "POST" },
-        AGENT_CYCLE_TIMEOUT_MS * dashboard!.total_agents
+        AGENT_CYCLE_TIMEOUT_MS * (dashboard?.total_agents || 10)
       );
       if (res.dashboard) setDashboard(res.dashboard);
     } catch (e: unknown) {
@@ -375,6 +382,11 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                     <span>Open/Tot: <strong>{ag.active_positions_count}/{ag.trades_taken ?? (ag.active_positions_count + ag.closed_trades)}</strong></span>
                   </div>
                   <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
+                    <span>W/L: <strong>{ag.wins ?? 0}/{ag.losses ?? 0}</strong></span>
+                    <span>PF: <strong>{ag.profit_factor != null ? ag.profit_factor.toFixed(2) : "—"}</strong></span>
+                    <span className="text-red">DD: <strong>₹{(ag.max_drawdown ?? 0).toFixed(0)} ({(ag.max_drawdown_pct ?? 0).toFixed(1)}%)</strong></span>
+                  </div>
+                  <div className="row tabular" style={{ fontSize: 11, marginTop: 4 }}>
                     <span>Closed: {ag.closed_trades}</span>
                     <span className={ag.realized_pnl >= 0 ? "text-green" : "text-red"}>Realized: ₹{ag.realized_pnl.toFixed(0)}</span>
                     <span className={ag.unrealized_pnl >= 0 ? "text-green" : "text-red"}>MTM: ₹{ag.unrealized_pnl.toFixed(0)}</span>
@@ -398,6 +410,32 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                       <div>Last scanned: {(ag.watchlist || []).join(", ") || "--"}</div>
                       <div>Last Heartbeat: {formatTime(ag.last_heartbeat) || "--"}</div>
                       <div>Last Analysis: {formatTime(ag.last_analysis_at) || "Awaiting cycle"}</div>
+                      <div className="tabular" style={{ marginTop: 4 }}>
+                        Allocated: <strong>₹{(ag.allocated_capital ?? 10000).toLocaleString("en-IN")}</strong> · Equity: <strong>₹{(ag.equity ?? ag.allocated_capital ?? 10000).toLocaleString("en-IN")}</strong> · Max DD: <strong className="text-red">₹{(ag.max_drawdown ?? 0).toFixed(2)} ({(ag.max_drawdown_pct ?? 0).toFixed(2)}%)</strong>
+                      </div>
+                      {ag.open_trades && ag.open_trades.length > 0 && (
+                        <div style={{ marginTop: 6 }}>
+                          <strong>Open Positions ({ag.open_trades.length}):</strong>
+                          {ag.open_trades.map((tr) => (
+                            <div key={tr.order_id} className="tabular">
+                              • {tr.symbol} {tr.side} ×{tr.quantity} @ ₹{tr.entry_price} (SL ₹{tr.stop_loss} / T ₹{tr.target_price})
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {ag.recent_closed_trades && ag.recent_closed_trades.length > 0 && (
+                        <div style={{ marginTop: 6 }}>
+                          <strong>Recent Closed ({ag.recent_closed_trades.length}):</strong>
+                          {ag.recent_closed_trades.map((tr) => (
+                            <div key={tr.order_id} className="tabular">
+                              • {tr.symbol} {tr.side} ×{tr.quantity} @ ₹{tr.entry_price} → ₹{tr.exit_price ?? "--"}{" "}
+                              <span className={tr.net_pnl >= 0 ? "text-green" : "text-red"}>
+                                ({tr.net_pnl >= 0 ? "+" : ""}₹{tr.net_pnl.toFixed(2)})
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                       {ag.decision_logs && ag.decision_logs.length > 0 && (
                         <div style={{ marginTop: 4 }}>
                           <strong>Decision Log:</strong>
@@ -417,7 +455,7 @@ export const MultiAgentExplorer: React.FC<{ showRoster?: boolean }> = ({ showRos
                       {ag.rejected_trades.length > 0 && (
                         <div style={{ marginTop: 4, color: "var(--amber)" }}>
                           <strong>Rejections:</strong>
-                          {ag.rejected_trades.slice(0, 2).map((rej, i) => (
+                          {ag.rejected_trades.slice(0, 3).map((rej, i) => (
                             <div key={i}>• {rej.symbol || rej.action}: {rej.reason}</div>
                           ))}
                         </div>

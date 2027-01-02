@@ -4,18 +4,25 @@ databases:
     user: stockyari
 
 services:
+  # NOTE: Render 'free' web services sleep after 15m idle, and Render workers require a paid always-on plan (e.g. starter).
+  # Never deploy the autonomous market-hours worker on a sleeping tier.
   - type: web
     name: stockyari-backend
     env: python
+    plan: starter
     healthCheckPath: /api/health
     buildCommand: pip install -r backend/requirements.txt && (cd frontend && npm ci && npm run build)
     startCommand: sh -c "cd backend && PYTHONPATH=. alembic upgrade head && cd .. && uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT"
     envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: STOCKYARI_ENV
         value: production
       - key: EXECUTION_MODE
         value: PAPER_ONLY
       - key: STOCKYARI_API_KEY
+        generateValue: true
+      - key: STOCKYARI_SESSION_SECRET
         generateValue: true
       - key: STOCKYARI_CORS_ORIGINS
         sync: false
@@ -57,13 +64,21 @@ services:
   - type: worker
     name: stockyari-autonomous-worker
     env: python
+    plan: starter
     buildCommand: pip install -r backend/requirements.txt
     startCommand: PYTHONPATH=backend python -m app.worker
     envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: STOCKYARI_ENV
         value: production
       - key: EXECUTION_MODE
         value: PAPER_ONLY
+      - key: STOCKYARI_SESSION_SECRET
+        fromService:
+          type: web
+          name: stockyari-backend
+          envVarKey: STOCKYARI_SESSION_SECRET
       - key: TELEGRAM_NOTIFICATIONS_ENABLED
         value: "true"
       - key: TELEGRAM_BOT_TOKEN

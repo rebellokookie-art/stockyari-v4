@@ -1,8 +1,6 @@
-from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 from app.models.schemas import (
-    AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
+    AssetType, DataStatus, MarketDataRecord, MarketRegime, Side, TradeProposal
 )
 from app.portfolio.india_charges import calculate_indian_charges
 
@@ -198,7 +196,6 @@ class PortfolioManagementAndLearningAgent:
         closed = [t for t in all_trades if t["status"] != "OPEN"]
         open_swing = [t for t in all_trades if t["status"] == "OPEN" and t["asset_type"] == "EQUITY_SWING"]
         wins = [t for t in closed if t["net_pnl"] > 0]
-        losses = [t for t in closed if t["net_pnl"] <= 0]
         total_gross = round(sum(t["gross_pnl"] for t in closed), 2)
         total_charges = round(sum(t["charges"] for t in closed), 2)
         total_net = round(sum(t["net_pnl"] for t in closed), 2)

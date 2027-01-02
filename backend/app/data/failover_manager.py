@@ -32,7 +32,7 @@ CORE_BENCHMARK_SYMBOLS = ["NIFTY", "BANKNIFTY", "INDIAVIX"]
 
 # Brokers serve about one candle request per second, so candles are reused until the bar they end in closes.
 CANDLE_REUSE_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "1d": 3600}
-UPSTOX_INTERVALS = {"1m": "1minute", "5m": "5minute", "15m": "15minute", "30m": "30minute", "1d": "day"}
+UPSTOX_INTERVALS = {"1m": "1minute", "5m": "5minute", "15m": "15minute", "30m": "30minute", "1h": "60minute", "60m": "60minute", "1d": "day"}
 BATCH_RETRY_LIMIT = 5  # symbols missing from a batch answer that are asked for once more, one by one
 CANDLE_CACHE_SIZE = 256  # about 30 MB; a rotating scan would otherwise cache every listed stock
 
@@ -76,6 +76,132 @@ class MarketDataFailoverManager:
         self.validator = MarketDataValidator()
         self.kotak_ws = KotakSFeedBridge(self.kotak)
         self.upstox_ws = UpstoxFeedBridge(self.upstox)
+        self._session_store: Optional[Any] = None
+        self._last_synced_upstox_ts: Optional[str] = None
+        self._last_synced_kotak_ts: Optional[str] = None
+        self.session_sync_status: Dict[str, Dict[str, Any]] = {}
+
+    def attach_session_store(self, ledger: Any) -> None:
+        self._session_store = ledger
+        self.sync_shared_sessions()
+
+    def persist_upstox_session(self) -> None:
+        if self._session_store is None or not self.upstox.access_token:
+            return
+        try:
+            self._session_store.save_shared_broker_session(
+                "upstox",
+                {"access_token": self.upstox.access_token},
+            )
+            self.session_sync_status["upstox"] = {
+                "status": "PERSISTED",
+                "error": None,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["upstox"] = {
+                "status": "PERSIST_ERROR",
+                "error": err,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+            log.error("Could not persist shared Upstox session: %s", err)
+
+    def persist_kotak_session(self) -> None:
+        if self._session_store is None or not (self.kotak.session_active or self.kotak.consumer_key):
+            return
+        try:
+            cfg = getattr(self.kotak.client, "configuration", None) if self.kotak.client is not None else None
+            cfg_state: Dict[str, str] = {}
+            if cfg is not None:
+                for attr in ("edit_token", "edit_sid", "view_token", "sid", "base_url", "server_id", "data_center"):
+                    val = getattr(cfg, attr, None)
+                    if isinstance(val, str) and val:
+                        cfg_state[attr] = val
+            self._session_store.save_shared_broker_session(
+                "kotak",
+                {
+                    "consumer_key": self.kotak.consumer_key,
+                    "session_active": bool(self.kotak.session_active),
+                    "rest_ready": bool(self.kotak.rest_ready),
+                    "last_login_at": self.kotak.last_login_at,
+                    "cfg": cfg_state,
+                },
+            )
+            self.session_sync_status["kotak"] = {
+                "status": "PERSISTED",
+                "error": None,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["kotak"] = {
+                "status": "PERSIST_ERROR",
+                "error": err,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+            log.error("Could not persist shared Kotak session: %s", err)
+
+    def sync_shared_sessions(self) -> None:
+        if self._session_store is None:
+            return
+        now_iso = datetime.now(IST).isoformat()
+        try:
+            up = self._session_store.load_shared_broker_session("upstox")
+            up_err = (getattr(self._session_store, "last_session_errors", {}) or {}).get("upstox")
+            if up_err:
+                self.session_sync_status["upstox"] = {"status": "DECRYPT_ERROR", "error": up_err, "checked_at": now_iso}
+                log.error("Upstox shared session sync failed: %s", up_err)
+            elif isinstance(up, dict) and up.get("access_token"):
+                ts = str(up.get("saved_at") or "")
+                if ts and ts != self._last_synced_upstox_ts and up["access_token"] != self.upstox.access_token:
+                    self.upstox.set_access_token(str(up["access_token"]))
+                    self._last_synced_upstox_ts = ts
+                self.session_sync_status["upstox"] = {"status": "SYNCED", "error": None, "saved_at": ts or None, "checked_at": now_iso}
+            else:
+                self.session_sync_status["upstox"] = {"status": "NOT_FOUND", "error": None, "checked_at": now_iso}
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["upstox"] = {"status": "ERROR", "error": err, "checked_at": now_iso}
+            log.error("Upstox shared session sync error: %s", err)
+        try:
+            kt = self._session_store.load_shared_broker_session("kotak")
+            kt_err = (getattr(self._session_store, "last_session_errors", {}) or {}).get("kotak")
+            if kt_err:
+                self.session_sync_status["kotak"] = {"status": "DECRYPT_ERROR", "error": kt_err, "checked_at": now_iso}
+                log.error("Kotak shared session sync failed: %s", kt_err)
+            elif isinstance(kt, dict) and kt.get("consumer_key"):
+                ts = str(kt.get("saved_at") or "")
+                if ts and ts != self._last_synced_kotak_ts:
+                    if not self.kotak.consumer_key:
+                        self.kotak.consumer_key = str(kt["consumer_key"])
+                    if kt.get("session_active"):
+                        if self.kotak.client is None:
+                            self.kotak._ensure_rest_client()
+                        cfg = getattr(self.kotak.client, "configuration", None) if self.kotak.client is not None else None
+                        if cfg is not None and isinstance(kt.get("cfg"), dict):
+                            for attr, val in kt["cfg"].items():
+                                try:
+                                    setattr(cfg, attr, val)
+                                except Exception:
+                                    pass
+                        self.kotak.session_active = True
+                        self.kotak.rest_ready = True
+                        self.kotak.last_login_at = kt.get("last_login_at") or self.kotak.last_login_at
+                    self._last_synced_kotak_ts = ts
+                self.session_sync_status["kotak"] = {
+                    "status": "SYNCED",
+                    "error": None,
+                    "session_active": bool(kt.get("session_active")),
+                    "saved_at": ts or None,
+                    "checked_at": now_iso,
+                }
+            else:
+                self.session_sync_status["kotak"] = {"status": "NOT_FOUND", "error": None, "checked_at": now_iso}
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["kotak"] = {"status": "ERROR", "error": err, "checked_at": now_iso}
+            log.error("Kotak shared session sync error: %s", err)
 
     def attach_instrument_master(self, instrument_master: Any) -> None:
         self.set_instrument_master(instrument_master)
@@ -133,24 +259,36 @@ class MarketDataFailoverManager:
         self.failover_events = self.failover_events[-25:]
         log.warning("Market data failover %s -> %s: %s", from_provider, to_provider, reason)
 
-    def get_quote(self, symbol: str, allow_demo_preview: bool = False) -> MarketDataRecord:
+    def get_quote(self, symbol: str, allow_demo_preview: bool = False, now_ist: Optional[datetime] = None) -> MarketDataRecord:
         sym = symbol.upper()
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
         cached_candidates: List[MarketDataRecord] = []
         invalid_seen = False
 
         # 1. Try Primary: Kotak Neo (2FA or consumer-key-only REST)
         if self.kotak.is_healthy() or self.kotak._ensure_rest_client() or sym in self.kotak._cache:
             rec = self.kotak.get_quote(sym)
-            if rec.executable_at(sym, rec.received_timestamp, 15):
-                v = self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False)
+            check_now = (now_ist or datetime.now(IST)).astimezone(IST)
+            if rec.executable_at(sym, check_now, 15):
+                v = self.validator.validate_quote(rec, check_now, check_duplicate=False)
                 if v.valid:
                     self.active_provider = self.kotak.provider_name()
                     self.active_data_status = rec.status.value
                     self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                     return rec
                 log.warning("Kotak quote rejected by MarketDataValidator for %s: %s", sym, "; ".join(v.reasons))
-            if rec.status == DataStatus.CACHED and rec.ltp > 0:
-                cached_candidates.append(rec)
+            if rec.status in (DataStatus.CACHED, DataStatus.LIVE, DataStatus.DELAYED) and math.isfinite(rec.ltp) and rec.ltp > 0:
+                if (check_now - rec.exchange_timestamp).total_seconds() <= 300:
+                    cached_candidates.append(
+                        MarketDataRecord(
+                            symbol=sym, ltp=rec.ltp, source=rec.source,
+                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=check_now,
+                            status=DataStatus.CACHED, bid=rec.bid, ask=rec.ask, volume=rec.volume,
+                            bid_qty=rec.bid_qty, ask_qty=rec.ask_qty, depth_bids=rec.depth_bids,
+                            depth_asks=rec.depth_asks, last_updated_at=rec.last_updated_at or rec.received_timestamp,
+                            change_pct=rec.change_pct, ohlc=rec.ohlc, high_52w=rec.high_52w, low_52w=rec.low_52w,
+                        )
+                    )
             if rec.status == DataStatus.INVALID:
                 invalid_seen = True
             elif self.kotak.is_healthy():
@@ -163,16 +301,27 @@ class MarketDataFailoverManager:
         # 2. Try Secondary: Upstox
         if self.upstox.is_healthy() or sym in self.upstox._cache:
             rec = self.upstox.get_quote(sym)
-            if rec.executable_at(sym, rec.received_timestamp, 15):
-                v = self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False)
+            check_now = (now_ist or datetime.now(IST)).astimezone(IST)
+            if rec.executable_at(sym, check_now, 15):
+                v = self.validator.validate_quote(rec, check_now, check_duplicate=False)
                 if v.valid:
                     self.active_provider = self.upstox.provider_name()
                     self.active_data_status = rec.status.value
                     self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                     return rec
                 log.warning("Upstox quote rejected by MarketDataValidator for %s: %s", sym, "; ".join(v.reasons))
-            if rec.status == DataStatus.CACHED and rec.ltp > 0:
-                cached_candidates.append(rec)
+            if rec.status in (DataStatus.CACHED, DataStatus.LIVE, DataStatus.DELAYED) and math.isfinite(rec.ltp) and rec.ltp > 0:
+                if (now - rec.exchange_timestamp).total_seconds() <= 300:
+                    cached_candidates.append(
+                        MarketDataRecord(
+                            symbol=sym, ltp=rec.ltp, source=rec.source,
+                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=now,
+                            status=DataStatus.CACHED, bid=rec.bid, ask=rec.ask, volume=rec.volume,
+                            bid_qty=rec.bid_qty, ask_qty=rec.ask_qty, depth_bids=rec.depth_bids,
+                            depth_asks=rec.depth_asks, last_updated_at=rec.last_updated_at or rec.received_timestamp,
+                            change_pct=rec.change_pct, ohlc=rec.ohlc, high_52w=rec.high_52w, low_52w=rec.low_52w,
+                        )
+                    )
             if rec.status == DataStatus.INVALID:
                 invalid_seen = True
             elif self.upstox.is_healthy():
@@ -219,11 +368,12 @@ class MarketDataFailoverManager:
         symbols: List[str],
         allow_demo_preview: bool = False,
         batch_size: int = 50,
+        now_ist: Optional[datetime] = None,
     ) -> Dict[str, MarketDataRecord]:
         """Efficient batch quote retrieval across Kotak Neo -> Upstox -> CACHED -> UNAVAILABLE."""
         if not symbols:
             return {}
-        now = datetime.now(IST)
+        now = (now_ist or datetime.now(IST)).astimezone(IST)
         norm_syms = [s.strip().upper() for s in symbols if s and s.strip()]
         results: Dict[str, MarketDataRecord] = {}
         answered: Dict[str, MarketDataRecord] = {}
@@ -234,14 +384,21 @@ class MarketDataFailoverManager:
             next_rem: List[str] = []
             for sym in remaining:
                 rec = k_res.get(sym)
-                if rec and rec.executable_at(sym, rec.received_timestamp, 15) and self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False).valid:
+                if rec and rec.executable_at(sym, now, 15) and self.validator.validate_quote(rec, now, check_duplicate=False).valid:
                     results[sym] = rec
                     self.active_provider = self.kotak.provider_name()
                     self.active_data_status = rec.status.value
                     self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                 else:
-                    if rec and rec.status == DataStatus.CACHED and rec.ltp > 0:
-                        results[sym] = rec
+                    if rec and rec.status in (DataStatus.CACHED, DataStatus.LIVE, DataStatus.DELAYED) and math.isfinite(rec.ltp) and rec.ltp > 0 and (now - rec.exchange_timestamp).total_seconds() <= 300:
+                        results[sym] = MarketDataRecord(
+                            symbol=sym, ltp=rec.ltp, source=rec.source,
+                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=now,
+                            status=DataStatus.CACHED, bid=rec.bid, ask=rec.ask, volume=rec.volume,
+                            bid_qty=rec.bid_qty, ask_qty=rec.ask_qty, depth_bids=rec.depth_bids,
+                            depth_asks=rec.depth_asks, last_updated_at=rec.last_updated_at or rec.received_timestamp,
+                            change_pct=rec.change_pct, ohlc=rec.ohlc, high_52w=rec.high_52w, low_52w=rec.low_52w,
+                        )
                     elif rec and rec.status != DataStatus.UNAVAILABLE:
                         answered[sym] = rec
                     next_rem.append(sym)
@@ -252,14 +409,21 @@ class MarketDataFailoverManager:
             next_rem = []
             for sym in remaining:
                 rec = u_res.get(sym)
-                if rec and rec.executable_at(sym, rec.received_timestamp, 15) and self.validator.validate_quote(rec, rec.received_timestamp, check_duplicate=False).valid:
+                if rec and rec.executable_at(sym, now, 15) and self.validator.validate_quote(rec, now, check_duplicate=False).valid:
                     results[sym] = rec
                     self.active_provider = self.upstox.provider_name()
                     self.active_data_status = rec.status.value
                     self.last_successful_update_at = (rec.last_updated_at or rec.received_timestamp).isoformat()
                 else:
-                    if rec and rec.status == DataStatus.CACHED and rec.ltp > 0 and sym not in results:
-                        results[sym] = rec
+                    if rec and rec.status in (DataStatus.CACHED, DataStatus.LIVE, DataStatus.DELAYED) and math.isfinite(rec.ltp) and rec.ltp > 0 and (now - rec.exchange_timestamp).total_seconds() <= 300 and sym not in results:
+                        results[sym] = MarketDataRecord(
+                            symbol=sym, ltp=rec.ltp, source=rec.source,
+                            exchange_timestamp=rec.exchange_timestamp, received_timestamp=now,
+                            status=DataStatus.CACHED, bid=rec.bid, ask=rec.ask, volume=rec.volume,
+                            bid_qty=rec.bid_qty, ask_qty=rec.ask_qty, depth_bids=rec.depth_bids,
+                            depth_asks=rec.depth_asks, last_updated_at=rec.last_updated_at or rec.received_timestamp,
+                            change_pct=rec.change_pct, ohlc=rec.ohlc, high_52w=rec.high_52w, low_52w=rec.low_52w,
+                        )
                     next_rem.append(sym)
             remaining = next_rem
 
@@ -336,9 +500,9 @@ class MarketDataFailoverManager:
                 o = round(price, 2)
                 c = round(price + wave, 2)
                 h = round(max(o, c) * 1.0025, 2)
-                l = round(min(o, c) * 0.9975, 2)
+                low_px = round(min(o, c) * 0.9975, 2)
                 vol = int(12000 + (i % 7) * 4500)
-                candles.append({"ts": ts, "open": o, "high": h, "low": l, "close": c, "volume": vol})
+                candles.append({"ts": ts, "open": o, "high": h, "low": low_px, "close": c, "volume": vol})
                 price = c
             return {
                 "symbol": sym,
@@ -450,9 +614,34 @@ class MarketDataFailoverManager:
         lot_size = (raw.get("lot_size") if isinstance(raw, dict) else None) or first.get("lot_size")
         if not lot_size and self.instrument_master is not None and self.instrument_master.has_instruments():
             lot_size = self.instrument_master.get_lot_size(sym)
+        raw_status = str(raw.get("data_status") or "").upper() if isinstance(raw, dict) else ""
+        raw_ts = (
+            (raw.get("exchange_timestamp") or raw.get("timestamp") or raw.get("last_updated_at"))
+            if isinstance(raw, dict)
+            else None
+        ) or first.get("timestamp") or first.get("last_update_time")
+        derived_status = "DELAYED"
+        if raw_status in ("DELAYED", "CACHED"):
+            derived_status = raw_status
+        elif raw_ts:
+            try:
+                parsed_ts = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                if parsed_ts.tzinfo is None:
+                    parsed_ts = parsed_ts.replace(tzinfo=IST)
+                age_sec = (now - parsed_ts.astimezone(IST)).total_seconds()
+                if 0 <= age_sec <= 15.0:
+                    derived_status = "LIVE"
+                elif age_sec <= 300.0:
+                    derived_status = "DELAYED"
+                else:
+                    derived_status = "CACHED"
+            except ValueError:
+                derived_status = "DELAYED"
+        elif raw_status == "LIVE":
+            derived_status = "LIVE"
         res: Dict[str, Any] = {
             "symbol": sym,
-            "data_status": "LIVE",
+            "data_status": derived_status,
             "provider": provider_name,
             "last_updated_at": now.isoformat(),
             "chain": chain,
@@ -521,11 +710,14 @@ class MarketDataFailoverManager:
     def get_option_chain(self, symbol: str = "NIFTY", expiry: Optional[str] = None, allow_demo_preview: bool = False) -> Dict[str, Any]:
         sym = symbol.upper()
         key = f"{sym}:{expiry or 'nearest'}"
-        for provider, expiry_arg in ((self.kotak, "expiry"), (self.upstox, "expiry_date")):
+        for provider in (self.kotak, self.upstox):
             if not provider.is_healthy() and not (isinstance(provider, KotakNeoMarketDataProvider) and provider._ensure_rest_client()):
                 continue
             try:
-                raw = provider.get_option_chain(sym, **{expiry_arg: expiry})
+                if isinstance(provider, KotakNeoMarketDataProvider):
+                    raw = provider.get_option_chain(sym, expiry=expiry)
+                else:
+                    raw = provider.get_option_chain(sym, expiry_date=expiry)
                 if not raw:
                     continue
                 if isinstance(raw, dict) and raw.get("data_status", "LIVE") not in ("LIVE", "DELAYED"):
@@ -533,8 +725,8 @@ class MarketDataFailoverManager:
                 res = self._normalize_live_chain(sym, provider.provider_name(), raw, expiry)
                 if not res["chain"] or (expiry and res.get("expiry") != expiry):
                     continue
-                if isinstance(raw, dict):
-                    res["data_status"] = raw.get("data_status", "LIVE")
+                if res.get("data_status") not in ("LIVE", "DELAYED"):
+                    continue
                 self._oc_cache[key] = res
                 return res
             except Exception as exc:
@@ -630,5 +822,6 @@ class MarketDataFailoverManager:
                 "last_error": self.upstox.last_error,
             },
             "instrument_master": self._safe_instrument_stats(),
+            "session_sync": self.session_sync_status,
             "failover_events": self.failover_events[-10:],
         }

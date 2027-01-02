@@ -1,5 +1,5 @@
 from typing import Dict, List, Optional
-from app.strategies.indicators import ema, rsi, atr
+from app.strategies.indicators import ema, atr
 
 SWING_STRATEGIES = [
     "VCP", "BASE_BREAKOUT", "RANGE_BREAKOUT", "EMA20_PULLBACK",

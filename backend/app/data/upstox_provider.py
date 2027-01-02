@@ -243,23 +243,23 @@ class UpstoxMarketDataProvider:
                 matched_syms = set()
                 for resp_key, quote_obj in data_map.items():
                     tok = str(quote_obj.get("instrument_token") or resp_key)
-                    sym = key_to_sym.get(tok) or key_to_sym.get(resp_key)
-                    if not sym:
+                    matched_sym: Optional[str] = key_to_sym.get(tok) or key_to_sym.get(resp_key)
+                    if not matched_sym:
                         resp_parts = resp_key.upper().split(":")
                         resp_exch = resp_parts[0] if len(resp_parts) > 1 else ""
                         resp_sym = resp_parts[-1]
                         for ikey, sname in key_to_sym.items():
                             ikey_exch = ikey.split("|")[0].upper() if "|" in ikey else ""
                             if ikey == tok or (sname == resp_sym and (not resp_exch or not ikey_exch or ikey_exch == resp_exch)):
-                                sym = sname
+                                matched_sym = sname
                                 break
-                    if not sym:
+                    if not matched_sym:
                         continue
                     try:
-                        results[sym] = self._parse_quote_obj(sym, quote_obj, resp_now)
-                        matched_syms.add(sym)
+                        results[matched_sym] = self._parse_quote_obj(matched_sym, quote_obj, resp_now)
+                        matched_syms.add(matched_sym)
                     except Exception:
-                        results[sym] = self._cached_or_unavailable(sym, resp_now)
+                        results[matched_sym] = self._cached_or_unavailable(matched_sym, resp_now)
                 for sym, _ in chunk:
                     if sym not in matched_syms and sym not in results:
                         results[sym] = self._cached_or_unavailable(sym, resp_now)
@@ -589,8 +589,8 @@ class UpstoxFeedV3Client:
             try:
                 res = ws.close()
                 if inspect.isawaitable(res):
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(res)
+                    asyncio.get_running_loop()
+                    asyncio.ensure_future(res)
             except RuntimeError:
                 pass
         task = self._stream_task

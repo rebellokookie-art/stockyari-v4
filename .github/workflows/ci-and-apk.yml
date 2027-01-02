@@ -43,7 +43,12 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
       - name: Python compile & static check
-        run: python -m compileall -q backend/app
+        working-directory: backend
+        run: |
+          python -m compileall -q app
+          pip install -q ruff mypy
+          ruff check app --select E,F,B --ignore E501
+          mypy --explicit-package-bases app --ignore-missing-imports
       - name: Run full test suite (unittest + pytest including PAPER_ONLY security tests)
         working-directory: backend
         env:
@@ -116,12 +121,12 @@ jobs:
           unzip -tq StockYari_V5_Debug.apk
           tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$tools/aapt2" dump badging StockYari_V5_Debug.apk > badging.txt
-          grep "package: name='com.stockyari.v4' versionCode='3' versionName='5.0.0'" badging.txt
+          grep "package: name='com.stockyari.v4' versionCode='4' versionName='5.2.0'" badging.txt
           grep "application-label:'StockYari V5'" badging.txt
           unzip -l StockYari_V5_Debug.apk | grep -E "assets/public/assets/index-.*\.js$"
           certificate=$("$tools/apksigner" verify --print-certs StockYari_V5_Debug.apk | awk '/SHA-256 digest/ {print $NF; exit}')
           test "$certificate" = "$DEBUG_CERTIFICATE" || { echo "::error title=APK::Signed by an unexpected key: $certificate"; exit 1; }
-          echo "::notice title=StockYari_V5_Debug.apk::$(stat -c %s StockYari_V5_Debug.apk) bytes, version 5.0.0 (code 3), SHA-256 $(sha256sum StockYari_V5_Debug.apk | cut -d' ' -f1)"
+          echo "::notice title=StockYari_V5_Debug.apk::$(stat -c %s StockYari_V5_Debug.apk) bytes, version 5.2.0 (code 4), SHA-256 $(sha256sum StockYari_V5_Debug.apk | cut -d' ' -f1)"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v6
         with:
@@ -209,8 +214,8 @@ jobs:
       - name: Publish
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v5.0.0-latest
-          name: StockYari V5 Debug APK (Latest)
+          tag_name: v5.2.0-latest
+          name: StockYari V5.2 Debug APK (Latest)
           body: |
             Paper trading only. Uninstall StockYari V4 first: V4 test builds were signed with keys that no longer exist,
             so Android cannot update them. Later V5 builds install over this one.
