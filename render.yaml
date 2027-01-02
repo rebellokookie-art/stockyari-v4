@@ -22,6 +22,8 @@ services:
         value: PAPER_ONLY
       - key: STOCKYARI_API_KEY
         generateValue: true
+      - key: STOCKYARI_SESSION_SECRET
+        generateValue: true
       - key: STOCKYARI_CORS_ORIGINS
         sync: false
       - key: TELEGRAM_NOTIFICATIONS_ENABLED
@@ -72,6 +74,11 @@ services:
         value: production
       - key: EXECUTION_MODE
         value: PAPER_ONLY
+      - key: STOCKYARI_SESSION_SECRET
+        fromService:
+          type: web
+          name: stockyari-backend
+          envVarKey: STOCKYARI_SESSION_SECRET
       - key: TELEGRAM_NOTIFICATIONS_ENABLED
         value: "true"
       - key: TELEGRAM_BOT_TOKEN

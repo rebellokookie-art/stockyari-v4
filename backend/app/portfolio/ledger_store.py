@@ -12,7 +12,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import RISK_POLICY
-from app.security import decrypt_session_payload, encrypt_session_payload
+from app.security import decrypt_session_payload_with_error, encrypt_session_payload
 from app.db.models import (
     SCHEMA_LOCK_ID,
     AgentStateModel,
@@ -66,6 +66,7 @@ class PersistentLedgerStore:
         self.db_path = db_path
         self.db_available = True
         self._lock = threading.RLock()
+        self.last_session_errors: Dict[str, Optional[str]] = {}
 
         engine_kwargs: Dict[str, Any] = {"future": True, "pool_pre_ping": True}
         if self.db_url == "sqlite:///:memory:":
@@ -318,16 +319,22 @@ class PersistentLedgerStore:
         """Persist encrypted broker session state across API and worker processes."""
         if not self.db_available:
             return
+        key = provider.lower()
         token = encrypt_session_payload({**payload, "saved_at": _now_iso()})
-        self.save_state(f"shared_broker_session:{provider.lower()}", {"enc": token, "updated_at": _now_iso()})
+        self.save_state(f"shared_broker_session:{key}", {"enc": token, "updated_at": _now_iso()})
+        self.last_session_errors[key] = None
 
     def load_shared_broker_session(self, provider: str) -> Optional[Dict[str, Any]]:
         if not self.db_available:
             return None
-        raw = self.load_state(f"shared_broker_session:{provider.lower()}")
+        key = provider.lower()
+        raw = self.load_state(f"shared_broker_session:{key}")
         if not isinstance(raw, dict) or not raw.get("enc"):
+            self.last_session_errors[key] = None
             return None
-        return decrypt_session_payload(str(raw["enc"]))
+        payload, err = decrypt_session_payload_with_error(str(raw["enc"]))
+        self.last_session_errors[key] = err
+        return payload
 
     def try_acquire_worker_lease(self, worker_name: str, instance_id: str, ttl_seconds: int = 90) -> bool:
         """Acquire or renew an atomic DB lease preventing duplicate worker instances."""

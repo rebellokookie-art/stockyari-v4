@@ -135,9 +135,14 @@ class DemoAccountService:
                 "open_positions": 0,
                 "closed_trades": 0,
                 "wins": 0,
+                "losses": 0,
                 "win_rate": 0.0,
+                "profit_factor": 0.0,
+                "max_drawdown": 0.0,
+                "max_drawdown_pct": 0.0,
             }
 
+        closed_series: Dict[str, List[tuple[str, float]]] = {}
         for t in all_trades:
             aid = self._trade_agent_id(t)
             if aid not in per_agent:
@@ -153,7 +158,11 @@ class DemoAccountService:
                     "open_positions": 0,
                     "closed_trades": 0,
                     "wins": 0,
+                    "losses": 0,
                     "win_rate": 0.0,
+                    "profit_factor": 0.0,
+                    "max_drawdown": 0.0,
+                    "max_drawdown_pct": 0.0,
                 }
             wallet = per_agent[aid]
             charges = float(t.get("charges") or 0.0)
@@ -184,8 +193,40 @@ class DemoAccountService:
                 wallet["closed_trades"] += 1
                 if net_pnl > 0:
                     wallet["wins"] += 1
+                else:
+                    wallet.setdefault("losses", 0)
+                    wallet["losses"] += 1
+                ts_key = str(t.get("closed_at") or t.get("opened_at") or "")
+                closed_series.setdefault(aid, []).append((ts_key, net_pnl))
 
-        for wallet in per_agent.values():
+        for aid, wallet in per_agent.items():
+            wallet.setdefault("losses", 0)
+            wallet.setdefault("profit_factor", 0.0)
+            wallet.setdefault("max_drawdown", 0.0)
+            wallet.setdefault("max_drawdown_pct", 0.0)
+            series = sorted(closed_series.get(aid, []), key=lambda item: item[0])
+            alloc_base = float(wallet["allocated_capital"] or 0.0)
+            eq_curve = alloc_base
+            peak = alloc_base
+            max_dd = 0.0
+            max_dd_pct = 0.0
+            gross_win = 0.0
+            gross_loss = 0.0
+            for _, pnl_val in series:
+                if pnl_val > 0:
+                    gross_win += pnl_val
+                else:
+                    gross_loss += abs(pnl_val)
+                eq_curve += pnl_val
+                if eq_curve > peak:
+                    peak = eq_curve
+                dd = peak - eq_curve
+                if dd > max_dd:
+                    max_dd = dd
+                    max_dd_pct = (dd / peak * 100.0) if peak > 0 else 0.0
+            wallet["max_drawdown"] = round(max_dd, 2)
+            wallet["max_drawdown_pct"] = round(max_dd_pct, 2)
+            wallet["profit_factor"] = round(gross_win / gross_loss, 2) if gross_loss > 0 else (99.99 if gross_win > 0 else 0.0)
             wallet["equity"] = round(wallet["allocated_capital"] + wallet["realized_pnl"] + wallet["unrealized_pnl"], 2)
             wallet["available_capital"] = round(
                 max(0.0, wallet["allocated_capital"] + wallet["realized_pnl"] - wallet["open_exposure"]), 2

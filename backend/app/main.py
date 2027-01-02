@@ -26,6 +26,7 @@ from app.data.broker_diagnostics import run_broker_diagnostics
 from app.data.failover_manager import DEFAULT_UNIVERSE, SECTOR_INDICES, MarketDataFailoverManager
 from app.models.schemas import AssetType, DataStatus, MarketDataRecord, MarketRegime, OptionLeg, Side, TradeProposal
 from app.portfolio.ledger_store import PersistentLedgerStore
+from app.replay.engine import MarketReplayManager
 from app.intelligence.fii_dii_collector import FiiDiiCollector
 from app.intelligence.market_intelligence import MarketIntelligenceEngine
 from app.intelligence.news_service import MarketNewsService
@@ -239,6 +240,7 @@ def health_system():
     now = datetime.now(IST)
     persistence = _ledger.check_read_write_persistence()
     heartbeat = _ledger.get_worker_heartbeat() if _ledger.check_health() else None
+    worker_probe = _ledger.load_state("worker_broker_probe") if _ledger.check_health() else None
     broker_status = _failover.get_status()
     return {
         "status": "ok" if persistence.get("ok") else "degraded",
@@ -248,6 +250,7 @@ def health_system():
         "paper_only": RISK_POLICY.EXECUTION_MODE == "PAPER_ONLY",
         "execution_mode": RISK_POLICY.EXECUTION_MODE,
         "database": persistence,
+        "worker_broker_probe": worker_probe,
         "scheduler": {
             "worker_heartbeat": heartbeat,
             "jobs": [
@@ -400,6 +403,7 @@ def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
         "symbol": q.symbol,
         "ltp": q.ltp,
         "source": q.source,
+        "provider": q.source,
         "status": "DEMO_SAMPLE" if q.status == DataStatus.SAMPLE else q.status.value,
         "bid": q.bid,
         "ask": q.ask,
@@ -408,6 +412,7 @@ def _quote_for_app(q: MarketDataRecord) -> Dict[str, Any]:
         "high_52w": q.high_52w,
         "low_52w": q.low_52w,
         "exchange_timestamp": q.exchange_timestamp.isoformat(),
+        "received_timestamp": q.received_timestamp.isoformat(),
         "delay_seconds": round(q.delay_seconds, 2),
     }
 
@@ -1288,6 +1293,51 @@ def clear_emergency_stop():
     _ledger.save_state("emergency_stop_state", {"active": False, "reason": ""})
     _ledger.append_audit_log("EMERGENCY_STOP_CLEARED", {})
     return {"emergency_stop_active": False, "autonomy_paused": bool(_orchestrator.control.emergency_pause)}
+
+
+# --- Historical Market Replay Mode (Strictly Isolated from Live Paper Ledger) ---
+_replay_manager = MarketReplayManager()
+
+
+class ReplayResetRequest(BaseModel):
+    warmup_bars: int = Field(default=20, ge=0, le=100)
+
+
+class ReplayStepRequest(BaseModel):
+    bars: int = Field(default=1, ge=1, le=50)
+
+
+class ReplayRunRequest(BaseModel):
+    max_bars: int = Field(default=120, ge=1, le=500)
+
+
+class ReplaySpeedRequest(BaseModel):
+    speed: float = Field(default=2.0, ge=0.25, le=100.0)
+
+
+@app.get("/api/replay/status", dependencies=[Depends(verify_api_key)])
+def replay_status():
+    return _replay_manager.get_status()
+
+
+@app.post("/api/replay/reset", dependencies=[Depends(verify_api_key)])
+def replay_reset(req: ReplayResetRequest):
+    return _replay_manager.reset(warmup_bars=req.warmup_bars)
+
+
+@app.post("/api/replay/step", dependencies=[Depends(verify_api_key)])
+def replay_step(req: ReplayStepRequest):
+    return _replay_manager.step(bars=req.bars)
+
+
+@app.post("/api/replay/run", dependencies=[Depends(verify_api_key)])
+def replay_run(req: ReplayRunRequest):
+    return _replay_manager.run_to_completion(max_bars=req.max_bars)
+
+
+@app.post("/api/replay/speed", dependencies=[Depends(verify_api_key)])
+def replay_speed(req: ReplaySpeedRequest):
+    return _replay_manager.set_speed(req.speed)
 
 
 @app.websocket("/ws/quotes")

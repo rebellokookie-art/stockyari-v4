@@ -91,7 +91,7 @@ public class AppEndToEndTest {
     @Test
     public void test1_installedAppIsTheV5Release() throws Exception {
         PackageInfo info = context.getPackageManager().getPackageInfo("com.stockyari.v4", 0);
-        assertEquals("5.0.0", info.versionName);
+        assertEquals("5.2.0", info.versionName);
         assertTrue("V4.6 shipped as version code 2", info.versionCode > 2);
         assertEquals("StockYari V5", context.getApplicationInfo().loadLabel(context.getPackageManager()).toString());
         try (InputStream page = context.getAssets().open("public/index.html")) {
@@ -104,7 +104,7 @@ public class AppEndToEndTest {
     @Test
     public void test2_firstStartShowsTheAppAndAsksForTheBackend() throws Exception {
         openApp();
-        assertTrue(js("document.querySelector('.brand').innerText").toString().contains("V5.0.0"));
+        assertTrue(js("document.querySelector('.brand').innerText").toString().contains("V5.2.0"));
         waitUntil("shows('PAPER_ONLY') && shows('Backend Setup Required')", 20);
     }
 
@@ -132,7 +132,7 @@ public class AppEndToEndTest {
         assertEquals(true, js("fill('HTTPS Backend URL', " + JSONObject.quote(backendUrl) + ")"));
         assertEquals(true, js("fill('X-Stockyari-API-Key', " + JSONObject.quote(apiKey) + ")"));
         tap("Test & Reconnect");
-        waitUntil("shows('Backend connected · 5.0.0 · PAPER_ONLY')", 30);
+        waitUntil("shows('Backend connected · 5.2.0 · PAPER_ONLY')", 30);
         assertEquals("The key must only be in the Keystore", JSONObject.NULL, js("localStorage.getItem('stockyari_api_key')"));
 
         openTab("Watch");

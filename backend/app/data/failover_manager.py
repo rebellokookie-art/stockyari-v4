@@ -79,6 +79,7 @@ class MarketDataFailoverManager:
         self._session_store: Optional[Any] = None
         self._last_synced_upstox_ts: Optional[str] = None
         self._last_synced_kotak_ts: Optional[str] = None
+        self.session_sync_status: Dict[str, Dict[str, Any]] = {}
 
     def attach_session_store(self, ledger: Any) -> None:
         self._session_store = ledger
@@ -92,8 +93,19 @@ class MarketDataFailoverManager:
                 "upstox",
                 {"access_token": self.upstox.access_token},
             )
+            self.session_sync_status["upstox"] = {
+                "status": "PERSISTED",
+                "error": None,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
         except Exception as exc:
-            log.warning("Could not persist shared Upstox session: %s", type(exc).__name__)
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["upstox"] = {
+                "status": "PERSIST_ERROR",
+                "error": err,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+            log.error("Could not persist shared Upstox session: %s", err)
 
     def persist_kotak_session(self) -> None:
         if self._session_store is None or not (self.kotak.session_active or self.kotak.consumer_key):
@@ -116,24 +128,49 @@ class MarketDataFailoverManager:
                     "cfg": cfg_state,
                 },
             )
+            self.session_sync_status["kotak"] = {
+                "status": "PERSISTED",
+                "error": None,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
         except Exception as exc:
-            log.warning("Could not persist shared Kotak session: %s", type(exc).__name__)
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["kotak"] = {
+                "status": "PERSIST_ERROR",
+                "error": err,
+                "checked_at": datetime.now(IST).isoformat(),
+            }
+            log.error("Could not persist shared Kotak session: %s", err)
 
     def sync_shared_sessions(self) -> None:
         if self._session_store is None:
             return
+        now_iso = datetime.now(IST).isoformat()
         try:
             up = self._session_store.load_shared_broker_session("upstox")
-            if isinstance(up, dict) and up.get("access_token"):
+            up_err = (getattr(self._session_store, "last_session_errors", {}) or {}).get("upstox")
+            if up_err:
+                self.session_sync_status["upstox"] = {"status": "DECRYPT_ERROR", "error": up_err, "checked_at": now_iso}
+                log.error("Upstox shared session sync failed: %s", up_err)
+            elif isinstance(up, dict) and up.get("access_token"):
                 ts = str(up.get("saved_at") or "")
                 if ts and ts != self._last_synced_upstox_ts and up["access_token"] != self.upstox.access_token:
                     self.upstox.set_access_token(str(up["access_token"]))
                     self._last_synced_upstox_ts = ts
-        except Exception:
-            pass
+                self.session_sync_status["upstox"] = {"status": "SYNCED", "error": None, "saved_at": ts or None, "checked_at": now_iso}
+            else:
+                self.session_sync_status["upstox"] = {"status": "NOT_FOUND", "error": None, "checked_at": now_iso}
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["upstox"] = {"status": "ERROR", "error": err, "checked_at": now_iso}
+            log.error("Upstox shared session sync error: %s", err)
         try:
             kt = self._session_store.load_shared_broker_session("kotak")
-            if isinstance(kt, dict) and kt.get("consumer_key"):
+            kt_err = (getattr(self._session_store, "last_session_errors", {}) or {}).get("kotak")
+            if kt_err:
+                self.session_sync_status["kotak"] = {"status": "DECRYPT_ERROR", "error": kt_err, "checked_at": now_iso}
+                log.error("Kotak shared session sync failed: %s", kt_err)
+            elif isinstance(kt, dict) and kt.get("consumer_key"):
                 ts = str(kt.get("saved_at") or "")
                 if ts and ts != self._last_synced_kotak_ts:
                     if not self.kotak.consumer_key:
@@ -152,8 +189,19 @@ class MarketDataFailoverManager:
                         self.kotak.rest_ready = True
                         self.kotak.last_login_at = kt.get("last_login_at") or self.kotak.last_login_at
                     self._last_synced_kotak_ts = ts
-        except Exception:
-            pass
+                self.session_sync_status["kotak"] = {
+                    "status": "SYNCED",
+                    "error": None,
+                    "session_active": bool(kt.get("session_active")),
+                    "saved_at": ts or None,
+                    "checked_at": now_iso,
+                }
+            else:
+                self.session_sync_status["kotak"] = {"status": "NOT_FOUND", "error": None, "checked_at": now_iso}
+        except Exception as exc:
+            err = f"{type(exc).__name__}: {exc}"
+            self.session_sync_status["kotak"] = {"status": "ERROR", "error": err, "checked_at": now_iso}
+            log.error("Kotak shared session sync error: %s", err)
 
     def attach_instrument_master(self, instrument_master: Any) -> None:
         self.set_instrument_master(instrument_master)
@@ -774,5 +822,6 @@ class MarketDataFailoverManager:
                 "last_error": self.upstox.last_error,
             },
             "instrument_master": self._safe_instrument_stats(),
+            "session_sync": self.session_sync_status,
             "failover_events": self.failover_events[-10:],
         }

@@ -706,9 +706,47 @@ def run_worker_forever(poll_seconds: int = 30):
 
     _job_instrument_sync()
 
+    def _probe_worker_broker_quotes(label: str) -> Dict[str, Any]:
+        probe_syms = ("NIFTY", "BANKNIFTY", "INDIAVIX", "RELIANCE", "TCS", "HDFCBANK", "SBIN", "INFY")
+        now_iso = datetime.now(IST).isoformat()
+        failover.sync_shared_sessions()
+        quotes = failover.get_quotes_batch(list(probe_syms), allow_demo_preview=False)
+        live_count = sum(1 for q in quotes.values() if q.status in (DataStatus.LIVE, DataStatus.DELAYED))
+        summary = {
+            "label": label,
+            "checked_at": now_iso,
+            "worker_id": worker_id,
+            "kotak_healthy": failover.kotak.is_healthy(),
+            "kotak_session_active": failover.kotak.session_active,
+            "upstox_healthy": failover.upstox.is_healthy(),
+            "active_provider": failover.active_provider,
+            "live_or_delayed_count": live_count,
+            "total_probed": len(probe_syms),
+            "session_sync": getattr(failover, "session_sync_status", {}),
+            "quotes": {
+                sym: {
+                    "ltp": q.ltp,
+                    "status": q.status.value,
+                    "source": q.source,
+                    "exchange_timestamp": q.exchange_timestamp.isoformat(),
+                    "received_timestamp": q.received_timestamp.isoformat(),
+                    "delay_seconds": round(q.delay_seconds, 2),
+                }
+                for sym, q in quotes.items()
+            },
+        }
+        try:
+            ledger.save_state("worker_broker_probe", summary)
+        except Exception:
+            logger.exception("Failed to persist worker_broker_probe.")
+        return summary
+
     def _job_kotak_refresh():
         if _login_kotak_from_environment(failover.kotak, force=True):
             failover.persist_kotak_session()
+        _probe_worker_broker_quotes("scheduled_refresh")
+
+    _probe_worker_broker_quotes("startup")
 
     def _job_scan_tick():
         if not ledger.try_acquire_worker_lease("stockyari-worker", worker_id, ttl_seconds=120):

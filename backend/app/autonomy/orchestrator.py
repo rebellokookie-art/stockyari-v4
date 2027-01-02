@@ -1409,9 +1409,42 @@ class AutonomousOrchestrator:
                 "rejected_trades": agent_rejects,
                 "active_positions_count": len(dom_open),
                 "closed_trades": len(dom_closed),
+                "wins": int(wallet.get("wins") or 0),
+                "losses": int(wallet.get("losses") or 0),
                 "realized_pnl": dom_realized,
                 "unrealized_pnl": dom_unrealized,
                 "win_rate": dom_win_rate,
+                "profit_factor": float(wallet.get("profit_factor") or 0.0),
+                "max_drawdown": float(wallet.get("max_drawdown") or 0.0),
+                "max_drawdown_pct": float(wallet.get("max_drawdown_pct") or 0.0),
+                "open_trades": [
+                    {
+                        "order_id": t["order_id"],
+                        "symbol": t["symbol"],
+                        "side": t["side"],
+                        "quantity": t["quantity"],
+                        "entry_price": t["entry_price"],
+                        "stop_loss": t["stop_loss"],
+                        "target_price": t["target_price"],
+                        "allocated_risk": t.get("allocated_risk", 0.0),
+                        "opened_at": t.get("opened_at"),
+                    }
+                    for t in dom_open[:10]
+                ],
+                "recent_closed_trades": [
+                    {
+                        "order_id": t["order_id"],
+                        "symbol": t["symbol"],
+                        "side": t["side"],
+                        "quantity": t["quantity"],
+                        "entry_price": t["entry_price"],
+                        "exit_price": t.get("exit_price"),
+                        "net_pnl": t.get("net_pnl", 0.0),
+                        "status": t.get("status"),
+                        "closed_at": t.get("closed_at"),
+                    }
+                    for t in dom_closed[-5:]
+                ],
                 "circuit_breaker_failures": failures,
                 "error_logs": err_logs,
             })
